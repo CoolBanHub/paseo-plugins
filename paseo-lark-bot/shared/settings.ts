@@ -418,8 +418,9 @@ export const botValuesSchema = z.object({
   /** Append model/tokens/duration to each answer. */
   replyFooter: z.boolean().default(false),
   /**
-   * Accept files the agent drops into the plugin's outbox and post them back
-   * to the topic. Off means the helper exists but its requests are discarded.
+   * Accept files the agent drops into the plugin's outbox (or presents in the
+   * Paseo timeline) and post them back to the topic. Off means the helper
+   * exists but its requests are discarded and present results are ignored.
    */
   attachmentSend: z.boolean().default(true),
   /** Largest outbound attachment accepted, in MiB (inbound files cap at 20MB). */

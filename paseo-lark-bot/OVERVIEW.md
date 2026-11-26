@@ -168,9 +168,10 @@ host 级设置（`lark_bot`，version 3），在 Paseo 侧边栏的「飞书机�
 ## 附件与定时任务
 
 - **入站文件**：`file` 类型消息会下载到 `plugin-data/lark-bot/media/<话题>/`（单文件上限 20MB），在 prompt 里以【附件】列出绝对路径，file-capable 的 provider 可以直接读取；音频仍只记占位（不做 STT）。
-- **出站附件**：插件在 `plugin-data/lark-bot/bin/lark-bot-send` 生成 helper；智能体运行 `lark-bot-send --image /abs/a.png` 或 `--file /abs/report.pdf`（可加 `--message`），helper 把请求原子写入 `outbox/`，插件轮询后上传并以图片/文件消息回复到话题。默认 systemPrompt 已包含用法。
-  - 允许的路径：绑定 `cwd`（含 `~/` 展开）、系统临时目录、插件数据目录；越界、不存在、非普通文件或超过 `attachmentMaxMb` 的请求会被拒绝并写日志。
-  - `attachmentSend` 是总开关；关闭后 helper 仍在但请求会被丢弃。绑定自定义了 `systemPrompt` 时不会自动追加这段 helper 用法，需要自己写入。
+- **出站附件**：插件在 `plugin-data/lark-bot/bin/lark-bot-send` 生成 helper；智能体运行 `lark-bot-send --image /abs/a.png` 或 `--file /abs/report.pdf`（可加 `--message`），helper 把请求原子写入 `outbox/`，插件轮询后上传并以图片/文件消息回复到话题。默认 systemPrompt 已包含用法，并明确「只在回答里写路径或说见附件不会发送文件」。
+  - **`present` 兜底转发**：智能体若用 Paseo 的 `present` 工具交付文件（而不是 helper），插件会在最终回答发送成功后，从本轮时间线里提取 `present` 工具调用的绝对路径，按扩展名以图片或文件消息补发到同一话题。只处理**最后一次用户消息之后**的 `present` 调用，避免重发历史附件；同一触发消息下 helper 与 `present` 指向同一文件时按 `目标消息 + 绝对路径` 去重。`turn_ended.timeline` 在 Paseo 0.16+ 被固定为空，因此插件会在最终回答发送后 `timeline.refetch({ limit: 100 })` 一次取最近时间线；refetch 失败或拿不到 `present` 条目时仍只有 helper 能送达。
+  - 允许的路径：绑定 `cwd`（含 `~/` 展开）、系统临时目录、插件数据目录，以及当前已打开的 Paseo workspace 目录（用于跨仓库产出，例如在另一个 checkout 里生成小程序二维码）；越界、不存在、非普通文件或超过 `attachmentMaxMb` 的请求会被拒绝并写日志。
+  - `attachmentSend` 是总开关；关闭后 helper 仍在但请求会被丢弃，`present` 兜底也一并停用。绑定自定义了 `systemPrompt` 时不会自动追加这段 helper 用法，需要自己写入。
 - **成员搜索**：插件在 `plugin-data/lark-bot/bin/lark-bot-members` 生成 helper；智能体运行 `lark-bot-members --query "名字"` 搜索本群用户/机器人（`[机器人]`/`[成员]` + open_id），用于大群里 `[[@名字]]` 目录未覆盖的目标。读取依赖 `im:chat.members:read`。
 - **定时任务**：`/cron add 0 6 * * * 总结 GitHub trending` 按 daemon 本地时区的 5 字段 cron 触发；每次用新会话运行提示词，结果优先回到创建任务的话题，原消息不可用时发到会话主流。任务持久化在 `plugin-data/lark-bot/cron-jobs.json`，最多 50 个；停机期间错过的运行不会补跑。运行状态页只读展示任务与下次时间，增删改用 `/cron`。
 
@@ -265,7 +266,7 @@ npm run typecheck
 - **完成 @ 会产生真实通知**：开启后每轮结束都会给触发者/话题发起人发一条提醒；只和该会话的白名单内成员有关，不会 @ 机器人。群成员较多时建议只在需要的群开启。
 - **入站限流**按发送者+会话计算（默认每小时 20 轮），超限只回一条等待提示，不创建智能体；它防的是刷屏和误触，不是权限边界，也不会限制同群其他成员。
 - **访客模式不是文件系统沙箱**：只读保障来自 provider 模式（dsh `read-only` / Claude、ZCode 计划模式）、独立会话和访客提示词，不是内核级隔离。如果 provider 的只读模式仍允许按绝对路径读取文件，访客理论上可以诱导读取本机其他文件；不要把 `cwd` 指向含密钥、合同或客户数据的目录，敏感群不要开启 `collabEnabled`。
-- **附件回传是外发通道**：智能体可触发把本机文件发到飞书。插件只接受绑定 `cwd`、临时目录、插件数据目录内的普通文件，并限制数量与大小；但仍应把 `cwd` 指向低权限目录，不要让不可信的人驱动有文件读取权限的会话。`attachmentSend=false` 可随时关闭。
+- **附件回传是外发通道**：智能体可触发把本机文件发到飞书。插件只接受绑定 `cwd`、临时目录、插件数据目录以及**当前已打开的 Paseo workspace 目录**内的普通文件，并限制数量与大小；`present` 兜底也只转发这些目录内的文件。workspace 范围会包含本机其他项目，若其中有机密文件，请把 `cwd` 指向低权限目录、不要打开不相关 workspace，或直接关闭 `attachmentSend`。不要让不可信的人驱动有文件读取权限的会话。
 - **问题跟踪会读取整个群的消息**：开启 `im:message.group_msg` 后，机器人会收到已绑定群的所有消息（包括未 @ 的），用于登记话题与维护上下文。台账只写标题、提出人、话题 id、短进展等元数据，不写聊天全文；但机器人进程仍会在内存中保留最近消息作为上下文，图片/文件也可能落盘到 `plugin-data/lark-bot/media/`。开启问题跟踪后，话题里的图片与视频还会以机器人身份上传进 Base 的附件列，Base 的可见范围即附件的可见范围。只应在群成员知情、允许机器人读取群消息的群里开启。
 - **Base 的可见范围由协作者决定**：bot 创建的 Base 在应用空间，插件会把该会话的群加为 `edit` 协作者，群成员从链接打开即可查看/修改。多个会话指向同一个 Base 时彼此可见；不要把不信任的群配到同一个表，需要隔离就分开建。
 
@@ -299,6 +300,7 @@ npm run typecheck
 - 一次性命名（`title`）与 AI 改写（`rewrite`）会话都带 `lark-bot-purpose` 标签，伴生插件可据此跳过这些辅助会话的生命周期通知。
 - workspace 以**解析后的 `cwd`** 为键：同一目录共用一个「飞书任务」，不同目录各自创建。绑定改 `cwd` 后，新话题或 `/new` 会使用新目录的 workspace；已有话题的旧 agent 仍留在原 workspace，不会自动迁移。旧版本按首次目录创建的「飞书任务」不会被自动改名或迁移；新目录没有同名 workspace 时会新建，已有同目录的则复用。`workspacePerBinding` 仍可强制每个会话独立。
 - **进度卡片不是可靠通道**：卡片 PATCH 受飞书限流与 30KB 上限影响，失败时只写日志并保留旧卡；最终答案始终单独发送，不依赖卡片。卡片更新不会推送，完成提示依赖 `DONE` 表情或最终回复。
+- **`present` 兜底不是强保证**：只有当 refetch 到的时间线里仍有 `present` 工具调用、且 detail 文本是可解析的绝对路径时才转发；路径含空格、provider 改写了工具名、时间线省略工具调用或 refetch 失败时不会转发，仍需智能体调用 `lark-bot-send`。附件在最终文字之后发送，若上传失败只写日志，文字里的「见附件」可能仍然存在。
 - `/stop` 只能清空本地排队；Paseo 插件 API 目前没有 `cancelAgent`，已在执行的轮次不会被中断，完成后仍会回复。因此看门狗不会仅凭超时重建会话；仍在运行时只提醒，确认 Agent 已不存在才重建。
 - 定时任务使用 daemon 本地时区、分钟粒度，停机期间错过的触发不补跑；任务存在 `cron-jobs.json`，增删改需在会话里用 `/cron`，运行状态页只读。插件要等第一次拿到 PaseoApi（收到消息或打开设置页触发的状态请求）后才启动调度器；守护进程重启后如果一直没有任何事件，任务会延后到下一次交互。
 - 完成 @ 依赖读取触发消息/话题根消息的姓名；没有 `im:message:readonly`（或 mget 失败）时会跳过提醒而不是显示错误的 @。守护进程重启后，话题发起人会在下一次带 root 的消息里重新读取；单聊不发送完成 @。

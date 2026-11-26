@@ -301,11 +301,21 @@ function cardAction(overrides: Partial<LarkCardActionEvent> = {}): LarkCardActio
   };
 }
 
-const turnEnded = (agentId: string, lastText: string) => ({
+const turnEnded = (agentId: string, lastText: string, presented: string[] = []) => ({
   agent: { id: agentId, workspaceId: null, parentAgentId: null, provider: "claude", cwd: "/tmp", title: null },
   turnId: "t1",
   outcome: { kind: "completed" as const },
-  timeline: [{ type: "assistant_message" as const, text: lastText }],
+  timeline: [
+    ...presented.map((path, index) => ({
+      type: "tool_call" as const,
+      callId: `call_present_${index}`,
+      name: "present",
+      status: "completed" as const,
+      error: null,
+      detail: { type: "plain_text" as const, label: "Delivered files", text: `Presented ${path}` },
+    })),
+    { type: "assistant_message" as const, text: lastText },
+  ],
 });
 
 async function flush(): Promise<void> {
@@ -2802,6 +2812,87 @@ describe("inbound files and outbound attachments", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("forwards files the agent presented to the Paseo client", async () => {
+    const root = mkdtempSync(join(tmpdir(), "lark-bot-present-"));
+    try {
+      const image = join(root, "qr.png");
+      writeFileSync(image, "png");
+      const h = makeHarness(baseValues({ attachmentSend: true }));
+      await h.dispatch.handleMessageEvent(groupEvent({ message_id: "om_trigger", content: "@_user_1 出二维码" }));
+      await flush();
+
+      h.dispatch.handleTurnEnded(turnEnded(h.agentId, "二维码在附件里", [image]));
+      await flush();
+
+      assert.equal(h.replies.at(-1)?.text, "二维码在附件里");
+      assert.deepEqual(h.uploads, [image]);
+      assert.equal(h.mediaReplies[0]?.kind, "image");
+      assert.equal(h.mediaReplies[0]?.messageId, "om_trigger");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refetches presented files when turn_ended carries no timeline", async () => {
+    const root = mkdtempSync(join(tmpdir(), "lark-bot-present-fetch-"));
+    try {
+      const image = join(root, "qr.png");
+      writeFileSync(image, "png");
+      const fetched: string[] = [];
+      const h = makeHarness(baseValues({ attachmentSend: true }), {
+        fetchPresentedFiles: async (agentId) => {
+          fetched.push(agentId);
+          return [image];
+        },
+      });
+      await h.dispatch.handleMessageEvent(groupEvent({ message_id: "om_trigger", content: "@_user_1 出二维码" }));
+      await flush();
+
+      // The daemon blanks turn_ended.timeline, so only the refetch can find it.
+      h.dispatch.handleTurnEnded(turnEnded(h.agentId, "二维码在附件里"));
+      await flush();
+
+      assert.deepEqual(fetched, [h.agentId]);
+      assert.deepEqual(h.uploads, [image]);
+      assert.equal(h.mediaReplies[0]?.kind, "image");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not forward presented files when attachment sending is off", async () => {
+    const root = mkdtempSync(join(tmpdir(), "lark-bot-present-off-"));
+    try {
+      const image = join(root, "qr.png");
+      writeFileSync(image, "png");
+      const h = makeHarness(baseValues({ attachmentSend: false }));
+      await h.dispatch.handleMessageEvent(groupEvent({ message_id: "om_trigger", content: "@_user_1 出二维码" }));
+      await flush();
+
+      h.dispatch.handleTurnEnded(turnEnded(h.agentId, "二维码在附件里", [image]));
+      await flush();
+
+      assert.equal(h.replies.at(-1)?.text, "二维码在附件里");
+      assert.deepEqual(h.uploads, []);
+      assert.deepEqual(h.mediaReplies, []);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("skips presented files outside the allowed roots", async () => {
+    const h = makeHarness(baseValues({ attachmentSend: true }));
+    await h.dispatch.handleMessageEvent(groupEvent({ message_id: "om_trigger", content: "@_user_1 出二维码" }));
+    await flush();
+
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "二维码在附件里", ["/etc/hosts"]));
+    await flush();
+
+    assert.equal(h.replies.at(-1)?.text, "二维码在附件里");
+    assert.deepEqual(h.uploads, []);
+    assert.deepEqual(h.mediaReplies, []);
   });
 });
 

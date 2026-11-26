@@ -107,7 +107,13 @@ import { SlidingWindowLimiter, formatRetryAfter } from "./rate-limit.ts";
 import { parseCommand, runCommand } from "./commands.ts";
 import { createProgressTracker, type ProgressTracker } from "./progress.ts";
 import { createCronScheduler, type CronJob } from "./cron.ts";
-import { createOutboxWatcher, isInsideRoots, type OutboxRequest } from "./attachments.ts";
+import {
+  createOutboxWatcher,
+  isInsideRoots,
+  presentedFilesFromTimeline,
+  splitPresentedFiles,
+  type OutboxRequest,
+} from "./attachments.ts";
 import {
   buildIssueActionCard,
   buildIssueCard,
@@ -166,6 +172,11 @@ export interface DispatcherOptions {
   resolveProvider?: (provider: string, model: string) => Promise<string>;
   /** Fallback reply lookup when turn_ended carries no assistant text. */
   fetchLastReply?: (agentId: string) => Promise<string | null>;
+  /**
+   * Fallback attachment lookup: newer daemons blank `turn_ended.timeline`, so
+   * the dispatcher refetches after the reply to find `present` calls.
+   */
+  fetchPresentedFiles?: (agentId: string) => Promise<string[]>;
   /**
    * Backoff after each failed reply send. The number of entries also sets the
    * retry budget: one initial attempt plus one per delay. Tests shrink this so
@@ -2243,10 +2254,13 @@ export function createDispatcher(options: DispatcherOptions) {
         break;
       }
     }
+    const presentedFiles = presentedFilesFromTimeline(event.timeline);
     void sessions.handleTurnEnded(event.agent.id, {
       outcome: event.outcome.kind,
       lastText,
       lastError: event.outcome.kind === "failed" ? event.outcome.error.message : null,
+      agentId: event.agent.id,
+      ...(presentedFiles.length > 0 ? { presentedFiles } : {}),
     });
   }
 
@@ -3235,6 +3249,26 @@ export function createDispatcher(options: DispatcherOptions) {
       });
     }
     const sent = await send(cliPath, messageId, body, values, format, footer);
+    if (sent && binding && meta && !guestTopic && values.attachmentSend && meta.outcome.outcome === "completed") {
+      let presented = meta.outcome.presentedFiles ?? [];
+      if (presented.length === 0 && options.fetchPresentedFiles && meta.outcome.agentId) {
+        // Newer daemons intentionally blank the turn_ended timeline, so the
+        // present calls have to come from a post-reply refetch.
+        presented = await options.fetchPresentedFiles(meta.outcome.agentId).catch((error) => {
+          log("读取 present 附件失败", error instanceof Error ? error.message : String(error));
+          return [];
+        });
+      }
+      if (presented.length > 0) {
+        await forwardPresentedFiles({
+          cliPath,
+          values,
+          binding,
+          target: messageId,
+          paths: presented,
+        });
+      }
+    }
     // Guest answers never @ anyone: the room already knows who asked, and the
     // owner's mention preference was not written for guest turns.
     if (sent && meta && binding && !isGuestTopicKey(meta.topicKey ?? topicKey)) {
@@ -3377,6 +3411,94 @@ export function createDispatcher(options: DispatcherOptions) {
 
   // ── Outbound attachments ───────────────────────────────────────
 
+  /** Files already sent under one trigger message, to avoid double delivery. */
+  const sentMediaKeys = new Set<string>();
+
+  /**
+   * Directories an outbound attachment may come from: the binding's cwd, the
+   * system temp dir, plugin data, and every active Paseo workspace. The last
+   * group matters when a turn works across repos (for example generating a
+   * mini-program QR code in another checkout) and then presents the file.
+   */
+  async function attachmentRoots(binding: BotValues["chats"][number]): Promise<string[]> {
+    const roots = [resolve(resolveCwd(binding.cwd)), tmpdir(), "/tmp", options.pluginDataDir ?? ""].filter(Boolean);
+    if (options.paseo.workspaces) {
+      try {
+        const listed = await options.paseo.workspaces.list();
+        for (const entry of listed.entries ?? []) {
+          const directory = entry.workspaceDirectory ?? entry.projectRootPath;
+          if (directory) roots.push(resolve(directory));
+        }
+      } catch (error) {
+        log("读取工作区目录失败，附件仅允许绑定目录与临时目录", error instanceof Error ? error.message : String(error));
+      }
+    }
+    return [...new Set(roots)];
+  }
+
+  function checkAttachmentPath(path: string, roots: string[], maxMb: number): string {
+    const absolute = resolve(path);
+    if (!isInsideRoots(absolute, roots)) {
+      throw new Error(`路径不在允许的目录内：${absolute}`);
+    }
+    if (!existsSync(absolute)) throw new Error(`文件不存在：${absolute}`);
+    const stats = statSync(absolute);
+    if (!stats.isFile()) throw new Error(`不是文件：${absolute}`);
+    if (stats.size > maxMb * 1024 * 1024) {
+      throw new Error(`文件超过 ${maxMb}MB：${basename(absolute)}`);
+    }
+    return absolute;
+  }
+
+  function rememberSentMedia(target: string, absolute: string): void {
+    sentMediaKeys.add(`${target}:${absolute}`);
+    while (sentMediaKeys.size > 500) {
+      const oldest = sentMediaKeys.keys().next().value;
+      if (!oldest) break;
+      sentMediaKeys.delete(oldest);
+    }
+  }
+
+  async function sendAttachment(
+    context: {
+      cliPath: string;
+      values: BotValues;
+      target: string;
+      roots: string[];
+    },
+    path: string,
+    kind: "image" | "file",
+    index: number,
+  ): Promise<boolean> {
+    const absolute = checkAttachmentPath(path, context.roots, context.values.attachmentMaxMb);
+    const dedupeKey = `${context.target}:${absolute}`;
+    if (sentMediaKeys.has(dedupeKey)) return false;
+    if (kind === "image") {
+      const key = await sendImage(context.cliPath, absolute);
+      await replyWithMedia({
+        cliPath: context.cliPath,
+        messageId: context.target,
+        kind: "image",
+        key,
+        replyInThread: context.values.replyInThread,
+        idempotencyKey: `la-${createHash("sha256").update(`${context.target}:img:${absolute}:${index}`).digest("hex").slice(0, 40)}`,
+      });
+    } else {
+      const name = basename(absolute);
+      const key = await sendFile(context.cliPath, absolute, name);
+      await replyWithMedia({
+        cliPath: context.cliPath,
+        messageId: context.target,
+        kind: "file",
+        key,
+        replyInThread: context.values.replyInThread,
+        idempotencyKey: `la-${createHash("sha256").update(`${context.target}:file:${absolute}:${index}`).digest("hex").slice(0, 40)}`,
+      });
+    }
+    rememberSentMedia(context.target, absolute);
+    return true;
+  }
+
   async function processAttachmentRequest(request: OutboxRequest): Promise<void> {
     const values = await currentValues();
     if (!values.attachmentSend) {
@@ -3392,51 +3514,63 @@ export function createDispatcher(options: DispatcherOptions) {
       latestSeen.get(request.chatId);
     if (!target) throw new Error("找不到可回复的消息（该会话还没有触发过机器人）");
 
-    const roots = [resolve(resolveCwd(binding.cwd)), tmpdir(), options.pluginDataDir ?? ""].filter(Boolean);
-    const maxBytes = values.attachmentMaxMb * 1024 * 1024;
-    const check = (path: string): string => {
-      const absolute = resolve(path);
-      if (!isInsideRoots(absolute, roots)) {
-        throw new Error(`路径不在允许的目录内：${absolute}`);
-      }
-      if (!existsSync(absolute)) throw new Error(`文件不存在：${absolute}`);
-      const stats = statSync(absolute);
-      if (!stats.isFile()) throw new Error(`不是文件：${absolute}`);
-      if (stats.size > maxBytes) {
-        throw new Error(`文件超过 ${values.attachmentMaxMb}MB：${basename(absolute)}`);
-      }
-      return absolute;
-    };
+    const roots = await attachmentRoots(binding);
+    const media = { cliPath, values, target, roots };
 
+    let images = 0;
     for (const [index, path] of request.images.entries()) {
-      const absolute = check(path);
-      const key = await sendImage(cliPath, absolute);
-      await replyWithMedia({
-        cliPath,
-        messageId: target,
-        kind: "image",
-        key,
-        replyInThread: values.replyInThread,
-        idempotencyKey: `la-${createHash("sha256").update(`${target}:img:${absolute}:${index}`).digest("hex").slice(0, 40)}`,
-      });
+      if (await sendAttachment(media, path, "image", index)) images += 1;
     }
+    let files = 0;
     for (const [index, path] of request.files.entries()) {
-      const absolute = check(path);
-      const name = basename(absolute);
-      const key = await sendFile(cliPath, absolute, name);
-      await replyWithMedia({
-        cliPath,
-        messageId: target,
-        kind: "file",
-        key,
-        replyInThread: values.replyInThread,
-        idempotencyKey: `la-${createHash("sha256").update(`${target}:file:${absolute}:${index}`).digest("hex").slice(0, 40)}`,
-      });
+      if (await sendAttachment(media, path, "file", index)) files += 1;
     }
     if (request.message) {
       await send(cliPath, target, request.message, values, binding.replyFormat);
     }
-    log(`已回传附件 ${request.images.length} 张图片、${request.files.length} 个文件`);
+    log(`已回传附件 ${images} 张图片、${files} 个文件`);
+  }
+
+  /**
+   * Forward files the agent gave to the Paseo client with `present`. Models
+   * often reach for that tool instead of the outbox helper; without this the
+   * Feishu side only sees the text "见附件" and no attachment.
+   */
+  async function forwardPresentedFiles(options: {
+    cliPath: string;
+    values: BotValues;
+    binding: BotValues["chats"][number];
+    target: string;
+    paths: readonly string[];
+  }): Promise<void> {
+    if (!options.values.attachmentSend || options.paths.length === 0) return;
+    const { images, files } = splitPresentedFiles(options.paths);
+    const roots = await attachmentRoots(options.binding);
+    const media = {
+      cliPath: options.cliPath,
+      values: options.values,
+      target: options.target,
+      roots,
+    };
+    let sentImages = 0;
+    let sentFiles = 0;
+    for (const [index, path] of images.entries()) {
+      try {
+        if (await sendAttachment(media, path, "image", index)) sentImages += 1;
+      } catch (error) {
+        log("转发 present 图片失败", `${path}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    for (const [index, path] of files.entries()) {
+      try {
+        if (await sendAttachment(media, path, "file", index)) sentFiles += 1;
+      } catch (error) {
+        log("转发 present 文件失败", `${path}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (sentImages + sentFiles > 0) {
+      log(`已转发 present 附件 ${sentImages} 张图片、${sentFiles} 个文件`);
+    }
   }
 
   const outboxWatcher = options.attachmentOutboxDir

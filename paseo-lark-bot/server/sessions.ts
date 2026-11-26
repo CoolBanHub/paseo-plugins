@@ -155,7 +155,8 @@ function defaultSystemPrompt(
         "需要把本地生成的图片/文件投递给用户时，运行：\n" +
         `  ${helperPath} --image /绝对/路径/图.png\n` +
         `  ${helperPath} --file /绝对/路径/报告.pdf\n` +
-        "只用于回传你生成、且用户需要看到的附件；路径必须在该会话的工作目录或系统临时目录内。" +
+        "只用于回传你生成、且用户需要看到的附件。只在回答里写文件路径或说「见附件」不会发送文件；说「见附件」前必须确认上面命令已执行成功。\n" +
+        "路径必须在该会话的工作目录、已打开的 Paseo 工作区、系统临时目录或插件数据目录内；文件在范围外的仓库时，先复制到 /tmp 或 $TMPDIR 再回传。" +
         "普通回答仍按正常消息发送，不要重复文件路径。" +
         fallback,
     );
@@ -478,6 +479,10 @@ export interface TurnOutcome {
   durationMs?: number;
   /** Provider-reported tokens/cost for this turn, when available. */
   usage?: TurnUsage | null;
+  /** Absolute paths the agent presented to the Paseo client this turn. */
+  presentedFiles?: string[];
+  /** Agent that produced the turn; used for post-reply timeline lookups. */
+  agentId?: string;
 }
 
 interface QueueItem {

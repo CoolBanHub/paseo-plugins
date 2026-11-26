@@ -5,7 +5,7 @@ import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { installMembersHelper, installOutboxHelper, isInsideRoots, outboxRequestSchema } from "../server/attachments.ts";
+import { installMembersHelper, installOutboxHelper, isInsideRoots, outboxRequestSchema, presentedFilesFromTimeline, splitPresentedFiles } from "../server/attachments.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -97,5 +97,62 @@ describe("isInsideRoots", () => {
     assert.equal(isInsideRoots("/work/project", ["/work/project"]), true);
     assert.equal(isInsideRoots("/work/project2/a.png", ["/work/project"]), false);
     assert.equal(isInsideRoots("/tmp/a.png", ["/work/project", "/tmp"]), true);
+  });
+});
+
+describe("presented files", () => {
+  it("extracts paths from completed present tool calls", () => {
+    const files = presentedFilesFromTimeline([
+      { type: "tool_call", name: "present", status: "completed", detail: { type: "plain_text", text: "Presented /tmp/chart.png" } },
+      { type: "tool_call", name: "bash", status: "completed", detail: { type: "plain_text", text: "Presented /tmp/ignored.png" } },
+      { type: "tool_call", name: "present", status: "failed", detail: { type: "plain_text", text: "Presented /tmp/failed.png" } },
+      { type: "assistant_message", text: "见附件" },
+    ]);
+    assert.deepEqual(files, ["/tmp/chart.png"]);
+  });
+
+  it("ignores present calls from earlier turns", () => {
+    const files = presentedFilesFromTimeline([
+      { type: "tool_call", name: "present", status: "completed", detail: { type: "plain_text", text: "Presented /tmp/old.png" } },
+      { type: "assistant_message", text: "上一轮" },
+      { type: "user_message", text: "新一轮" },
+      { type: "tool_call", name: "present", status: "completed", detail: { type: "plain_text", text: "Presented /tmp/new.png" } },
+    ]);
+    assert.deepEqual(files, ["/tmp/new.png"]);
+  });
+
+  it("dedupes paths, handles multiple files and caps the request", () => {
+    const files = presentedFilesFromTimeline([
+      {
+        type: "tool_call",
+        name: "present",
+        status: "completed",
+        detail: { type: "plain_text", text: "Presented /tmp/a.png, /tmp/b.pdf\nPresented /tmp/a.png" },
+      },
+      {
+        type: "tool_call",
+        name: "present",
+        status: "completed",
+        detail: { files: [{ path: "/tmp/c.jpg" }, { filePath: "/tmp/d.txt" }] },
+      },
+    ]);
+    assert.deepEqual(files, ["/tmp/a.png", "/tmp/b.pdf", "/tmp/c.jpg", "/tmp/d.txt"]);
+
+    const capped = presentedFilesFromTimeline([
+      {
+        type: "tool_call",
+        name: "present",
+        status: "completed",
+        detail: { text: "Presented " + Array.from({ length: 7 }, (_, i) => `/tmp/${i}.png`).join(" ") },
+      },
+    ]);
+    assert.equal(capped.length, 6);
+  });
+
+  it("splits images from other files by extension", () => {
+    assert.deepEqual(splitPresentedFiles(["/tmp/a.png", "/tmp/b.pdf", "/tmp/c.JPG", "/tmp/d.webp"]), {
+      images: ["/tmp/a.png", "/tmp/c.JPG", "/tmp/d.webp"],
+      files: ["/tmp/b.pdf"],
+    });
   });
 });

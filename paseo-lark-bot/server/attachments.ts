@@ -263,3 +263,86 @@ export function isInsideRoots(candidate: string, roots: Iterable<string>): boole
   }
   return false;
 }
+
+const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]);
+const ABSOLUTE_PATH = /\/[^\s"'<>]+/g;
+const TRAILING_PUNCTUATION = /[),.;:!?，。；：！？）】]+$/u;
+
+function pathsInText(text: string): string[] {
+  const found: string[] = [];
+  for (const match of text.matchAll(ABSOLUTE_PATH)) {
+    const path = match[0].replace(TRAILING_PUNCTUATION, "");
+    if (path.length > 1) found.push(path);
+  }
+  return found;
+}
+
+/**
+ * Files the agent handed to the Paseo client with the `present` tool. The
+ * Paseo timeline renders those deliverables, but the Feishu bridge only sends
+ * text, so the dispatcher forwards them at turn end. Extraction is pure; path
+ * validation and size limits happen right before upload.
+ */
+export function presentedFilesFromTimeline(timeline: readonly object[]): string[] {
+  const files: string[] = [];
+  const seen = new Set<string>();
+  // Scope to the current turn even when the host sends the full timeline:
+  // only present calls after the latest prompt belong to this reply.
+  let start = 0;
+  for (let index = timeline.length - 1; index >= 0; index -= 1) {
+    if ((timeline[index] as Record<string, unknown>).type === "user_message") {
+      start = index + 1;
+      break;
+    }
+  }
+  for (let index = start; index < timeline.length; index += 1) {
+    const item = timeline[index] as Record<string, unknown>;
+    if (item.type !== "tool_call") continue;
+    if (String(item.name ?? "").toLowerCase() !== "present") continue;
+    if (item.status === "failed" || item.status === "canceled") continue;
+    const detail = item.detail;
+    const candidates: string[] = [];
+    if (typeof detail === "string") {
+      candidates.push(detail);
+    } else if (detail && typeof detail === "object") {
+      const record = detail as Record<string, unknown>;
+      for (const key of ["text", "path", "filePath", "file_path", "name"]) {
+        if (typeof record[key] === "string") candidates.push(record[key] as string);
+      }
+      for (const key of ["files", "paths", "attachments"]) {
+        const value = record[key];
+        if (!Array.isArray(value)) continue;
+        for (const entry of value) {
+          if (typeof entry === "string") candidates.push(entry);
+          else if (entry && typeof entry === "object") {
+            const entryRecord = entry as Record<string, unknown>;
+            for (const pathKey of ["path", "filePath", "file_path"]) {
+              if (typeof entryRecord[pathKey] === "string") candidates.push(entryRecord[pathKey] as string);
+            }
+          }
+        }
+      }
+    }
+    for (const candidate of candidates) {
+      for (const path of pathsInText(candidate)) {
+        if (seen.has(path)) continue;
+        seen.add(path);
+        files.push(path);
+      }
+    }
+    if (files.length >= MAX_FILES_PER_REQUEST) return files.slice(0, MAX_FILES_PER_REQUEST);
+  }
+  return files;
+}
+
+/** Split presented paths into images and files by extension. */
+export function splitPresentedFiles(paths: readonly string[]): { images: string[]; files: string[] } {
+  const images: string[] = [];
+  const files: string[] = [];
+  for (const path of paths) {
+    const dot = path.lastIndexOf(".");
+    const extension = dot >= 0 ? path.slice(dot).toLowerCase() : "";
+    (IMAGE_EXTENSIONS.has(extension) ? images : files).push(path);
+  }
+  return { images, files };
+}

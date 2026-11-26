@@ -1676,7 +1676,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
             />
             <ToggleRow
               label="回传生成的附件"
-              hint="允许智能体通过 lark-bot-send 把图片/文件发回话题（路径限定在工作目录或临时目录）"
+              hint="允许智能体通过 lark-bot-send 把图片/文件发回话题；智能体用 present 交付的文件也会补发（路径限工作目录、已打开的 Paseo 工作区或临时目录）"
               value={draft.attachmentSend}
               onChange={(value) => patchDraft({ attachmentSend: value })}
             />

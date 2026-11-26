@@ -40,7 +40,7 @@ import {
 import { resolveCwd, type SessionPaseoApi } from "./server/sessions.ts";
 import { lastAssistantText } from "./server/timeline.ts";
 import { resolveFfmpeg } from "./server/media.ts";
-import { installMembersHelper, installOutboxHelper } from "./server/attachments.ts";
+import { installMembersHelper, installOutboxHelper, presentedFilesFromTimeline } from "./server/attachments.ts";
 import { renderDoctorReport, runDoctorChecks } from "./server/doctor.ts";
 import {
   DSH_DEFAULT_PERMISSION,
@@ -249,6 +249,21 @@ function ensureDispatcher(
           if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 300));
         }
         return null;
+      },
+      fetchPresentedFiles: async (agentId: string) => {
+        // turn_ended.timeline is intentionally blank on 0.16+; refetch the
+        // same tail the reply fallback uses and extract `present` calls. The
+        // present call precedes the final answer, so one read is enough.
+        try {
+          const payload = await api.agents.ref(agentId).timeline?.refetch({ limit: 100 });
+          const items = (payload?.entries ?? [])
+            .map((entry) => entry.item)
+            .filter((item): item is NonNullable<typeof item> => Boolean(item));
+          return presentedFilesFromTimeline(items);
+        } catch {
+          // Older hosts or missing permissions: no attachment fallback.
+          return [];
+        }
       },
     });
   }
