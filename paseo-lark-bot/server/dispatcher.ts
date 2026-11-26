@@ -3373,7 +3373,7 @@ export function createDispatcher(options: DispatcherOptions) {
   // ── Emoji receipts ─────────────────────────────────────────────
 
   async function addReceipt(cliPath: string, messageId: string): Promise<void> {
-    if (valuesCache.ackMode !== "reaction") return;
+    if (valuesCache.ackMode !== "reaction" && valuesCache.ackMode !== "reaction-done") return;
     try {
       const reactionId = await reactAdd({ cliPath, messageId, emojiType: "OnIt" });
       if (reactionId) {
@@ -3401,7 +3401,7 @@ export function createDispatcher(options: DispatcherOptions) {
     } catch (error) {
       log("移除表情回执失败", error instanceof Error ? error.message : String(error));
     }
-    if (!ok) return;
+    if (!ok || valuesCache.ackMode !== "reaction-done") return;
     try {
       await reactAdd({ cliPath, messageId, emojiType: "DONE" });
     } catch (error) {

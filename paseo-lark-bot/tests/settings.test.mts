@@ -151,7 +151,7 @@ describe("chat binding schema", () => {
   });
 
   it("accepts one ack mode at a time and rejects combinations", () => {
-    for (const mode of ["reaction", "text", "off"] as const) {
+    for (const mode of ["reaction", "reaction-done", "text", "off"] as const) {
       assert.equal(botValuesSchema.parse({ ackMode: mode }).ackMode, mode);
     }
     assert.equal(botValuesSchema.safeParse({ ackMode: "both" }).success, false);

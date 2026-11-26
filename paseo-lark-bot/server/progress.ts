@@ -1,8 +1,8 @@
 /**
  * Live progress card for a running turn. The card is sent once and patched in
  * place while the agent works; Feishu does not notify on a card update, so the
- * DONE reaction (added by the dispatcher) is what tells the room the answer is
- * ready.
+ * final text reply tells the room the answer is ready. `reaction-done` rooms
+ * additionally get the dispatcher's DONE reaction.
  *
  * Updates are throttled: Feishu rate-limits card PATCHes and a busy coding
  * turn can emit dozens of tool events per second.

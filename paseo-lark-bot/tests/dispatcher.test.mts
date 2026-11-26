@@ -2349,13 +2349,24 @@ describe("reply splitting and receipts", () => {
     assert.match(h.replies[h.replies.length - 1]?.text ?? "", /\/\d+）/);
   });
 
-  it("adds OnIt and DONE reactions around a turn in reaction mode", async () => {
-    const values = baseValues({ ackMode: "reaction" });
-    const h = makeHarness(values);
+  it("removes OnIt without adding DONE in reaction mode", async () => {
+    const h = makeHarness(baseValues({ ackMode: "reaction" }));
     await h.dispatch.handleMessageEvent(groupEvent({ message_id: "om_react", content: "@_user_1 处理" }));
     await flush();
     assert.deepEqual(h.reactions[0], { messageId: "om_react", emojiType: "OnIt" });
     assert.equal(h.replies.length, 0, "reaction mode must not send a text ack");
+    h.dispatch.handleTurnEnded(turnEnded("agent-1", "完成"));
+    await flush();
+    assert.equal(h.removedReactions.length, 1);
+    assert.ok(!h.reactions.some((reaction) => reaction.emojiType === "DONE"));
+  });
+
+  it("adds OnIt and DONE reactions around a turn in reaction-done mode", async () => {
+    const h = makeHarness(baseValues({ ackMode: "reaction-done" }));
+    await h.dispatch.handleMessageEvent(groupEvent({ message_id: "om_react", content: "@_user_1 处理" }));
+    await flush();
+    assert.deepEqual(h.reactions[0], { messageId: "om_react", emojiType: "OnIt" });
+    assert.equal(h.replies.length, 0, "reaction-done mode must not send a text ack");
     h.dispatch.handleTurnEnded(turnEnded("agent-1", "完成"));
     await flush();
     assert.equal(h.removedReactions.length, 1);

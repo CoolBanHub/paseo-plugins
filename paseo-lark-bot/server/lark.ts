@@ -699,7 +699,7 @@ export async function removeReaction(options: {
 /**
  * Patch an interactive card in place. Feishu expects `content` as a
  * stringified card JSON; updates do not push a notification, which is why the
- * dispatcher adds a DONE reaction when the turn finishes.
+ * final reply (and optionally a DONE reaction) marks completion.
  */
 export async function updateCard(options: {
   cliPath: string;

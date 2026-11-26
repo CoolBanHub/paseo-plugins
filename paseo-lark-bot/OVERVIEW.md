@@ -15,7 +15,7 @@
   │                   └→ agent.turn_ended 统一回复：lark-cli im +messages-reply 挂回原消息话题
   ├→ 问题跟踪：绑定群的新话题根消息（未 @ 也写）upsert 到多维表格；@ 时推进状态
   ├→ lark-cli event consume card.action.trigger（问题卡片、命令卡片回调）
-  └→ lark-cli im reactions create/delete（OnIt / DONE 表情回执）
+  └→ lark-cli im reactions create/delete（OnIt 表情，`reaction-done` 另加 DONE）
 附件回传：智能体运行 bin/lark-bot-send 把请求写入 outbox/，插件上传后回复到话题
 定时任务：cron-jobs.json 按本地时间触发一次性会话，结果发回绑定会话
 普通权限请求 → 默认只在 Paseo 处理；开启通知后发到话题
@@ -42,7 +42,7 @@ dsh ask_user_question → 开启 questionCards 后以交互卡片发到话题，
     - `im:message.group_at_msg.include_bot:readonly`：接收群里其他机器人 @ 本机器人的消息；
     - `application:bot.basic_info:read`：读取机器人信息。
   - 交互/附件所需权限：
-    - 消息表情回复的读写权限（开发者后台搜索「表情回复」）：`ackMode=reaction` 时的 OnIt / DONE 表情回执；没有时只影响表情回执，文字回执、消息与回复不受影响；
+    - 消息表情回复的读写权限（开发者后台搜索「表情回复」）：`ackMode=reaction` / `reaction-done` 时的 OnIt 表情（后者另加 DONE）；没有时只影响表情回执，文字回执、消息与回复不受影响；
     - 图片/文件回传需要应用能以机器人身份上传资源（通常随 `im:message:send_as_bot` 一并授予）；上传失败会在插件日志中给出原因。
   - 上下文/媒体/群列表所需权限：
     - `im:message:readonly`：读取消息详情（话题根消息、mget），`card.action.trigger` 自动拉取卡片内容也依赖它；
@@ -79,8 +79,8 @@ host 级设置（`lark_bot`，version 3），在 Paseo 侧边栏的「飞书机�
 | `maxReplyChunks` | `4` | 一条回复最多拆成几段，超出部分截断 |
 | `replySplit` | `true` | 长回复按代码块安全地拆成多条话题回复，而不是直接截断 |
 | `notifyUnmatched` | `false` | 未绑定的会话 @ 机器人时是否回复配置提示 |
-| `ackMode` | `reaction` | 收到 @ 后的回执方式，三选一：`reaction` 在被 @ 的消息上加「处理中」表情、完成后换成完成表情，不额外发消息；`text` 额外回复一条「收到，正在处理」；`off` 不加表情也不回复收到。表情与文字互斥，完成结果始终会回复 |
-| `progressCard` | `true` | 处理中原地更新一张进度卡片（用时、排队、当前工具、最近输出）；卡片更新不会触发飞书推送，完成态靠 DONE 表情提示 |
+| `ackMode` | `reaction` | 收到 @ 后的回执方式，四选一：`reaction` 在被 @ 的消息上加「处理中」表情、完成后移除，不加 DONE，不额外发消息；`reaction-done` 同上但成功时换成 DONE；`text` 额外回复一条「收到，正在处理」；`off` 不加表情也不回复收到。表情与文字互斥，完成结果始终会回复 |
+| `progressCard` | `true` | 处理中原地更新一张进度卡片（用时、排队、当前工具、最近输出）；卡片更新不会触发飞书推送，完成态靠最终回复提示（`reaction-done` 时另有 DONE 表情） |
 | `replyFooter` | `false` | 在回答末尾追加模型、耗时、token/费用页脚 |
 | `rateLimitPerHour` | `20` | 每个发送者每小时可触发的轮次上限（0 = 不限）；命令不消耗额度 |
 | `collabEnabled` | `false` | 允许话题发起人用 `/collab open` 开启限时只读协作；访客使用独立只读会话，默认关闭 |
@@ -154,8 +154,8 @@ host 级设置（`lark_bot`，version 3），在 Paseo 侧边栏的「飞书机�
 
 ## 进度、回执与分段
 
-- 收到一条会触发轮次的消息后，按 `ackMode` 发一种回执：`reaction`（默认）在触发消息上加 `OnIt` 表情，轮次结束（成功、失败或取消）移除它，成功时再加 `DONE`；`text` 回复一条「收到，正在处理」；`off` 不发。表情与文字不会同时出现，避免重复的「已收到」提示。表情是尽力而为：没有 reaction 权限或 API 失败只写日志，不影响回复。
-- 轮次开始时发一张进度卡片（`progressCard`），内容为已用时、排队数、最近的工具调用与一行输出/思考；更新按 2.5 秒节流，结束时原地变成「已完成/失败/已取消」。飞书卡片更新不会推送，所以完成提醒依赖 `DONE` 表情或最终回复。
+- 收到一条会触发轮次的消息后，按 `ackMode` 发一种回执：`reaction`（默认）在触发消息上加 `OnIt` 表情，轮次结束（成功、失败或取消）移除它，**不再加 DONE**；`reaction-done` 与 `reaction` 相同，但成功时再加 `DONE`；`text` 回复一条「收到，正在处理」；`off` 不发。表情与文字不会同时出现，避免重复的「已收到」提示。表情是尽力而为：没有 reaction 权限或 API 失败只写日志，不影响回复。
+- 轮次开始时发一张进度卡片（`progressCard`），内容为已用时、排队数、最近的工具调用与一行输出/思考；更新按 2.5 秒节流，结束时原地变成「已完成/失败/已取消」。飞书卡片更新不会推送，所以完成提醒依赖最终回复；配置 `reaction-done` 时另有 `DONE` 表情。
 - 最终答案仍作为独立话题回复发送（保留 markdown/text/post 格式与接力 @）；卡片只承担过程可见性，不承载最终答案。
 - **AI 改写**（`replyRewrite`）：`turn_ended` 之后、发送之前跑一次一次性 agent（标签 `lark-bot-purpose: rewrite`，`autoArchive`/后台运行，90 秒超时），默认使用当前话题覆盖后的 provider/model；配置了 `rewriteProvider`/`rewriteModel` 时改用独立模型。改写指令选取顺序：`rewriteInstruction` 非空用它 → 否则 `rewriteIgnoreStyle` 用中性压缩指令 → 否则用回复提示词（为空时回退内置通俗化指令）。成功则用改写文本替换最终回复；失败、超时或空结果回退原文，并记录回退原因。`long` 仅对超过 800 字的回复触发；带 @（`<at>`）的回复（包括 `[[@名字]]` 解析出的提及）、失败/取消提示不改写。原文仍完整保留在 Paseo 时间线；`replyFooter` 的 token/费用仍是主轮次数据，不含改写调用。进度卡片会在主轮次结束时先显示已完成，改写后的最终回复可能晚几秒到达。
 - 长回复在 `replySplit` 开启时按行拆分，自动闭合/重开代码围栏，每段带 `（1/3）` 标记；超过 `maxReplyChunks` 的尾部截断并提示去 Paseo 查看。关闭后恢复旧的单条截断行为。
@@ -299,7 +299,7 @@ npm run typecheck
 - **重启恢复是尽力而为**：pending-turn 在轮次开始时同步写入，但 SIGKILL/断电可能丢最后一次写；手动在 Paseo 给 agent 发消息产生的轮次如果恰好在重启后结束，也可能被当作恢复轮次补发到飞书。
 - 一次性命名（`title`）与 AI 改写（`rewrite`）会话都带 `lark-bot-purpose` 标签，伴生插件可据此跳过这些辅助会话的生命周期通知。
 - workspace 以**解析后的 `cwd`** 为键：同一目录共用一个「飞书任务」，不同目录各自创建。绑定改 `cwd` 后，新话题或 `/new` 会使用新目录的 workspace；已有话题的旧 agent 仍留在原 workspace，不会自动迁移。旧版本按首次目录创建的「飞书任务」不会被自动改名或迁移；新目录没有同名 workspace 时会新建，已有同目录的则复用。`workspacePerBinding` 仍可强制每个会话独立。
-- **进度卡片不是可靠通道**：卡片 PATCH 受飞书限流与 30KB 上限影响，失败时只写日志并保留旧卡；最终答案始终单独发送，不依赖卡片。卡片更新不会推送，完成提示依赖 `DONE` 表情或最终回复。
+- **进度卡片不是可靠通道**：卡片 PATCH 受飞书限流与 30KB 上限影响，失败时只写日志并保留旧卡；最终答案始终单独发送，不依赖卡片。卡片更新不会推送，完成提示依赖最终回复；配置 `reaction-done` 时另有 `DONE` 表情。
 - **`present` 兜底不是强保证**：只有当 refetch 到的时间线里仍有 `present` 工具调用、且 detail 文本是可解析的绝对路径时才转发；路径含空格、provider 改写了工具名、时间线省略工具调用或 refetch 失败时不会转发，仍需智能体调用 `lark-bot-send`。附件在最终文字之后发送，若上传失败只写日志，文字里的「见附件」可能仍然存在。
 - `/stop` 只能清空本地排队；Paseo 插件 API 目前没有 `cancelAgent`，已在执行的轮次不会被中断，完成后仍会回复。因此看门狗不会仅凭超时重建会话；仍在运行时只提醒，确认 Agent 已不存在才重建。
 - 定时任务使用 daemon 本地时区、分钟粒度，停机期间错过的触发不补跑；任务存在 `cron-jobs.json`，增删改需在会话里用 `/cron`，运行状态页只读。插件要等第一次拿到 PaseoApi（收到消息或打开设置页触发的状态请求）后才启动调度器；守护进程重启后如果一直没有任何事件，任务会延后到下一次交互。

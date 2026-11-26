@@ -121,9 +121,11 @@ export const REPLY_REWRITE_OPTIONS: ReadonlyArray<{
 /**
  * How a triggering message is acknowledged. Reaction and text are mutually
  * exclusive by design: the emoji already tells the room the bot is working,
- * so an extra text ack is duplicate noise. `off` keeps a quiet channel.
+ * so an extra text ack is duplicate noise. `reaction` removes the processing
+ * emoji when the turn ends; `reaction-done` additionally swaps in DONE, which
+ * some rooms find noisy. `off` keeps a quiet channel.
  */
-export const ackModeSchema = z.enum(["reaction", "text", "off"]);
+export const ackModeSchema = z.enum(["reaction", "reaction-done", "text", "off"]);
 export type AckMode = z.output<typeof ackModeSchema>;
 
 export const ACK_MODE_OPTIONS: ReadonlyArray<{
@@ -133,8 +135,13 @@ export const ACK_MODE_OPTIONS: ReadonlyArray<{
 }> = [
   {
     value: "reaction",
-    label: "表情回执",
-    hint: "在被 @ 的消息上加「处理中」表情，完成后换成完成表情；不额外发消息。",
+    label: "处理中表情",
+    hint: "在被 @ 的消息上加「处理中」表情，完成后移除；不再加 DONE 表情。",
+  },
+  {
+    value: "reaction-done",
+    label: "处理中 + 完成表情",
+    hint: "处理中加「处理中」表情，完成后换成 DONE；不额外发消息。",
   },
   {
     value: "text",
@@ -400,17 +407,18 @@ export const botValuesSchema = z.object({
   /** Reply with a hint when an unconfigured chat @-mentions the bot. */
   notifyUnmatched: z.boolean().default(false),
   /**
-   * Single visible receipt style for a triggering message: an OnIt/DONE
-   * reaction, an explicit "received, working on it" text reply, or nothing.
-   * The two visible styles are mutually exclusive so a reaction never comes
-   * with a duplicate text ack.
+   * Single visible receipt style for a triggering message: an OnIt reaction
+   * (optionally followed by DONE), an explicit "received, working on it" text
+   * reply, or nothing. The two visible styles are mutually exclusive so a
+   * reaction never comes with a duplicate text ack.
    */
   ackMode: ackModeSchema.default("reaction"),
   /**
    * Keep one live progress card per topic while a turn runs: elapsed time,
    * queue depth, current tool and the latest output line. Requires the
    * app to be able to send interactive cards; card updates never push a
-   * notification, so the DONE reaction marks completion.
+   * notification, so the final reply (or the optional DONE reaction) marks
+   * completion.
    */
   progressCard: z.boolean().default(true),
   /** Split long replies into thread parts. */
