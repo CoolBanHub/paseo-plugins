@@ -72,6 +72,13 @@ export const subagentSyncTiming = {
   subagentPollMs: 2000,
   /** Delay before re-reading a just-ended child to catch late-persisted rows. */
   backfillMs: 2500,
+  /** Safety re-read while a background turn is open, in case its end was not pushed. */
+  backgroundPollMs: 15000,
+  /**
+   * How long an interrupt may be followed by the prompt that replaces the
+   * turn before its leftover background tasks are cancelled.
+   */
+  stopGraceMs: 2000,
 };
 
 // Labels and descriptions mirror the ZCode desktop app's zh-CN strings
@@ -291,6 +298,10 @@ function endedSubagentTurnState(status: string | undefined): "completed" | "fail
 interface TurnState {
   turnId: string;
   started: boolean;
+  /** Runs behind the provider's background turn instead of a Paseo turn of its own. */
+  absorbed?: boolean;
+  /** An absorbed turn that carries a Paseo prompt: it is the prompt's turn. */
+  prompted?: boolean;
   text: string;
   reasoning: string;
   assistantMessageId?: string;
@@ -357,6 +368,28 @@ interface SessionState {
   compactionId?: string;
   compactionTrigger?: "manual" | "auto";
   goalRefreshTimer?: ReturnType<typeof setTimeout>;
+  /**
+   * Provider-owned Paseo turn standing in for ZCode background work (a running
+   * subagent fleet, a background shell) that outlives ZCode's own turn. The
+   * plugin protocol has no background-work channel, so only an open turn keeps
+   * Paseo showing the agent as running. Parents only.
+   */
+  backgroundTurnId?: string;
+  /** Terminal state the open background turn reports once the work drains. */
+  backgroundTurnState?: "completed" | "canceled";
+  /**
+   * A stop or a failed turn ends the background turn for good: leftover work
+   * must not reopen it behind the user's back. Cleared by the next prompt.
+   */
+  backgroundTurnSuspended?: boolean;
+  /** ZCode's latest background task inventory, keyed by task id. */
+  backgroundJobs?: Map<string, Record<string, unknown>>;
+  backgroundReconcileTimer?: ReturnType<typeof setTimeout>;
+  backgroundPollTimer?: ReturnType<typeof setTimeout>;
+  /** Armed by an interrupt; the background tasks are cancelled when it fires. */
+  backgroundStopTimer?: ReturnType<typeof setTimeout>;
+  backgroundReconcileRunning?: boolean;
+  backgroundReconcileQueued?: boolean;
 }
 
 function modelId(ref: { providerId: string; modelId: string }): string {
@@ -554,20 +587,21 @@ function emitTodos(
   });
 }
 
+/** A ZCode background task only counts as finished once it reports a terminal status. */
+function backgroundJobStatus(job: Record<string, unknown>): "running" | "completed" | "failed" | "canceled" {
+  const rawStatus = String(job.status ?? "running").toLowerCase();
+  if (rawStatus === "failed" || rawStatus === "error") return "failed";
+  if (rawStatus === "cancelled" || rawStatus === "canceled") return "canceled";
+  return rawStatus === "completed" || rawStatus === "success" || rawStatus === "done" ? "completed" : "running";
+}
+
 function emitBackgroundJob(
   emit: (event: ProviderEvent) => void,
   state: SessionState,
   job: Record<string, unknown>,
 ): void {
   if (typeof job.taskId !== "string" || !job.taskId) return;
-  const rawStatus = String(job.status ?? "running").toLowerCase();
-  const status = rawStatus === "failed" || rawStatus === "error"
-    ? "failed"
-    : rawStatus === "cancelled" || rawStatus === "canceled"
-      ? "canceled"
-      : rawStatus === "completed" || rawStatus === "success" || rawStatus === "done"
-        ? "completed"
-        : "running";
+  const status = backgroundJobStatus(job);
   const command = typeof job.command === "string" ? job.command : "";
   const output = typeof job.outputTail === "string"
     ? job.outputTail
@@ -1248,6 +1282,18 @@ export function createZcodeProvider(): ProviderRegistration {
               error: { message: `zcode app-server 意外退出${spawnError}，本轮已中止` },
             });
           }
+          // The background turn has no runtime left to stand for either;
+          // leaving it open would keep Paseo showing the agent as running.
+          if (state.backgroundTurnId) {
+            emit({
+              type: "session.turn",
+              sessionId: state.paseoSessionId,
+              turnId: state.backgroundTurnId,
+              state: "failed",
+              error: { message: `zcode app-server 意外退出${spawnError}，后台任务已中止` },
+            });
+            forgetBackgroundTurn(state);
+          }
           emit({
             type: "session.runtime_failed",
             sessionId: state.paseoSessionId,
@@ -1261,6 +1307,7 @@ export function createZcodeProvider(): ProviderRegistration {
       const sessions = new Map<string, SessionState>();
       // Paseo session id -> zcode session id for input handling.
       const zcodeIdFor = new Map<string, string>();
+      let backgroundTurnSeq = 0;
       const permissions = new Map<string, PendingPermission>();
       // Permissions that are never answered must not accumulate forever; at
       // capacity the oldest entries (and their pending-id index rows) go.
@@ -1472,6 +1519,27 @@ export function createZcodeProvider(): ProviderRegistration {
         return undefined;
       };
 
+      /**
+       * Keep ZCode's background task inventory. Snapshots and a
+       * `session.updated` carrying `backgroundJobs` hold the whole list and
+       * replace it; a `session.updated` for one changed task is merged.
+       */
+      const rememberBackgroundJobs = (
+        state: SessionState,
+        jobs: unknown,
+        replace: boolean = false,
+      ): void => {
+        if (!Array.isArray(jobs)) return;
+        const inventory = replace ? new Map<string, Record<string, unknown>>() : new Map(state.backgroundJobs);
+        for (const job of jobs) {
+          if (!job || typeof job !== "object" || Array.isArray(job)) continue;
+          const record = job as Record<string, unknown>;
+          const taskId = String(record.taskId ?? "");
+          if (taskId) inventory.set(taskId, record);
+        }
+        state.backgroundJobs = inventory;
+      };
+
       const applyOfficialState = (state: SessionState, snapshot: Partial<CreateOrResumeResult>): void => {
         if (snapshot.session?.sessionId && snapshot.session.sessionId !== state.zcodeSessionId) {
           throw new Error("ZCode returned a snapshot for a different session");
@@ -1516,6 +1584,7 @@ export function createZcodeProvider(): ProviderRegistration {
         if (typeof snapshot.projection?.contextUsed === "number") {
           state.contextUsed = snapshot.projection.contextUsed;
         }
+        rememberBackgroundJobs(state, snapshot.projection?.backgroundJobs, true);
       };
 
       client.onStateUpdate((update) => {
@@ -1548,6 +1617,8 @@ export function createZcodeProvider(): ProviderRegistration {
         } else if (reason.includes("goal")) {
           scheduleGoalRefresh(state);
         }
+        // A cancelled task changes what the background turn stands for.
+        if (reason.includes("background")) scheduleBackgroundReconcile(state);
         if (patch.target !== undefined) emitGoal(emit, state, patch.target as ZcodeTarget | null);
       });
 
@@ -1864,15 +1935,10 @@ export function createZcodeProvider(): ProviderRegistration {
           sessionId: state.paseoSessionId,
           item: { type: "error", id: `error:${turnId ?? Date.now()}`, message: reason },
         });
-        if (turnId && turn?.started) {
-          emit({
-            type: "session.turn",
-            sessionId: state.paseoSessionId,
-            turnId,
-            state: "failed",
-            error: { message: reason },
-          });
-        }
+        // A failure has to stay visible: background work left running must not
+        // cover it by keeping the agent busy again.
+        state.backgroundTurnSuspended = true;
+        if (turn?.started) settleTurn(state, turn, "failed", { message: reason });
         if (clientMessageId) {
           emit({
             type: "session.prompt_result",
@@ -1881,6 +1947,61 @@ export function createZcodeProvider(): ProviderRegistration {
             result: { type: "failed", error: { message: reason } },
           });
         }
+      };
+
+      /**
+       * Hand a prompt to the Paseo turn its ZCode turn runs in. Behind the
+       * background turn that is the turn already open.
+       */
+      const bindPrompt = (state: SessionState, turn: TurnState, clientMessageId: string): void => {
+        state.pendingClientMessageId = undefined;
+        state.backgroundTurnSuspended = false;
+        if (turn.absorbed) turn.prompted = true;
+        emit({
+          type: "session.prompt_result",
+          sessionId: state.paseoSessionId,
+          clientMessageId,
+          result: { type: "turn", turnId: (turn.absorbed ? state.backgroundTurnId : undefined) ?? turn.turnId },
+        });
+      };
+
+      /**
+       * Report the end of a ZCode turn. A turn absorbed into the background
+       * turn has no Paseo turn of its own: one that carried a prompt ends the
+       * background turn with it, any other only hands over its outcome, which
+       * is reported once nothing else is still running.
+       */
+      const settleTurn = (
+        state: SessionState,
+        turn: TurnState,
+        outcome: "completed" | "canceled" | "failed",
+        error?: { message: string },
+      ): void => {
+        state.turns.delete(turn.turnId);
+        const open = state.backgroundTurnId !== undefined;
+        if (turn.absorbed) {
+          // The background turn is gone already (stopped, failed earlier):
+          // this turn was never announced, so there is nothing to report.
+          if (open) {
+            if (outcome === "failed") {
+              closeBackgroundTurn(state, "failed", error);
+            } else if (turn.prompted) {
+              closeBackgroundTurn(state, outcome);
+            } else {
+              state.backgroundTurnState = outcome;
+            }
+          }
+        } else {
+          if (outcome === "failed") state.backgroundTurnSuspended = true;
+          emit({
+            type: "session.turn",
+            sessionId: state.paseoSessionId,
+            turnId: turn.turnId,
+            state: outcome,
+            error,
+          });
+        }
+        scheduleBackgroundReconcile(state);
       };
 
       client.onSessionEvent((event: ZcodeSessionEvent) => {
@@ -1911,6 +2032,10 @@ export function createZcodeProvider(): ProviderRegistration {
         }
 
         const turn = event.turnId ? turnFor(state, event.turnId) : undefined;
+        // A turn that was never announced to Paseo (it was already running
+        // when the session opened) and now reports behind the background turn
+        // belongs to that turn.
+        if (turn && !turn.started && state.backgroundTurnId) turn.absorbed = true;
 
         switch (event.type) {
           case "turn.started": {
@@ -1920,17 +2045,15 @@ export function createZcodeProvider(): ProviderRegistration {
               turn!.started = true;
               turn!.requestAnchorAt ??= event.timestamp;
               turn!.firstAnchorAt ??= event.timestamp;
-              emit({ type: "session.turn", sessionId: state.paseoSessionId, turnId: event.turnId, state: "started" });
               const clientMessageId = state.pendingClientMessageId;
-              if (clientMessageId) {
-                state.pendingClientMessageId = undefined;
-                emit({
-                  type: "session.prompt_result",
-                  sessionId: state.paseoSessionId,
-                  clientMessageId,
-                  result: { type: "turn", turnId: event.turnId },
-                });
+              // Behind the background turn a new ZCode turn does not open a
+              // second Paseo turn, so Paseo never dips to idle between the two.
+              if (state.backgroundTurnId) {
+                turn!.absorbed = true;
+              } else {
+                emit({ type: "session.turn", sessionId: state.paseoSessionId, turnId: event.turnId, state: "started" });
               }
+              if (clientMessageId) bindPrompt(state, turn!, clientMessageId);
             }
             break;
           }
@@ -2006,13 +2129,17 @@ export function createZcodeProvider(): ProviderRegistration {
             }
             if (typeof payload.taskId === "string") {
               if (backgroundJobVisible(payload)) emitBackgroundJob(emit, state, payload);
+              rememberBackgroundJobs(state, [payload]);
               if (String(payload.taskKind ?? "") === "subagent") scheduleSubagentSync(state, 0);
+              scheduleBackgroundReconcile(state);
             } else if (Array.isArray(payload.backgroundJobs)) {
               const jobs = payload.backgroundJobs as Array<Record<string, unknown>>;
+              rememberBackgroundJobs(state, jobs, true);
               emitVisibleBackgroundJobs(state, jobs);
               if (jobs.some((job) => String(job?.taskKind ?? "") === "subagent")) {
                 scheduleSubagentSync(state, 0);
               }
+              scheduleBackgroundReconcile(state);
             }
             if (!turn) break;
             if (typeof payload.contextWindow === "number") state.contextWindow = payload.contextWindow;
@@ -2166,20 +2293,19 @@ export function createZcodeProvider(): ProviderRegistration {
             closeDecodeWindow(turn);
             if (turn.usageRows === 0) emitTurnUsage(emit, state, turn, usage, event.timestamp);
             const totals = readUsageFields(usage);
-            emit({
-              type: "session.turn",
-              sessionId: state.paseoSessionId,
-              turnId: event.turnId,
-              state: turnState,
-              error:
-                turnState === "failed"
-                  ? { message: String(payload.response || payload.resultType || "turn failed") }
-                  : undefined,
-            });
+            settleTurn(
+              state,
+              turn,
+              turnState,
+              turnState === "failed"
+                ? { message: String(payload.response || payload.resultType || "turn failed") }
+                : undefined,
+            );
             emit({
               type: "session.usage",
               sessionId: state.paseoSessionId,
-              turnId: event.turnId,
+              // An absorbed turn's usage is not a Paseo turn's.
+              ...(turn.absorbed ? {} : { turnId: event.turnId }),
               usage: {
                 inputTokens: totals.inputTokens,
                 outputTokens: totals.outputTokens,
@@ -2188,7 +2314,6 @@ export function createZcodeProvider(): ProviderRegistration {
                 contextWindowUsedTokens: state.contextUsed,
               },
             });
-            state.turns.delete(event.turnId);
             if (state.goalActive) scheduleGoalRefresh(state);
             scheduleSubagentSync(state, subagentSyncTiming.settledMs);
             break;
@@ -2388,6 +2513,7 @@ export function createZcodeProvider(): ProviderRegistration {
               emitCommandNotice(emit, state, "已请求停止后台任务 " + taskId);
               completePrompt(state, clientMessageId);
               scheduleGoalRefresh(state);
+              scheduleBackgroundReconcile(state);
               return;
             }
             case "usage": {
@@ -2538,7 +2664,7 @@ export function createZcodeProvider(): ProviderRegistration {
             // The listing carries the accurate outcome; a running poll only
             // reports coarse completion, so prefer this whenever it arrives.
             record.terminalEmitted = true;
-            scheduleSubagentBackfill(record);
+            scheduleSubagentBackfill(parent, record);
             emit({
               type: "session.turn",
               sessionId: record.paseoSessionId,
@@ -2565,7 +2691,7 @@ export function createZcodeProvider(): ProviderRegistration {
             if (!ref.ended && subagentSnapshotRunning(snapshot)) {
               startSubagentPolling(parent, record);
             } else {
-              scheduleSubagentBackfill(record);
+              scheduleSubagentBackfill(parent, record);
               emit({
                 type: "session.turn",
                 sessionId: record.paseoSessionId,
@@ -2614,8 +2740,10 @@ export function createZcodeProvider(): ProviderRegistration {
        * A child that just ended can report an inactive status before its last
        * rows are persisted, so re-read it briefly and forward anything new.
        */
-      const scheduleSubagentBackfill = (record: SubagentChildRecord): void => {
+      const scheduleSubagentBackfill = (parent: SessionState, record: SubagentChildRecord): void => {
         stopSubagentPolling(record);
+        // An ended child may have been the last of the fleet.
+        scheduleBackgroundReconcile(parent);
         const generation = record.pollGeneration ?? 0;
         let growing = true;
         const tick = async (): Promise<void> => {
@@ -2675,7 +2803,7 @@ export function createZcodeProvider(): ProviderRegistration {
               turnId: `zcode:subagent:${record.childSessionId}`,
               state: String(snapshot.session?.status ?? "") === "error" ? "failed" : "completed",
             });
-            scheduleSubagentBackfill(record);
+            scheduleSubagentBackfill(parent, record);
           } catch (error) {
             log("subagent poll failed", {
               sessionId: record.childSessionId,
@@ -2745,6 +2873,9 @@ export function createZcodeProvider(): ProviderRegistration {
       const closeSubagents = (parent: SessionState): void => {
         for (const timer of parent.subagentSyncTimers ?? []) clearTimeout(timer);
         parent.subagentSyncTimers?.clear();
+        // The background turn stands for that fleet and belongs to the same
+        // Paseo session, so it goes away with it.
+        forgetBackgroundTurn(parent);
         if (!parent.subagents?.size) return;
         for (const record of parent.subagents.values()) {
           stopSubagentPolling(record);
@@ -2753,6 +2884,202 @@ export function createZcodeProvider(): ProviderRegistration {
           zcodeIdFor.delete(record.paseoSessionId);
         }
         parent.subagents.clear();
+      };
+
+      /** True while a ZCode turn of this session has started and not settled. */
+      const zcodeTurnActive = (state: SessionState): boolean =>
+        [...state.turns.values()].some((turn) => turn.started);
+
+      /**
+       * Background work ZCode has reported so far: its task inventory and the
+       * subagent children still being polled. Only a fallback for when the
+       * snapshot read fails; a poll that keeps failing would never retire its
+       * child here.
+       */
+      const knownBackgroundWork = (state: SessionState): boolean =>
+        [...(state.backgroundJobs?.values() ?? [])].some((job) => backgroundJobStatus(job) === "running")
+        || [...(state.subagents?.values() ?? [])].some((record) => record.adopted && !record.terminalEmitted);
+
+      const canTrackBackgroundWork = (state: SessionState): boolean =>
+        !state.child && state.ready && !state.closed;
+
+      /** Drop the background turn without reporting it; its Paseo session is going away. */
+      const forgetBackgroundTurn = (state: SessionState): void => {
+        if (state.backgroundReconcileTimer) clearTimeout(state.backgroundReconcileTimer);
+        if (state.backgroundPollTimer) clearTimeout(state.backgroundPollTimer);
+        clearBackgroundStop(state);
+        state.backgroundReconcileTimer = undefined;
+        state.backgroundPollTimer = undefined;
+        state.backgroundReconcileQueued = false;
+        state.backgroundTurnId = undefined;
+        state.backgroundTurnState = undefined;
+      };
+
+      const closeBackgroundTurn = (
+        state: SessionState,
+        outcome: "completed" | "canceled" | "failed",
+        error?: { message: string },
+      ): void => {
+        const turnId = state.backgroundTurnId;
+        if (!turnId) return;
+        if (outcome === "failed") state.backgroundTurnSuspended = true;
+        forgetBackgroundTurn(state);
+        log("background turn closed", { sessionId: state.paseoSessionId, turnId, outcome });
+        emit({
+          type: "session.turn",
+          sessionId: state.paseoSessionId,
+          turnId,
+          state: outcome,
+          error,
+        });
+      };
+
+      /** Re-check while open even if ZCode never pushes the last task's end. */
+      const armBackgroundPoll = (state: SessionState): void => {
+        if (state.backgroundPollTimer) clearTimeout(state.backgroundPollTimer);
+        const timer = setTimeout(() => {
+          state.backgroundPollTimer = undefined;
+          if (!state.backgroundTurnId) return;
+          armBackgroundPoll(state);
+          scheduleBackgroundReconcile(state, 0);
+        }, subagentSyncTiming.backgroundPollMs);
+        timer.unref?.();
+        state.backgroundPollTimer = timer;
+      };
+
+      /**
+       * Bring the background turn in line with ZCode: open it while background
+       * tasks outlive ZCode's own turn, close it once they and every ZCode turn
+       * are done. Task lifecycle pushes and the subagent listing only trigger
+       * it; the decision reads a fresh snapshot.
+       */
+      const reconcileBackgroundTurn = async (state: SessionState): Promise<void> => {
+        state.backgroundReconcileRunning = true;
+        try {
+          if (!canTrackBackgroundWork(state)) return;
+          let jobs: Array<Record<string, unknown>> | undefined;
+          try {
+            const snapshot = await client.requestOk("session/read", {
+              sessionId: state.zcodeSessionId,
+              messageLimit: 1,
+            }) as unknown as CreateOrResumeResult;
+            if (!canTrackBackgroundWork(state)) return;
+            applyOfficialState(state, snapshot);
+            jobs = (snapshot.projection?.backgroundJobs ?? [])
+              .filter((job): job is Record<string, unknown> => !!job && typeof job === "object" && !Array.isArray(job));
+          } catch (error) {
+            log("background work snapshot unavailable", {
+              sessionId: state.paseoSessionId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          const running = jobs
+            ? jobs.some((job) => backgroundJobStatus(job) === "running")
+            : knownBackgroundWork(state);
+          if (state.backgroundTurnId) {
+            if (!running && !zcodeTurnActive(state)) {
+              closeBackgroundTurn(state, state.backgroundTurnState ?? "completed");
+            }
+            return;
+          }
+          // A prompt about to start owns the next turn, and after a stop or a
+          // failure the leftover work stays out of sight until the next prompt.
+          if (!running || zcodeTurnActive(state) || state.pendingClientMessageId || state.backgroundTurnSuspended) {
+            return;
+          }
+          const turnId = `zcode:background-turn:${++backgroundTurnSeq}`;
+          state.backgroundTurnId = turnId;
+          state.backgroundTurnState = "completed";
+          log("background turn opened", { sessionId: state.paseoSessionId, turnId, tasks: jobs?.length });
+          emit({ type: "session.turn", sessionId: state.paseoSessionId, turnId, state: "started" });
+          armBackgroundPoll(state);
+        } finally {
+          state.backgroundReconcileRunning = false;
+          if (state.backgroundReconcileQueued) {
+            state.backgroundReconcileQueued = false;
+            scheduleBackgroundReconcile(state, 0);
+          }
+        }
+      };
+
+      const scheduleBackgroundReconcile = (
+        state: SessionState,
+        delay: number = subagentSyncTiming.settledMs,
+      ): void => {
+        if (!canTrackBackgroundWork(state)) return;
+        if (state.backgroundReconcileTimer) return;
+        if (state.backgroundReconcileRunning) {
+          // The pass in flight predates whatever triggered this one.
+          state.backgroundReconcileQueued = true;
+          return;
+        }
+        const timer = setTimeout(() => {
+          state.backgroundReconcileTimer = undefined;
+          void reconcileBackgroundTurn(state)
+            .catch((error) => log("background work reconcile failed", String(error)));
+        }, delay);
+        timer.unref?.();
+        state.backgroundReconcileTimer = timer;
+      };
+
+      /**
+       * Ask ZCode to cancel its running background tasks. `session/stop` only
+       * aborts the active turn, so without this a stop would leave a subagent
+       * fleet running behind an agent Paseo shows as idle.
+       */
+      const cancelBackgroundWork = async (state: SessionState): Promise<void> => {
+        // Read the inventory first: a stop can come before any pass saw the tasks.
+        try {
+          const snapshot = await client.requestOk("session/read", {
+            sessionId: state.zcodeSessionId,
+            messageLimit: 1,
+          }) as unknown as CreateOrResumeResult;
+          rememberBackgroundJobs(state, snapshot.projection?.backgroundJobs, true);
+        } catch (error) {
+          log("background work snapshot unavailable", {
+            sessionId: state.paseoSessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        if (state.closed) return;
+        const running = [...(state.backgroundJobs?.values() ?? [])]
+          .filter((job) => backgroundJobStatus(job) === "running" && job.cancellable !== false);
+        await Promise.all(running.map(async (job) => {
+          try {
+            await client.requestOk("session/cancelBackgroundTask", {
+              sessionId: state.zcodeSessionId,
+              taskId: String(job.taskId),
+            });
+          } catch (error) {
+            log("background task cancellation failed", {
+              sessionId: state.paseoSessionId,
+              taskId: job.taskId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }));
+      };
+
+      const clearBackgroundStop = (state: SessionState): void => {
+        if (state.backgroundStopTimer) clearTimeout(state.backgroundStopTimer);
+        state.backgroundStopTimer = undefined;
+      };
+
+      /**
+       * Paseo interrupts a run the same way for Stop and right before it
+       * replaces the turn with a new message, and only a stop may take the
+       * fleet down. The replacing prompt follows within moments, so the
+       * cancellation waits and is dropped when one arrives.
+       */
+      const scheduleBackgroundStop = (state: SessionState): void => {
+        clearBackgroundStop(state);
+        const timer = setTimeout(() => {
+          state.backgroundStopTimer = undefined;
+          if (state.closed) return;
+          void cancelBackgroundWork(state);
+        }, subagentSyncTiming.stopGraceMs);
+        timer.unref?.();
+        state.backgroundStopTimer = timer;
       };
 
       const sessionInputs = new Map<string, Promise<void>>();
@@ -3046,12 +3373,19 @@ export function createZcodeProvider(): ProviderRegistration {
               // blocking the open handshake.
               scheduleSubagentSync(state, 0);
             }
+            // Work ZCode still has in the background keeps a reopened session
+            // showing as running, whatever an earlier stop or failure left.
+            state.backgroundTurnSuspended = false;
+            scheduleBackgroundReconcile(state);
             return;
           }
           case "session.prompt": {
             const zcodeSessionId = zcodeIdFor.get(input.sessionId) ?? input.sessionId;
             const state = sessions.get(zcodeSessionId);
             if (!state?.ready || !state.modelSelection) throw new Error("ZCode session is not ready; reopen it before sending");
+            // A prompt right behind an interrupt replaces its turn; the
+            // background tasks it left must survive.
+            clearBackgroundStop(state);
             await refreshSession(state);
             if (input.prompt.input.type === "command") {
               await handleCommandPrompt(state, input.prompt.input, input.prompt.clientMessageId);
@@ -3067,11 +3401,27 @@ export function createZcodeProvider(): ProviderRegistration {
               modelSelection: state.modelSelection,
               expectedRevision: state.revision,
             });
+            // ZCode folds a message into a turn that is already running
+            // instead of starting one for it, and no turn.started follows:
+            // that turn is the prompt's.
+            const running = [...state.turns.values()]
+              .find((turn) => turn.started && (!turn.absorbed || state.backgroundTurnId !== undefined));
+            if (running && state.pendingClientMessageId === input.prompt.clientMessageId) {
+              bindPrompt(state, running, input.prompt.clientMessageId);
+            }
             return;
           }
           case "session.interrupt": {
             const zcodeSessionId = zcodeIdFor.get(input.sessionId) ?? input.sessionId;
             await client.requestOk("session/stop", { sessionId: zcodeSessionId });
+            const state = sessions.get(zcodeSessionId);
+            if (state) {
+              // Work that outlives the stopped turn must not make the agent
+              // look busy again behind the user's back; the next prompt lifts this.
+              state.backgroundTurnSuspended = true;
+              if (state.backgroundTurnId) closeBackgroundTurn(state, "canceled");
+              scheduleBackgroundStop(state);
+            }
             emit({ type: "request.completed", requestId: input.requestId });
             return;
           }

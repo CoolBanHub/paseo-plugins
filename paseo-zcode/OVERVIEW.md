@@ -121,6 +121,22 @@ local ZCode sessions are listed in Paseo's session picker.
   session id for import.
 - Background tasks can be listed with `/tasks` and stopped with
   `/stop-task <taskId>`; the task rows themselves remain display-only.
+- Work that outlives ZCode's turn keeps the agent showing as running. ZCode
+  ends the main turn as soon as the model stops, even while the subagents it
+  dispatched or a background shell are still at work, and Paseo's plugin
+  protocol has no background-work channel. The provider therefore opens a
+  turn of its own for that work (`zcode:background-turn:<n>`) once no ZCode
+  turn is active, and closes it when every task and every later ZCode turn
+  has ended. Turns ZCode starts by itself meanwhile (a finished subagent
+  wakes the model) run inside it instead of letting the status flicker.
+  A message sent while it is open follows Paseo's usual
+  interrupt-then-replace path: the background turn ends, the tasks are left
+  alone, and it reopens once the reply's turn ends. Stop ends the background
+  turn and, unless a message follows within two seconds, asks ZCode to
+  cancel the running tasks (`session/stop` alone only aborts the active
+  turn); ZCode may then run one short turn to report the cancellation. After
+  a stop or a failed turn, leftover work does not reopen the background turn
+  until the next prompt or reopen, so the error is not covered up.
 - Pausing a run maps ZCode's `turn.completed` (`resultType: "cancelled"`) to a
   canceled Paseo turn: no system error is appended and the prompt is not
   rolled back. Only execution error result types close the turn as failed.
@@ -243,6 +259,8 @@ checks. Reloading the plugin closes every connected ZCode turn. Use
 `npm run reload:check` to inspect live ZCode agents, then `npm run reload` to
 check again and load server changes. It refuses to reload when any ZCode
 agent is running, initializing, awaiting permission, or cannot be inspected.
+Background work counts as running, so a subagent fleet still at work also
+holds the reload back.
 This is a snapshot check: avoid starting tasks during the reload. Changes to
 documentation, tests, or development scripts do not require a reload.
 

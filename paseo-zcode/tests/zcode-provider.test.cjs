@@ -1633,6 +1633,268 @@ test("with session.subsession, subagent background tasks render as subsessions i
   assert.ok(f.events.some((event) => event.type === "timeline.item" && event.item.id === "zcode:background:bg-bash-1"));
 });
 
+/** A subagent fleet ZCode keeps running after the main agent's turn is over. */
+const RUNNING_FLEET = [
+  { taskId: "agent_alpha", toolName: "Agent", taskKind: "subagent", status: "running" },
+  { taskId: "agent_beta", toolName: "Agent", taskKind: "subagent", status: "running" },
+];
+
+/** The provider-owned turn standing in for background work, as Paseo hears it. */
+const backgroundTurnEvents = (f) => f.events.filter((event) => event.type === "session.turn"
+  && event.turnId.startsWith("zcode:background-turn:"));
+
+/**
+ * Runs a prompted turn to completion while subagents are still running: the
+ * main agent delegated to a background fleet and stopped, as ZCode reports it.
+ */
+async function settleBehindFleet(t, f, options = {}) {
+  await f.open({ model: BINGLM });
+  await f.prompt();
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  f.session(sessionId, { backgroundJobs: structuredClone(options.fleet ?? RUNNING_FLEET) });
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-1" });
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn-1", payload: { resultType: "success" } });
+  t.mock.timers.tick(subagentSyncTiming.settledMs); await flush();
+  return sessionId;
+}
+
+test("a turn that ends while background tasks keep running hands over to a background turn", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const sessionId = await settleBehindFleet(t, f);
+  // ZCode's own turn is over, but the agent is not: Paseo must not be told it went idle.
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => [event.state, event.sessionId]), [["started", "paseo-session"]]);
+  assert.equal(f.events.filter((event) => event.type === "session.turn").at(-1).turnId, "zcode:background-turn:1");
+
+  f.session(sessionId, { backgroundJobs: RUNNING_FLEET.map((job) => ({ ...job, status: "success" })) });
+  f.sessionEvent({ type: "session.updated", sessionId, payload: { taskId: "agent_beta", taskKind: "subagent", status: "completed" } });
+  t.mock.timers.tick(subagentSyncTiming.settledMs); await flush();
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "completed"]);
+});
+
+test("the background turn closes on its own once the last task ends without a push", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const sessionId = await settleBehindFleet(t, f);
+  // No session.updated arrives for the last task.
+  f.session(sessionId, { backgroundJobs: RUNNING_FLEET.map((job) => ({ ...job, status: "success" })) });
+  t.mock.timers.tick(subagentSyncTiming.backgroundPollMs); await flush();
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "completed"]);
+});
+
+test("ZCode turns that start behind the background turn never get a Paseo turn of their own", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const sessionId = await settleBehindFleet(t, f);
+
+  // A finished subagent wakes the main agent without a prompt. Announcing that
+  // turn would end in Paseo dipping to idle in the middle of the background work.
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-wakeup" });
+  f.sessionEvent({ type: "model.streaming", sessionId, turnId: "turn-wakeup", payload: { kind: "text_delta", delta: "第一路审查已返回" } });
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn-wakeup", payload: { resultType: "success" } });
+  t.mock.timers.tick(subagentSyncTiming.settledMs); await flush();
+  assert.ok(!f.events.some((event) => event.type === "session.turn" && event.turnId === "turn-wakeup"));
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started"]);
+  assert.ok(f.events.some((event) => event.type === "timeline.item" && event.item.type === "assistant_message"));
+
+  // The fleet drains while a later wake-up turn is still answering: the answer
+  // is part of the background work and the turn waits for it.
+  f.session(sessionId, { backgroundJobs: RUNNING_FLEET.map((job) => ({ ...job, status: "success" })) });
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-final" });
+  t.mock.timers.tick(subagentSyncTiming.settledMs); await flush();
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started"]);
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn-final", payload: { resultType: "success" } });
+  t.mock.timers.tick(subagentSyncTiming.settledMs); await flush();
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "completed"]);
+  assert.ok(!f.events.some((event) => event.type === "session.turn" && event.turnId === "turn-final"));
+});
+
+test("a prompt sent during the background turn runs inside it instead of replacing the work", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const sessionId = await settleBehindFleet(t, f);
+
+  await f.prompt();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-asked" });
+  // Paseo binds the prompt to the turn that is already open, so it never
+  // interrupts the fleet to make room for the message.
+  assert.deepEqual(f.events.filter((event) => event.type === "session.prompt_result").at(-1).result, { type: "turn", turnId: "zcode:background-turn:1" });
+  assert.equal(f.calls("session/stop").length, 0);
+  assert.ok(!f.events.some((event) => event.type === "session.turn" && event.turnId === "turn-asked"));
+
+  // The prompt's turn ends with ZCode's answer to it; the fleet's remaining
+  // work then continues under a new background turn.
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn-asked", payload: { resultType: "success" } });
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "completed"]);
+  t.mock.timers.tick(subagentSyncTiming.settledMs); await flush();
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => [event.turnId, event.state]), [
+    ["zcode:background-turn:1", "started"],
+    ["zcode:background-turn:1", "completed"],
+    ["zcode:background-turn:2", "started"],
+  ]);
+});
+
+test("stopping during the background turn cancels the fleet and it stays stopped", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const sessionId = await settleBehindFleet(t, f);
+
+  await f.connection.send({ type: "session.interrupt", requestId: "stop", sessionId: "paseo-session" });
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "canceled"]);
+  assert.ok(f.events.some((event) => event.type === "request.completed" && event.requestId === "stop"));
+  // Paseo interrupts the same way before replacing a turn, so the fleet is
+  // only cancelled once no prompt has followed.
+  assert.deepEqual(f.calls("session/cancelBackgroundTask"), []);
+  t.mock.timers.tick(subagentSyncTiming.stopGraceMs); await flush();
+  assert.deepEqual(f.calls("session/cancelBackgroundTask").map((params) => params.taskId).sort(), ["agent_alpha", "agent_beta"]);
+
+  // A task ZCode could not cancel is still running: that must not revive the agent.
+  f.session(sessionId, { backgroundJobs: [{ ...RUNNING_FLEET[1], cancellable: false }] });
+  f.sessionEvent({ type: "session.updated", sessionId, payload: { taskId: "agent_beta", taskKind: "subagent", status: "running" } });
+  t.mock.timers.tick(subagentSyncTiming.backgroundPollMs); await flush();
+  assert.equal(backgroundTurnEvents(f).length, 2);
+
+  // The next prompt is a fresh start: work it leaves behind shows again.
+  await f.prompt();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-2" });
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn-2", payload: { resultType: "success" } });
+  t.mock.timers.tick(subagentSyncTiming.settledMs); await flush();
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "canceled", "started"]);
+});
+
+test("a message that follows an interrupt replaces the turn without touching the fleet", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const sessionId = await settleBehindFleet(t, f);
+
+  // What Paseo does when a person writes to a running agent: interrupt, then prompt.
+  await f.connection.send({ type: "session.interrupt", requestId: "stop", sessionId: "paseo-session" });
+  await f.prompt();
+  t.mock.timers.tick(subagentSyncTiming.stopGraceMs); await flush();
+  assert.deepEqual(f.calls("session/cancelBackgroundTask"), []);
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "canceled"]);
+
+  // The message gets a turn of its own and the fleet's work resumes after it.
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-asked" });
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn-asked", payload: { resultType: "success" } });
+  t.mock.timers.tick(subagentSyncTiming.settledMs); await flush();
+  assert.ok(f.events.some((event) => event.type === "session.turn" && event.turnId === "turn-asked" && event.state === "completed"));
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "canceled", "started"]);
+});
+
+test("a prompt ZCode folds into a running turn is bound to that turn", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const sessionId = await settleBehindFleet(t, f);
+
+  // A subagent just finished and ZCode woke the main agent; no turn.started
+  // will follow the message below because ZCode feeds it to that turn.
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-wakeup" });
+  await f.prompt();
+  assert.deepEqual(f.events.filter((event) => event.type === "session.prompt_result").at(-1).result, { type: "turn", turnId: "zcode:background-turn:1" });
+
+  // The prompt's turn must end with ZCode's, or Paseo would wait forever.
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn-wakeup", payload: { resultType: "success" } });
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "completed"]);
+});
+
+test("a task ZCode reports as not cancellable is left alone by a stop", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  await settleBehindFleet(t, f, {
+    fleet: [RUNNING_FLEET[0], { ...RUNNING_FLEET[1], cancellable: false }],
+  });
+  await f.connection.send({ type: "session.interrupt", requestId: "stop", sessionId: "paseo-session" });
+  t.mock.timers.tick(subagentSyncTiming.stopGraceMs); await flush();
+  assert.deepEqual(f.calls("session/cancelBackgroundTask").map((params) => params.taskId), ["agent_alpha"]);
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "canceled"]);
+});
+
+test("a stop leaves work that outlives a normal turn out of sight until the next prompt", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  await f.prompt();
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  f.session(sessionId, { backgroundJobs: [{ taskId: "exec-build", toolName: "Bash", taskKind: "bash", status: "running" }] });
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-1" });
+  await f.connection.send({ type: "session.interrupt", requestId: "stop", sessionId: "paseo-session" });
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn-1", payload: { resultType: "cancelled" } });
+  t.mock.timers.tick(subagentSyncTiming.stopGraceMs); await flush();
+  // ZCode's stop only aborted the turn; the shell task outlives it.
+  assert.deepEqual(backgroundTurnEvents(f), []);
+  assert.deepEqual(f.calls("session/cancelBackgroundTask").map((params) => params.taskId), ["exec-build"]);
+});
+
+test("a failure behind the background turn fails it and keeps the error visible", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const sessionId = await settleBehindFleet(t, f);
+
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-wakeup" });
+  f.sessionEvent({
+    type: "turn.failed", sessionId, turnId: "turn-wakeup",
+    payload: { error: { type: "provider", message: "ProviderBusinessError: [1305] overloaded" }, turnPhase: "model" },
+  });
+  const failed = backgroundTurnEvents(f).at(-1);
+  assert.equal(failed.state, "failed");
+  assert.match(failed.error.message, /1305/);
+  // The fleet keeps running, but nothing may cover the failure with activity.
+  t.mock.timers.tick(subagentSyncTiming.backgroundPollMs); await flush();
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "failed"]);
+});
+
+test("without session.subsession, background tasks still keep the agent running", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t, { subsessions: false });
+  const sessionId = await settleBehindFleet(t, f, { fleet: [{ taskId: "exec-build", toolName: "Bash", taskKind: "bash", status: "running" }] });
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started"]);
+});
+
+test("a turn that ends with no background work settles as before", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  await f.prompt();
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-plain" });
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn-plain", payload: { resultType: "success" } });
+  t.mock.timers.tick(subagentSyncTiming.settledMs); await flush();
+  assert.deepEqual(backgroundTurnEvents(f), []);
+  assert.deepEqual(f.events.filter((event) => event.type === "session.turn").map((event) => [event.turnId, event.state]), [
+    ["turn-plain", "started"],
+    ["turn-plain", "completed"],
+  ]);
+});
+
+test("reopening a session mid-wait shows the fleet ZCode still has running", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t, { initialBackgroundJobs: RUNNING_FLEET });
+  await f.open({ model: BINGLM }, { version: 1, data: { zcodeSessionId: "sess_wait" } }, "replay");
+  t.mock.timers.tick(subagentSyncTiming.settledMs); await flush();
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => [event.state, event.sessionId]), [["started", "paseo-session"]]);
+
+  // The turn belonged to the closed Paseo session; the reopened one gets its own.
+  await f.close();
+  assert.ok(!backgroundTurnEvents(f).some((event) => event.state === "completed"));
+  await f.open({ model: BINGLM }, { version: 1, data: { zcodeSessionId: "sess_wait" } }, "skip", "paseo-second");
+  t.mock.timers.tick(subagentSyncTiming.settledMs); await flush();
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => [event.state, event.sessionId]), [
+    ["started", "paseo-session"],
+    ["started", "paseo-second"],
+  ]);
+});
+
+test("an app-server exit fails the background turn instead of leaving it open", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  await settleBehindFleet(t, f);
+  f.appServerExit();
+  const last = backgroundTurnEvents(f).at(-1);
+  assert.equal(last.state, "failed");
+  assert.match(last.error.message, /app-server/);
+});
+
 test("history replay links Agent cards to subagent subsessions", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const f = await fixture(t, {
