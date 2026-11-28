@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import type { Hash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseDocument, stringify } from "yaml";
 import type { ProviderCatalogOptions } from "@getpaseo/plugin/server/provider";
+import { writeFileAtomic } from "./atomic-file.ts";
 import { dshCatalogShape } from "./dsh-labels.ts";
 
 const PROFILE_FILES = ["cordis.yml", "cordis.patch.yml", "package.json", "pnpm-lock.yaml"];
@@ -211,7 +212,7 @@ export function writeWebModelOverlay(
   }];
 
   mkdirSync(dirname(outputPath), { recursive: true });
-  writeFileSync(outputPath, stringify(overlay), { mode: 0o600 });
+  writeFileAtomic(outputPath, stringify(overlay), { mode: 0o600 });
   return ids;
 }
 

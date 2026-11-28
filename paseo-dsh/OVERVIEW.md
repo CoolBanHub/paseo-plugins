@@ -65,6 +65,14 @@ launcher refuses Electron runtime fingerprints; when none of those exist the
 daemon's own executable is the last resort, which dsh's launcher may still
 reject by its Electron fingerprint.
 
+A launch failure is confined to the connection that caused it. A session
+whose working directory has disappeared (a review worktree removed after its
+run, for example) fails with `dsh working directory no longer exists:
+<path>` and a `dsh acp not started` log line; any other failed spawn
+(runtime removed, descriptors exhausted) fails the same connection alone and
+is logged as `dsh acp error`. Before, the spawn error went unheard and took
+the plugin process down with every running dsh session.
+
 ## Requirements
 
 - Node >=22.15.0 available to the Paseo daemon (the current dsh session store uses
@@ -125,7 +133,11 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   ids. A missing or malformed Web profile no longer fails the spawn: the last
   successfully written overlay is reused, and only when none exists does the
   session open without the overlay (dsh falls back to its own ACP profile
-  models) with a log line explaining the degradation.
+  models) with a log line explaining the degradation. The overlay and the
+  agent-preset patch files are replaced atomically (written beside the
+  target, then renamed): connections start in parallel, and a dsh process
+  that read a patch while another connection was rewriting it used to see an
+  empty file and exit with code 1.
 - Permissions: dsh runs sessions under the `workspace-write` permission preset by
   default — sandboxed in-workspace operations run without prompts, and
   escalations (outside-workspace writes, wider sandbox) surface as

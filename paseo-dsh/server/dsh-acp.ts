@@ -20,6 +20,7 @@ import { Readable, Writable } from "node:stream";
 import { ndJsonStream } from "@agentclientprotocol/sdk";
 import type { AcpConnector, AcpStream, AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { DshSessionLaunchContext } from "./session-launch-context";
+import { writeFileAtomic } from "./atomic-file.ts";
 import { resolveModelOverlay } from "./dsh-catalog.ts";
 import { DSH_PTC_CALL_METHOD, DSH_PTC_RESULT_METHOD } from "./ptc-present.ts";
 import { DSH_TOOL_CALL_METHOD, DSH_TOOL_RESULT_METHOD } from "./tool-present.ts";
@@ -944,8 +945,8 @@ function presetPatchPaths(script: string, preset: DshModeId, dataDir: string): s
   const webPresetRoot = process.env.DSH_WEB_PRESET_ROOT ?? join(dirname(dshPackageRoot), "dsh-web-app", "presets");
   const localPresetRoot = join(dataDir, "agent-presets");
   mkdirSync(localPresetRoot, { recursive: true });
-  writeFileSync(join(localPresetRoot, "agent-preset-bridge.js"), AGENT_PRESET_BRIDGE_SOURCE);
-  writeFileSync(join(localPresetRoot, "cordis.patch.yml"), AGENT_PRESET_INTEGRATION_PATCH);
+  writeFileAtomic(join(localPresetRoot, "agent-preset-bridge.js"), AGENT_PRESET_BRIDGE_SOURCE);
+  writeFileAtomic(join(localPresetRoot, "cordis.patch.yml"), AGENT_PRESET_INTEGRATION_PATCH);
   const paths = [
     join(localPresetRoot, "cordis.patch.yml"),
     join(webPresetRoot, `${preset}.patch.yml`),
@@ -1407,6 +1408,13 @@ export function createDshConnector(
     }
     const node = resolveNodePath();
     const launchContext = getLaunchContext?.();
+    // spawn reports a removed working directory as `spawn <node> ENOENT`,
+    // which reads as a missing runtime. Name what actually went away.
+    const cwd = launchContext?.cwd ?? homedir();
+    if (!existsSync(cwd)) {
+      log("dsh acp not started", { cwd, reason: "working directory no longer exists" });
+      throw new Error(`dsh working directory no longer exists: ${cwd}`);
+    }
     const initialMode = normalizeModeId(launchContext?.mode);
     const presetPatches = presetPatchPaths(script, initialMode, dataDir);
     const modelOverlayPath = join(dataDir, "web-models.patch.yml");
@@ -1457,13 +1465,25 @@ export function createDshConnector(
     const child = spawn(node, [script, "--profile", "acp", ...patchArgs], {
       stdio: ["pipe", "pipe", "pipe"],
       env,
-      cwd: launchContext?.cwd ?? homedir(),
+      cwd,
     });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
       for (const line of chunk.split("\n")) {
         if (line.trim()) log(line.trim());
       }
+    });
+    // A failed launch — runtime removed, directory deleted between the check
+    // above and the spawn, descriptors exhausted — arrives only as an `error`
+    // event on the child. Unheard, it is an uncaught exception that takes the
+    // plugin process down with every dsh session it hosts. Later errors (a
+    // failed kill, for instance) need nothing beyond the log line.
+    const launchFailure = new Promise<Error | undefined>((settleLaunch) => {
+      child.once("spawn", () => settleLaunch(undefined));
+      child.on("error", (error: Error) => {
+        log("dsh acp error", { error: String(error) });
+        settleLaunch(error);
+      });
     });
 
     // Catalog discovery opens throwaway sessions through this process. Once
@@ -1492,13 +1512,18 @@ export function createDshConnector(
       timer.unref();
     };
 
-    child.once("exit", (code, signal) => {
+    // Per-connection sidecars. A failed launch never reaches `exit`, so the
+    // teardown at the end of this function removes them as well.
+    const removeConnectionFiles = (): void => {
       rmSync(permissionControlFile, { force: true });
       rmSync(permissionCatalogFile, { force: true });
       rmSync(commandCatalogFile, { force: true });
       rmSync(receiptFile, { force: true });
       rmSync(bridgeRequestDir, { recursive: true, force: true });
       rmSync(bridgeResponseDir, { recursive: true, force: true });
+    };
+    child.once("exit", (code, signal) => {
+      removeConnectionFiles();
       stopPtcMirror();
       stopEventMirror();
       if (child.exitCode !== null || child.signalCode !== null) {
@@ -2612,6 +2637,14 @@ export function createDshConnector(
       } catch {
         // The prompt is already gone with the stream.
       }
+    }
+
+    const failure = await launchFailure;
+    if (failure) {
+      removeConnectionFiles();
+      stopPtcMirror();
+      stopEventMirror();
+      throw failure;
     }
 
     return { writable: toAgent, readable: fromAgent };

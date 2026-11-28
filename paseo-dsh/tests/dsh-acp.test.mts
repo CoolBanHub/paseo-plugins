@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { ClientSideConnection } from "@agentclientprotocol/sdk";
 import { createDshConnector } from "../server/dsh-acp.ts";
 import {
@@ -126,6 +127,13 @@ async function openConnection(options?: { mode?: string }) {
   };
   const connection = new ClientSideConnection(() => client as never, stream as never);
   return { stream, connection, permissionRequests, sessionUpdates };
+}
+
+/** Per-connection sidecars created in the data directory since `before`. */
+function connectionLeftovers(dataDir: string, before: Set<string>): string[] {
+  // The agent presets and the Web model overlay are shared by every connection.
+  const shared = new Set(["agent-presets", "web-models.patch.yml"]);
+  return readdirSync(dataDir).filter((file) => !before.has(file) && !shared.has(file));
 }
 
 test("connector adapts dsh ACP for Paseo", async (t) => {
@@ -663,4 +671,117 @@ test("resolveModelOverlay degrades to last-good or no overlay instead of failing
   assert.equal(degraded.path, output);
   assert.match(degraded.degradedReason ?? "", /does not define any llm-pi-ai models/);
   assert.equal(readFileSync(output, "utf8"), readFileSync(output, "utf8"));
+});
+
+test("a removed working directory fails its own connection before dsh is launched", async () => {
+  const dataDir = join(home, "plugin-data", "dsh");
+  const before = new Set(readdirSync(dataDir));
+  const removed = join(home, "removed-worktree");
+  mkdirSync(removed);
+  rmSync(removed, { recursive: true, force: true });
+  const lines: string[] = [];
+
+  // Every dsh session shares this process: unheard, the spawn error took the
+  // whole plugin down instead of failing the session whose worktree is gone.
+  await assert.rejects(
+    async () => createDshConnector((message) => lines.push(message), () => ({ cwd: removed }))(),
+    (error: Error) => error.message === `dsh working directory no longer exists: ${removed}`,
+  );
+
+  assert.equal(lines.includes("starting dsh acp"), false);
+  assert.ok(lines.includes("dsh acp not started"));
+  assert.deepEqual(connectionLeftovers(dataDir, before), []);
+});
+
+test("a failed launch fails its own connection and leaves nothing behind", async (t) => {
+  const dataDir = join(home, "plugin-data", "dsh");
+  const before = new Set(readdirSync(dataDir));
+  const notARuntime = join(home, "not-a-runtime");
+  writeFileSync(notARuntime, "not a program\n");
+  t.after(() => {
+    process.env.DSH_NODE_PATH = process.execPath;
+  });
+  // The working directory is fine, so only spawn itself can report this one.
+  process.env.DSH_NODE_PATH = notARuntime;
+  const lines: string[] = [];
+
+  await assert.rejects(
+    async () => createDshConnector((message) => lines.push(message), () => ({ cwd: "/tmp" }))(),
+    (error: NodeJS.ErrnoException) => error.code === "EACCES",
+  );
+
+  assert.ok(lines.includes("dsh acp error"));
+  assert.deepEqual(connectionLeftovers(dataDir, before), []);
+});
+
+test("a Web model overlay being rewritten is never read back empty or half-written", async (t) => {
+  const profile = mkdtempSync(join(tmpdir(), "dsh-overlay-race-test-"));
+  const acp = join(profile, "acp");
+  const web = join(profile, "web");
+  mkdirSync(acp);
+  mkdirSync(web);
+  writeFileSync(join(acp, "cordis.patch.yml"), `- id: llm-pi-ai
+  config:
+    providers:
+      bai:
+        api: openai-completions
+        baseURL: https://example.invalid/v1
+`);
+  writeFileSync(join(web, "cordis.patch.yml"), `- id: llm-pi-ai
+  config:
+    providers:
+      bai:
+        models:
+${"          - id: deepseek-v4.1-flash\n".repeat(24)}`);
+  const output = join(profile, "generated", "models.patch.yml");
+  writeWebModelOverlay(acp, web, output);
+  const expected = readFileSync(output, "utf8");
+
+  // Connections rewrite the overlay from this process while the dsh processes
+  // they spawn read it from theirs; one thread alone cannot interleave the two.
+  const writer = spawn(process.execPath, [
+    "--experimental-strip-types",
+    "--no-warnings",
+    "--input-type=module",
+    "-e",
+    [
+      `import { writeWebModelOverlay } from ${JSON.stringify(pathToFileURL(join(testsDir, "..", "server", "dsh-catalog.ts")).href)};`,
+      "const [acp, web, output] = process.argv.slice(1);",
+      "for (let round = 0; round < 50_000; round += 1) writeWebModelOverlay(acp, web, output);",
+    ].join("\n"),
+    acp,
+    web,
+    output,
+  ], { stdio: "pipe" });
+  let stderr = "";
+  writer.stderr.setEncoding("utf8");
+  writer.stderr.on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  t.after(() => {
+    writer.kill();
+    rmSync(profile, { recursive: true, force: true });
+  });
+
+  // Each rewrite puts a new file in place, so the inode tells when it started.
+  const deadline = Date.now() + 10_000;
+  const firstInode = statSync(output).ino;
+  while (statSync(output).ino === firstInode && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.notEqual(statSync(output).ino, firstInode, `the writer never rewrote the overlay: ${stderr}`);
+
+  const observed = new Set<string>();
+  let replacements = 0;
+  let inode = statSync(output).ino;
+  for (let read = 1; read <= 100_000; read += 1) {
+    observed.add(readFileSync(output, "utf8"));
+    if (read % 1000 === 0) {
+      const next = statSync(output).ino;
+      if (next !== inode) replacements += 1;
+      inode = next;
+    }
+  }
+  assert.ok(replacements > 0, `the overlay was never replaced while it was being read: ${stderr}`);
+  assert.deepEqual([...observed], [expected]);
 });
