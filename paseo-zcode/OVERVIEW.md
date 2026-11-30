@@ -134,7 +134,10 @@ local ZCode sessions are listed in Paseo's session picker.
   alone, and it reopens once the reply's turn ends. Stop ends the background
   turn and, unless a message follows within two seconds, asks ZCode to
   cancel the running tasks (`session/stop` alone only aborts the active
-  turn); ZCode may then run one short turn to report the cancellation. After
+  turn); ZCode may then run one short turn to report the cancellation. If
+  ZCode keeps an absorbed turn running after the stop, the next prompt is
+  bound to that turn as its own Paseo turn, so its end is reported instead of
+  being swallowed with the closed background turn. After
   a stop or a failed turn, leftover work does not reopen the background turn
   until the next prompt or reopen, so the error is not covered up.
 - Pausing a run maps ZCode's `turn.completed` (`resultType: "cancelled"`) to a

@@ -1956,6 +1956,12 @@ export function createZcodeProvider(): ProviderRegistration {
       const bindPrompt = (state: SessionState, turn: TurnState, clientMessageId: string): void => {
         state.pendingClientMessageId = undefined;
         state.backgroundTurnSuspended = false;
+        // A stop or a failed turn can close the provider-owned background turn
+        // while the ZCode turn it absorbed keeps running. A prompt folded into
+        // that turn adopts it: otherwise its terminal event would be swallowed
+        // with the closed background turn and Paseo would wait forever for a
+        // turn that already started.
+        if (turn.absorbed && !state.backgroundTurnId) turn.absorbed = false;
         if (turn.absorbed) turn.prompted = true;
         emit({
           type: "session.prompt_result",
@@ -3403,9 +3409,9 @@ export function createZcodeProvider(): ProviderRegistration {
             });
             // ZCode folds a message into a turn that is already running
             // instead of starting one for it, and no turn.started follows:
-            // that turn is the prompt's.
-            const running = [...state.turns.values()]
-              .find((turn) => turn.started && (!turn.absorbed || state.backgroundTurnId !== undefined));
+            // that turn is the prompt's. This includes a turn absorbed by a
+            // background turn that a stop or failure has since closed.
+            const running = [...state.turns.values()].findLast((turn) => turn.started);
             if (running && state.pendingClientMessageId === input.prompt.clientMessageId) {
               bindPrompt(state, running, input.prompt.clientMessageId);
             }

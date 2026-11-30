@@ -1798,6 +1798,29 @@ test("a prompt ZCode folds into a running turn is bound to that turn", async (t)
   assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "completed"]);
 });
 
+test("a prompt after a stop adopts the ZCode turn that is still running", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const sessionId = await settleBehindFleet(t, f);
+
+  // ZCode wakes the main agent behind the background turn, then the user
+  // stops. The stop closes the provider-owned turn but the ZCode turn it
+  // absorbed keeps running and will not emit another turn.started.
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-wakeup" });
+  await f.connection.send({ type: "session.interrupt", requestId: "stop", sessionId: "paseo-session" });
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "canceled"]);
+
+  // The prompt is folded into that still-running turn, so it has to adopt it.
+  await f.prompt();
+  assert.deepEqual(f.events.filter((event) => event.type === "session.prompt_result").at(-1).result, { type: "turn", turnId: "turn-wakeup" });
+
+  // Its end closes the prompt's Paseo turn instead of being swallowed with
+  // the background turn that was already closed.
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn-wakeup", payload: { resultType: "success" } });
+  assert.ok(f.events.some((event) => event.type === "session.turn" && event.turnId === "turn-wakeup" && event.state === "completed"));
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "canceled"]);
+});
+
 test("a task ZCode reports as not cancellable is left alone by a stop", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const f = await fixture(t);
