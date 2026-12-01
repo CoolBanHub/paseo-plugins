@@ -561,6 +561,85 @@ test("ZCode background terminal lifecycle is mirrored as a shell tool call", asy
   assert.equal(jobs[1].item.detail.output, "passed");
 });
 
+/** Every background task row forwarded for one task, in order. */
+const backgroundRows = (f, taskId) => f.events.filter((event) => event.type === "timeline.item"
+  && event.item.id === `zcode:background:${taskId}`);
+
+test("an ended background task is reported once, not again under every new message", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  // A shell command ZCode moved to the background, since stopped.
+  const task = {
+    taskId: "exec-1", toolCallId: "call-1", toolName: "Bash", taskKind: "bash", command: "mkdir -p /tmp/review",
+  };
+  f.sessionEvent({ type: "session.updated", sessionId, payload: { ...task, status: "running" } });
+  f.sessionEvent({ type: "session.updated", sessionId, payload: { ...task, status: "cancelled" } });
+  // ZCode keeps the ended task listed and re-broadcasts the inventory, and
+  // every prompt re-reads the session first.
+  const ended = { ...task, status: "cancelled" };
+  f.session(sessionId, { backgroundJobs: [ended] });
+  f.sessionEvent({ type: "session.updated", sessionId, payload: { backgroundJobs: [ended] } });
+  await f.prompt();
+  await f.prompt();
+  await f.configure({ mode: "yolo" });
+  assert.deepEqual(backgroundRows(f, "exec-1").map((row) => row.item.status), ["running", "canceled"]);
+});
+
+test("a running background task's growing output never lands as a second row", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  const task = {
+    taskId: "exec-1", toolCallId: "call-1", toolName: "Bash", taskKind: "bash", command: "npm run dev", status: "running",
+  };
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-1" });
+  f.sessionEvent({ type: "session.updated", sessionId, payload: { ...task, outputTail: "ready" } });
+  // Inside the turn the row landed in, live output updates it in place.
+  f.sessionEvent({ type: "session.updated", sessionId, payload: { ...task, outputTail: "ready\nGET /" } });
+  f.sessionEvent({ type: "session.updated", sessionId, payload: { ...task, outputTail: "ready\nGET /" } });
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn-1", payload: { resultType: "success" } });
+  // Later output would land as a new row: between turns, at the next prompt
+  // and inside the next turn.
+  f.session(sessionId, { backgroundJobs: [{ ...task, outputTail: "ready\nGET /\nGET /about" }] });
+  await f.prompt();
+  f.sessionEvent({ type: "session.updated", sessionId, payload: { ...task, outputTail: "ready\nGET /\nGET /about" } });
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-2" });
+  f.sessionEvent({ type: "session.updated", sessionId, payload: { ...task, outputTail: "ready\nGET /\nGET /about\nGET /contact" } });
+  // The end of the task is news wherever the turn is.
+  f.sessionEvent({
+    type: "session.updated", sessionId,
+    payload: { ...task, status: "completed", outputTail: "ready\nGET /\nGET /about\nGET /contact\nexit" },
+  });
+  assert.deepEqual(backgroundRows(f, "exec-1").map((row) => [row.item.status, row.item.detail.output]), [
+    ["running", "ready"],
+    ["running", "ready\nGET /"],
+    ["completed", "ready\nGET /\nGET /about\nGET /contact\nexit"],
+  ]);
+});
+
+test("a replayed reopen restores the background task rows", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ended = {
+    taskId: "exec-1", toolCallId: "call-1", toolName: "Bash", taskKind: "bash",
+    command: "npm run build", status: "completed", outputTail: "done",
+  };
+  const f = await fixture(t, { initialBackgroundJobs: [ended] });
+  await f.open({ model: BINGLM });
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  assert.equal(backgroundRows(f, "exec-1").length, 1);
+  const persistence = { version: 1, data: { zcodeSessionId: sessionId } };
+  // A reopen that keeps Paseo's timeline does not get the row twice.
+  await f.open({ model: BINGLM }, persistence, "skip", "paseo-session-2");
+  assert.equal(backgroundRows(f, "exec-1").length, 1);
+  // A replay rebuilds the timeline, so the row goes with it.
+  await f.open({ model: BINGLM }, persistence, "replay", "paseo-session-3");
+  assert.equal(backgroundRows(f, "exec-1").length, 2);
+  assert.equal(backgroundRows(f, "exec-1").at(-1).sessionId, "paseo-session-3");
+});
+
 test("opening accepts Guarded from official settings even when session projection remains Build", async (t) => {
   const f = await fixture(t, { initialMode: "guarded" });
   await f.open({ model: accountModel, thinkingOption: "max", mode: "guarded" });

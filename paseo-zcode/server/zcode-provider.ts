@@ -333,6 +333,16 @@ interface TurnState {
   }>;
 }
 
+/** What a background task row last forwarded showed, and where it landed. */
+interface BackgroundRowRecord {
+  /** Lifecycle state. A change is news wherever the row lands. */
+  lifecycle: string;
+  /** The whole row. Two equal rows are one broadcast heard twice. */
+  content: string;
+  /** The Paseo turn the row landed in. */
+  turnId?: string;
+}
+
 interface SessionState {
   /** Session ID assigned by Paseo; all ProviderEvents must use this. */
   paseoSessionId: string;
@@ -384,6 +394,15 @@ interface SessionState {
   backgroundTurnSuspended?: boolean;
   /** ZCode's latest background task inventory, keyed by task id. */
   backgroundJobs?: Map<string, Record<string, unknown>>;
+  /** Background task rows already forwarded, keyed by task id. */
+  backgroundRows?: Map<string, BackgroundRowRecord>;
+  /**
+   * The Paseo turn new timeline rows land in: the one announced last and not
+   * settled yet, tracked the way Paseo tracks it. Paseo merges two tool rows
+   * only inside one turn, so this decides whether a refreshed row updates the
+   * one already shown or would land as a second one.
+   */
+  paseoTurnId?: string;
   backgroundReconcileTimer?: ReturnType<typeof setTimeout>;
   backgroundPollTimer?: ReturnType<typeof setTimeout>;
   /** Armed by an interrupt; the background tasks are cancelled when it fires. */
@@ -595,10 +614,20 @@ function backgroundJobStatus(job: Record<string, unknown>): "running" | "complet
   return rawStatus === "completed" || rawStatus === "success" || rawStatus === "done" ? "completed" : "running";
 }
 
+/**
+ * Forward one ZCode background task as a shell tool call. Paseo files a tool
+ * row under the turn current when it arrives and merges two rows only inside
+ * one turn, while ZCode keeps ended tasks listed: replaying the inventory
+ * (every prompt re-reads the session) would add a row under each new message.
+ * A task is therefore reported once per lifecycle state, and a change that is
+ * only the output tail refreshes the row already shown instead of landing
+ * elsewhere.
+ */
 function emitBackgroundJob(
   emit: (event: ProviderEvent) => void,
   state: SessionState,
   job: Record<string, unknown>,
+  options: { snapshot?: boolean } = {},
 ): void {
   if (typeof job.taskId !== "string" || !job.taskId) return;
   const status = backgroundJobStatus(job);
@@ -606,31 +635,29 @@ function emitBackgroundJob(
   const output = typeof job.outputTail === "string"
     ? job.outputTail
     : [job.stdoutTail, job.stderrTail].filter((value): value is string => typeof value === "string").join("\n");
-  const detail = withOutput({ type: "shell", command }, output);
-  const identity = `zcode:background:${job.taskId}`;
-  emit({
-    type: "timeline.item",
-    sessionId: state.paseoSessionId,
-    item: status === "failed"
-      ? {
-          type: "tool_call",
-          id: identity,
-          callId: String(job.toolCallId ?? job.taskId),
-          name: String(job.toolName ?? "Background task"),
-          status,
-          error: String(job.error ?? job.blockedReason ?? output ?? "Background task failed"),
-          detail,
-        }
-      : {
-          type: "tool_call",
-          id: identity,
-          callId: String(job.toolCallId ?? job.taskId),
-          name: String(job.toolName ?? "Background task"),
-          status,
-          error: null,
-          detail,
-        },
-  });
+  const base = {
+    type: "tool_call" as const,
+    id: `zcode:background:${job.taskId}`,
+    callId: String(job.toolCallId ?? job.taskId),
+    name: String(job.toolName ?? "Background task"),
+    detail: withOutput({ type: "shell", command }, output),
+  };
+  const item: Extract<ProviderTimelineItem, { type: "tool_call" }> = status === "failed"
+    ? { ...base, status, error: String(job.error ?? job.blockedReason ?? output ?? "Background task failed") }
+    : { ...base, status, error: null };
+  const lifecycle = JSON.stringify([status, item.callId, item.name, command, item.error]);
+  const content = JSON.stringify(item);
+  const record = state.backgroundRows?.get(job.taskId);
+  if (record && lifecycle === record.lifecycle) {
+    // The same state again: a snapshot re-read is a replay, and an identical
+    // push is one broadcast heard twice.
+    if (options.snapshot || content === record.content) return;
+    // Only the output moved, which may update the row Paseo already shows:
+    // the one that landed in the turn current now.
+    if (state.paseoTurnId === undefined || record.turnId !== state.paseoTurnId) return;
+  }
+  (state.backgroundRows ??= new Map()).set(job.taskId, { lifecycle, content, turnId: state.paseoTurnId });
+  emit({ type: "timeline.item", sessionId: state.paseoSessionId, item });
 }
 
 /** ZCode slash commands the plugin can execute through this provider. */
@@ -1462,6 +1489,13 @@ export function createZcodeProvider(): ProviderRegistration {
       let listener: ((event: ProviderEvent) => void) | undefined;
       let queued: ProviderEvent[] = [];
       const emit = (event: ProviderEvent) => {
+        if (event.type === "session.turn") {
+          const state = stateByPaseoId(event.sessionId);
+          if (state) {
+            if (event.state === "started") state.paseoTurnId = event.turnId;
+            else if (state.paseoTurnId === event.turnId) state.paseoTurnId = undefined;
+          }
+        }
         if (listener) listener(event);
         else {
           queued.push(event);
@@ -2573,6 +2607,7 @@ export function createZcodeProvider(): ProviderRegistration {
       const backgroundJobVisible = (job: Record<string, unknown>): boolean =>
         !(subsessionsNegotiated() && String(job.taskKind ?? "") === "subagent");
 
+      /** Forward the tasks of a session snapshot; a re-read never replays a row. */
       const emitVisibleBackgroundJobs = (
         state: SessionState,
         jobs: NonNullable<CreateOrResumeResult["projection"]>["backgroundJobs"],
@@ -2580,7 +2615,7 @@ export function createZcodeProvider(): ProviderRegistration {
         if (!jobs) return;
         for (const job of jobs) {
           if (backgroundJobVisible(job as Record<string, unknown>)) {
-            emitBackgroundJob(emit, state, job as Record<string, unknown>);
+            emitBackgroundJob(emit, state, job as Record<string, unknown>, { snapshot: true });
           }
         }
       };
@@ -3259,6 +3294,9 @@ export function createZcodeProvider(): ProviderRegistration {
             state.revision = undefined;
             state.modeEventSeq = undefined;
             state.planEnabled = undefined;
+            state.paseoTurnId = undefined;
+            // A replay rebuilds Paseo's timeline, so every task row goes with it.
+            if (input.history === "replay") state.backgroundRows = undefined;
             state.cwd = input.config.cwd || bridgeDir;
             applyOfficialState(state, result);
             // ZCode 4.0 activates a resumed runtime asynchronously and its

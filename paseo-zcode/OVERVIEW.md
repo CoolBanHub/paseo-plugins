@@ -167,6 +167,13 @@ local ZCode sessions are listed in Paseo's session picker.
 - ZCode todo snapshots and background terminal lifecycle events are mirrored
   into Paseo's todo and shell-call timeline items. Paseo's provider timeline
   does not expose the per-process stop control shown in ZCode's own panel.
+  A background task (including a shell command ZCode moved to the background
+  after its timeout) is forwarded once per lifecycle state: ZCode keeps ended
+  tasks listed and every prompt re-reads the session, while Paseo merges two
+  tool rows only inside one turn, so replaying the inventory would add a row
+  under each new message. While a task runs, its growing output refreshes the
+  row only inside the turn that row landed in; elsewhere it would show up as
+  a second row. A replayed reopen rebuilds the timeline and restores the rows.
 - Subagents spawned by the Agent/Task tool are rendered as nested subsessions
   under their Agent tool call: Paseo shows each child session with the
   subagent's own transcript and outcome. Discovery uses ZCode's
