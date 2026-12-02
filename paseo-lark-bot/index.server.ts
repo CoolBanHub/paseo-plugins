@@ -787,21 +787,21 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  const offTurnEnded = server.on("agent.turn_ended", (event, context) => {
+  const offTurnEnded = server.addHook("agent.turn.after", async (event, context) => {
     capture(context.paseo);
     dispatcher?.handleTurnEnded(event);
   });
-  const offPermission = server.on("agent.permission_requested", (event, context) => {
+  const offPermission = server.addHook("agent.permission.before", async (event, context) => {
     capture(context.paseo);
     void dispatcher?.handlePermission(event);
   });
-  const offPermissionResolved = server.on("agent.permission_resolved", (event, context) => {
+  const offPermissionResolved = server.addHook("agent.permission.after", async (event, context) => {
     capture(context.paseo);
     dispatcher?.handlePermissionResolved(event);
   });
-  // agent.turn_started fires for every provider's turns; it is the earliest
+  // agent.turn.before fires for every provider's turns; it is the earliest
   // reliable hook to capture the PaseoApi after a daemon restart.
-  const offTurnStarted = server.on("agent.turn_started", (_event, context) => {
+  const offTurnStarted = server.addHook("agent.turn.before", async (_event, context) => {
     capture(context.paseo);
   });
 

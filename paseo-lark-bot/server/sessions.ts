@@ -192,7 +192,7 @@ function providerCreateConfig(
   systemPrompt?: string;
   modeId?: string;
   thinkingOptionId?: string;
-  featureValues?: Record<string, unknown>;
+  providerOptions?: Record<string, unknown>;
 } {
   const thinking = overrides.thinkingOptionId ?? binding.thinkingOptionId;
 
@@ -205,7 +205,7 @@ function providerCreateConfig(
       systemPrompt?: string;
       modeId?: string;
       thinkingOptionId?: string;
-      featureValues?: Record<string, unknown>;
+      providerOptions?: Record<string, unknown>;
     } = {
       provider,
       systemPrompt: guestCollabPrompt({
@@ -216,7 +216,7 @@ function providerCreateConfig(
       }),
     };
     if (isDshProvider(provider)) {
-      guestConfig.featureValues = {
+      guestConfig.providerOptions = {
         paseo_dsh_permission_preset: guest.permission.trim() || "read-only",
       };
     } else if (guest.permission.trim()) {
@@ -256,7 +256,7 @@ function providerCreateConfig(
     systemPrompt?: string;
     modeId?: string;
     thinkingOptionId?: string;
-    featureValues?: Record<string, unknown>;
+    providerOptions?: Record<string, unknown>;
   } = {
     provider,
     systemPrompt: promptParts.join("\n\n"),
@@ -264,7 +264,7 @@ function providerCreateConfig(
 
   if (isDshProvider(provider)) {
     config.thinkingOptionId = thinking.trim() || "max";
-    config.featureValues = {
+    config.providerOptions = {
       paseo_dsh_permission_preset: dshPermissionPreset(permission),
     };
     return config;
@@ -368,7 +368,7 @@ export interface SessionPaseoApi {
         systemPrompt?: string;
         modeId?: string;
         thinkingOptionId?: string;
-        featureValues?: Record<string, unknown>;
+        providerOptions?: Record<string, unknown>;
       };
       cwd: string;
       title?: string;
@@ -428,7 +428,7 @@ export interface SessionWorkspaceHandle {
         systemPrompt?: string;
         modeId?: string;
         thinkingOptionId?: string;
-        featureValues?: Record<string, unknown>;
+        providerOptions?: Record<string, unknown>;
       };
       title?: string;
       labels?: Record<string, string>;

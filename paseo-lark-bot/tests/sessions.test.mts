@@ -34,7 +34,7 @@ interface Harness {
       systemPrompt?: string;
       modeId?: string;
       thinkingOptionId?: string;
-      featureValues?: Record<string, unknown>;
+      providerOptions?: Record<string, unknown>;
     };
   }[];
   /** agents created through the shared-workspace handle (no cwd field). */
@@ -552,7 +552,7 @@ describe("createSessionRegistry", () => {
     await flush();
     assert.equal(h.created.length, 1);
     assert.equal(h.created[0].config.thinkingOptionId, "max");
-    assert.deepEqual(h.created[0].config.featureValues, {
+    assert.deepEqual(h.created[0].config.providerOptions, {
       paseo_dsh_permission_preset: "danger-full-access",
     });
   });
@@ -563,7 +563,7 @@ describe("createSessionRegistry", () => {
     await flush();
     assert.equal(h.created.length, 1);
     assert.equal(h.created[0].config.thinkingOptionId, undefined);
-    assert.equal(h.created[0].config.featureValues, undefined);
+    assert.equal(h.created[0].config.providerOptions, undefined);
   });
 
   it("applies the selected model, thinking depth, and provider mode", async () => {
@@ -580,7 +580,7 @@ describe("createSessionRegistry", () => {
     assert.equal(h.created[0].provider, "claude/claude-opus-4");
     assert.equal(h.created[0].config.modeId, "plan");
     assert.equal(h.created[0].config.thinkingOptionId, "high");
-    assert.equal(h.created[0].config.featureValues, undefined);
+    assert.equal(h.created[0].config.providerOptions, undefined);
   });
 
   it("lets dsh bindings override the default permission and thinking depth", async () => {
@@ -595,7 +595,7 @@ describe("createSessionRegistry", () => {
     assert.equal(h.created.length, 1);
     assert.equal(h.created[0].provider, "dsh/deepseek-v4.1-flash");
     assert.equal(h.created[0].config.thinkingOptionId, "high");
-    assert.deepEqual(h.created[0].config.featureValues, {
+    assert.deepEqual(h.created[0].config.providerOptions, {
       paseo_dsh_permission_preset: "workspace-write",
     });
   });
@@ -2005,7 +2005,7 @@ describe("guest sessions", () => {
     );
     await flush();
     const config = h.created[0].config;
-    assert.equal(config.featureValues?.paseo_dsh_permission_preset, "read-only");
+    assert.equal(config.providerOptions?.paseo_dsh_permission_preset, "read-only");
     assert.equal(config.modeId, undefined);
   });
 

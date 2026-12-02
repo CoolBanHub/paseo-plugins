@@ -1,4 +1,4 @@
-import type { PluginLifecycleEvents } from "@getpaseo/plugin/server";
+import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import type { LarkCardActionEvent, LarkMessageEvent, LarkReactionEvent } from "./lark-events.ts";
 import { normalizeReactionEvent, type NormalizedReactionEvent } from "./lark-events.ts";
 import { reviewIssueStatusWithModel } from "./issue-status-reviewer.ts";
@@ -133,9 +133,12 @@ import {
   type IssueTracker,
 } from "./issues.ts";
 
-export type TurnEndedEvent = PluginLifecycleEvents["agent.turn_ended"];
-export type PermissionEvent = PluginLifecycleEvents["agent.permission_requested"];
-export type PermissionResolvedEvent = PluginLifecycleEvents["agent.permission_resolved"];
+export type TurnEndedEvent = PluginHookEvents["agent.turn.after"] & {
+  /** Legacy/test-only inline timeline; omitted on Paseo 0.16+. */
+  timeline?: readonly ({ type: "assistant_message"; text: string } | { type: string; [key: string]: unknown })[];
+};
+export type PermissionEvent = PluginHookEvents["agent.permission.before"];
+export type PermissionResolvedEvent = PluginHookEvents["agent.permission.after"];
 
 export interface DispatcherOptions {
   /**
@@ -2248,15 +2251,16 @@ export function createDispatcher(options: DispatcherOptions) {
     // the registry maps the handle, and the registry has to see the event to
     // replay it once the id is known. With no create in flight it ignores
     // unknown agents itself, so manual Paseo turns stay filtered.
+    const timeline = event.timeline ?? [];
     let lastText: string | null = null;
-    for (let index = event.timeline.length - 1; index >= 0; index -= 1) {
-      const item = event.timeline[index];
-      if (item && item.type === "assistant_message" && item.text.trim()) {
+    for (let index = timeline.length - 1; index >= 0; index -= 1) {
+      const item = timeline[index];
+      if (item && item.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
         lastText = item.text.trim();
         break;
       }
     }
-    const presentedFiles = presentedFilesFromTimeline(event.timeline);
+    const presentedFiles = presentedFilesFromTimeline(timeline);
     void sessions.handleTurnEnded(event.agent.id, {
       outcome: event.outcome.kind,
       lastText,

@@ -278,6 +278,8 @@ function questionPermission(
       provider: "dsh",
       cwd: "/tmp",
       title: null,
+      background: false,
+      metadata: {},
     },
     request: {
       id: requestId,
@@ -302,7 +304,7 @@ function cardAction(overrides: Partial<LarkCardActionEvent> = {}): LarkCardActio
 }
 
 const turnEnded = (agentId: string, lastText: string, presented: string[] = []) => ({
-  agent: { id: agentId, workspaceId: null, parentAgentId: null, provider: "claude", cwd: "/tmp", title: null },
+  agent: { id: agentId, workspaceId: null, parentAgentId: null, provider: "claude", cwd: "/tmp", title: null, background: false, metadata: {} },
   turnId: "t1",
   outcome: { kind: "completed" as const },
   timeline: [
@@ -836,14 +838,14 @@ console.log(JSON.stringify({ ok: false, error: { message: "unexpected argv" } })
     await flush();
 
     h.dispatch.handlePermission({
-      agent: { id: "agent-other", workspaceId: null, parentAgentId: null, provider: "claude", cwd: "/tmp", title: null },
+      agent: { id: "agent-other", workspaceId: null, parentAgentId: null, provider: "claude", cwd: "/tmp", title: null, background: false, metadata: {} },
       request: { id: "req-1", provider: "claude", name: "Bash", kind: "tool", title: "执行命令", description: "rm -rf build" },
     });
     await flush();
     assert.equal(h.replies.length, 0);
 
     h.dispatch.handlePermission({
-      agent: { id: h.agentId, workspaceId: null, parentAgentId: null, provider: "claude", cwd: "/tmp", title: null },
+      agent: { id: h.agentId, workspaceId: null, parentAgentId: null, provider: "claude", cwd: "/tmp", title: null, background: false, metadata: {} },
       request: { id: "req-2", provider: "claude", name: "Bash", kind: "tool", title: "执行命令", description: "rm -rf build" },
     });
     await flush();
@@ -1022,7 +1024,7 @@ console.log(JSON.stringify({ ok: false, error: { message: "unexpected argv" } })
     await flush();
 
     h.dispatch.handlePermission({
-      agent: { id: h.agentId, workspaceId: null, parentAgentId: null, provider: "dsh", cwd: "/tmp", title: null },
+      agent: { id: h.agentId, workspaceId: null, parentAgentId: null, provider: "dsh", cwd: "/tmp", title: null, background: false, metadata: {} },
       request: { id: "req-1", provider: "dsh", name: "Question", kind: "question", title: "确认查询对象" },
     });
     await flush();
@@ -1032,7 +1034,7 @@ console.log(JSON.stringify({ ok: false, error: { message: "unexpected argv" } })
     await noisy.dispatch.handleMessageEvent(groupEvent());
     await flush();
     noisy.dispatch.handlePermission({
-      agent: { id: noisy.agentId, workspaceId: null, parentAgentId: null, provider: "dsh", cwd: "/tmp", title: null },
+      agent: { id: noisy.agentId, workspaceId: null, parentAgentId: null, provider: "dsh", cwd: "/tmp", title: null, background: false, metadata: {} },
       request: { id: "req-2", provider: "dsh", name: "Question", kind: "question", title: "确认查询对象" },
     });
     await flush();
@@ -1481,6 +1483,8 @@ describe("question cards", () => {
         provider: "dsh",
         cwd: "/tmp",
         title: null,
+        background: false,
+        metadata: {},
       },
       requestId: "permission:paseo-question-q-1",
       resolution: { behavior: "deny" },
@@ -1769,7 +1773,7 @@ describe("p2p and delivery hygiene", () => {
     await h.dispatch.handleMessageEvent(groupEvent({ message_id: "om_b", content: "话题 B", mentions: [] }));
     await flush();
     h.dispatch.handlePermission({
-      agent: { id: h.agentId, workspaceId: null, parentAgentId: null, provider: "claude", cwd: "/tmp", title: null },
+      agent: { id: h.agentId, workspaceId: null, parentAgentId: null, provider: "claude", cwd: "/tmp", title: null, background: false, metadata: {} },
       request: { id: "req", provider: "claude", name: "Bash", kind: "tool", title: "执行命令" },
     });
     await flush();
@@ -1867,6 +1871,8 @@ describe("delivery reliability", () => {
               provider: "claude",
               cwd: "/tmp",
               title: null,
+              background: false,
+              metadata: {},
             },
             turnId: "t1",
             outcome: { kind: "completed" },
