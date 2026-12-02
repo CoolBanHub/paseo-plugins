@@ -11,6 +11,8 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import * as zlib from "node:zlib";
 
 /**
@@ -250,56 +252,130 @@ const ZSTD_TAIL_BUDGET_BYTES = 96 * 1024 * 1024;
 const ZSTD_MAX_FILE_BYTES = 128 * 1024 * 1024;
 
 /**
+ * End offset (exclusive) of the zstd frame starting at `offset`, derived
+ * from the frame header and block sizes, so the next frame never has to be
+ * located by scanning compressed bytes. -1 when the bytes are not a complete
+ * frame (a torn tail, or a magic number that merely occurs in the data).
+ */
+function zstdFrameEnd(data: Buffer, offset: number): number {
+  if (offset + 5 > data.length) return -1;
+  const descriptor = data[offset + 4];
+  const contentSizeFlag = descriptor >>> 6;
+  const singleSegment = (descriptor >>> 5) & 1;
+  if ((descriptor >>> 3) & 1) return -1;
+  let cursor = offset + 5 + (singleSegment ? 0 : 1);
+  cursor += [0, 1, 2, 4][descriptor & 3];
+  cursor += contentSizeFlag === 0 ? singleSegment : [0, 2, 4, 8][contentSizeFlag];
+  if (cursor > data.length) return -1;
+  for (;;) {
+    if (cursor + 3 > data.length) return -1;
+    const header = data[cursor] | (data[cursor + 1] << 8) | (data[cursor + 2] << 16);
+    cursor += 3 + (header >>> 3);
+    if (cursor > data.length) return -1;
+    if (header & 1) break;
+  }
+  return cursor + ((descriptor >>> 2) & 1 ? 4 : 0);
+}
+
+/** Newest-`maxBytes` window over the pushed chunks; memory stays bounded by it. */
+function createTailRing(maxBytes: number): {
+  readonly trimmed: boolean;
+  push(chunk: Buffer): void;
+  chunks(): readonly Buffer[];
+} {
+  const parts: Buffer[] = [];
+  let total = 0;
+  let trimmed = false;
+  return {
+    get trimmed() {
+      return trimmed;
+    },
+    push(chunk: Buffer): void {
+      parts.push(chunk);
+      total += chunk.length;
+      while (total > maxBytes && parts.length > 1) {
+        const dropped = parts.shift();
+        if (!dropped) break;
+        total -= dropped.length;
+        trimmed = true;
+      }
+      if (parts.length === 1 && total > maxBytes) {
+        parts[0] = parts[0].subarray(parts[0].length - maxBytes);
+        total = parts[0].length;
+        trimmed = true;
+      }
+    },
+    chunks(): readonly Buffer[] {
+      return parts;
+    },
+  };
+}
+
+/** Stream one exact frame through zstd, keeping only its newest window. */
+async function decodeZstdFrameTail(
+  frame: Buffer,
+  maxBytes: number,
+  deadlineMs: number,
+): Promise<ReturnType<typeof createTailRing> | undefined> {
+  const ring = createTailRing(maxBytes);
+  const decompressor = zlib.createZstdDecompress();
+  const timer = setTimeout(
+    () => decompressor.destroy(new Error("zstd frame decode timed out")),
+    Math.max(0, deadlineMs - Date.now()),
+  );
+  decompressor.on("data", (chunk: Buffer) => ring.push(chunk));
+  try {
+    await pipeline(Readable.from([frame]), decompressor);
+    return ring;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Async frame-by-frame zstd decoder that retains the newest `maxTailBytes`
- * window instead of discarding the whole log when total decompressed output
- * exceeds the budget. Runs decompression on libuv's worker pool so large logs
- * do not block the event loop.
+ * window instead of discarding the whole log when the decompressed output
+ * exceeds the budget — whatever the frame layout, including a single frame
+ * larger than the window. Decoding runs off the main thread so large logs
+ * do not block the event loop. `headTrimmed` is set once any output was
+ * dropped from the front, which means the window may start mid-line.
  */
 async function decodeZstdFramesTailAsync(
   data: Buffer,
   maxTailBytes: number,
   deadlineMs: number,
-): Promise<string | undefined> {
-  const decompressAsync = (zlib as typeof zlib & {
-    zstdDecompress?: (
-      buffer: Buffer,
-      options: { maxOutputLength?: number },
-      callback: (err: Error | null, result: Buffer) => void,
-    ) => void;
-  }).zstdDecompress;
-  if (typeof decompressAsync !== "function") {
-    return decodeZstdFrames(data, maxTailBytes);
+): Promise<{ text: string; headTrimmed: boolean } | undefined> {
+  if (typeof zlib.createZstdDecompress !== "function") {
+    const text = decodeZstdFrames(data, maxTailBytes);
+    return text === undefined ? undefined : { text, headTrimmed: false };
   }
-  const parts: Buffer[] = [];
-  let total = 0;
-  for (let offset = 0; offset + 4 <= data.length; offset += 1) {
-    if (data[offset] !== 0x28 || data[offset + 1] !== 0xb5 || data[offset + 2] !== 0x2f || data[offset + 3] !== 0xfd) {
+  const window = createTailRing(maxTailBytes);
+  let headTrimmed = false;
+  let offset = 0;
+  while (offset + 4 <= data.length) {
+    const isFrame =
+      data[offset] === 0x28 && data[offset + 1] === 0xb5 && data[offset + 2] === 0x2f && data[offset + 3] === 0xfd;
+    const end = isFrame ? zstdFrameEnd(data, offset) : -1;
+    if (end < 0) {
+      offset += 1;
       continue;
     }
     if (Date.now() >= deadlineMs) return undefined;
-    try {
-      const out = await new Promise<Buffer>((resolve, reject) => {
-        decompressAsync(data.subarray(offset), { maxOutputLength: maxTailBytes }, (err, result) => {
-          if (err) reject(err);
-          else resolve(result);
-        });
-      });
-      parts.push(out);
-      total += out.length;
-      while (total > maxTailBytes && parts.length > 1) {
-        const dropped = parts.shift();
-        if (!dropped) break;
-        total -= dropped.length;
-      }
-      if (parts.length === 1 && total > maxTailBytes) {
-        parts[0] = parts[0].subarray(parts[0].length - maxTailBytes);
-        total = parts[0].length;
-      }
-    } catch {
-      // Not a real frame start; keep scanning.
+    // An undecodable frame is skipped whole so a partial one never reaches the window.
+    const decoded = await decodeZstdFrameTail(data.subarray(offset, end), maxTailBytes, deadlineMs);
+    if (decoded) {
+      // A frame cut inside itself starts mid-line even when the window itself is not full yet.
+      headTrimmed ||= decoded.trimmed;
+      for (const chunk of decoded.chunks()) window.push(chunk);
     }
+    offset = end;
   }
-  return parts.length ? Buffer.concat(parts).toString("utf8") : undefined;
+  const parts = window.chunks();
+  return parts.length
+    ? { text: Buffer.concat(parts).toString("utf8"), headTrimmed: headTrimmed || window.trimmed }
+    : undefined;
 }
 
 /**
@@ -321,11 +397,14 @@ export async function streamZstdTail(
   }
   const deadlineMs = Date.now() + ZSTD_STREAM_TIMEOUT_MS;
   try {
-    const text = await decodeZstdFramesTailAsync(data, maxTailBytes, deadlineMs);
-    if (text === undefined) return undefined;
+    const decoded = await decodeZstdFramesTailAsync(data, maxTailBytes, deadlineMs);
+    if (decoded === undefined) return undefined;
+    // A window that starts inside a frame begins mid-line: keep only whole lines.
+    const source = decoded.text.split("\n");
+    if (decoded.headTrimmed) source.shift();
     const lines: string[] = [];
     let total = 0;
-    for (const line of text.split("\n")) {
+    for (const line of source) {
       lines.push(line);
       total += line.length + 1;
       while (total > maxTailBytes || lines.length > MAX_HISTORY_EVENTS) {

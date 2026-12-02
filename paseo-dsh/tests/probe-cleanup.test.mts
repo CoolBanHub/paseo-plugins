@@ -131,6 +131,53 @@ test("streamZstdTail keeps the newest window when multi-frame output exceeds the
   }
 });
 
+test("streamZstdTail drops the partial first line when a single frame is cut", async () => {
+  const home = tempHome();
+  try {
+    const file = join(home, "session.v4.jsonl.zstd");
+    // One frame of 2000 ~100-byte lines (~200 KiB) read with a 100,000-byte
+    // window. The decoder emits ~16 KiB chunks, so dropping whole chunks
+    // leaves the window starting inside a line.
+    const text = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+      .flatMap((h) => Array.from({ length: 200 }, (_, n) => h * 200 + n))
+      .map((n) => `${JSON.stringify({ type: "user/message", seq: n, pad: "x".repeat(70) })}\n`)
+      .join("");
+    writeFileSync(file, zstdCompressSync(Buffer.from(text, "utf8")));
+
+    const tail = await streamZstdTail(file, 100_000);
+    assert.ok(tail, "expected the newest window");
+    const lines = tail.split("\n").filter((line) => line.trim());
+    assert.ok(lines.length > 800 && lines.length < 1000, `expected roughly the newest 1000 lines, got ${lines.length}`);
+    const seqs = lines.map((line) => (JSON.parse(line) as { seq: number }).seq);
+    assert.ok(seqs.every((seq, index) => index === 0 || seq === seqs[index - 1] + 1), "kept lines are whole and in order");
+    assert.equal(seqs[seqs.length - 1], 1999, "the newest line survives");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("streamZstdTail keeps complete frames when the last frame is torn", async () => {
+  const home = tempHome();
+  try {
+    const file = join(home, "session.v4.jsonl.zstd");
+    const frame = (n: number) =>
+      zstdCompressSync(Buffer.from(`${JSON.stringify({ type: "user/message", seq: n, pad: "x".repeat(2000) })}\n`, "utf8"));
+    // The last frame is cut in half, as a log still being written would be.
+    const torn = frame(3);
+    writeFileSync(file, Buffer.concat([frame(1), frame(2), torn.subarray(0, torn.length >> 1)]));
+
+    const tail = await streamZstdTail(file);
+    assert.ok(tail, "expected the complete frames to survive");
+    assert.ok(tail.includes('"seq":1') && tail.includes('"seq":2'), "complete frames are kept");
+    assert.ok(!tail.includes('"seq":3'), "the torn frame is dropped");
+    for (const line of tail.split("\n").filter((entry) => entry.trim())) {
+      assert.equal(typeof JSON.parse(line), "object");
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("removeEmptyProbeSession rejects invalid sessionIds and symlinks escaping sessions root", () => {
   const home = tempHome();
   const outside = mkdtempSync(join(tmpdir(), "dsh-outside-"));
