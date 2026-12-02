@@ -102,7 +102,7 @@ merge/rebase/cherry-pick banners.
 ## Requirements
 
 - `git` (>= 2.16 for pathspec stash) on the daemon's PATH.
-- Paseo >= 0.15.3.
+- Paseo >= 0.18.2.
 
 ## Limits
 
