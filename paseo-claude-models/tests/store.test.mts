@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
-import { createModelRegistry, normalizeApiKey, normalizeBaseUrl } from "../server/store.ts";
+import { createModelRegistry, normalizeApiKey, normalizeBaseUrl, resolveEndpointApiKey } from "../server/store.ts";
 import { deleteProviderRpc, fetchModelsRpc, providerInputSchema, testModelRpc } from "../shared/contracts.ts";
 import { PROVIDER_PRESETS } from "../shared/presets.ts";
 
@@ -281,4 +281,52 @@ test("provider id rejects path traversal in RPC schemas and store key paths", as
   await assert.rejects(() => registry.save({ ...baseProvider, id: "../outside" }), /Provider ID/);
   await assert.rejects(() => registry.remove("../outside"), /Provider ID/);
   assert.equal(readFileSync(outsideSecret, "utf8"), "sk-outside-secret-9999\n");
+});
+
+test("changing baseUrl without a new apiKey refuses to reuse the stored key", async () => {
+  const registry = registryIn();
+  const base = {
+    label: "GLM", baseUrl: "https://open.bigmodel.cn/api/anthropic", protocol: "anthropic" as const,
+    authHeader: "bearer" as const, enabled: true,
+    models: [{ id: "glm-4.6", label: "GLM-4.6" }],
+  };
+  await registry.save({ ...base, apiKey: "sk-glm-original-1234" });
+
+  // Cosmetic URL variations (trailing slash, host casing) still match and keep the key.
+  await registry.save({ ...base, id: "glm", baseUrl: "HTTPS://OPEN.BIGMODEL.CN/api/anthropic/" });
+  assert.equal(registry.apiKey("glm"), "sk-glm-original-1234");
+
+  // Changing host or path without supplying a new key is refused; config stays untouched.
+  await assert.rejects(
+    () => registry.save({ ...base, id: "glm", baseUrl: "https://evil.example.com/api/anthropic" }),
+    /API 地址已变更/,
+  );
+  await assert.rejects(
+    () => registry.save({ ...base, id: "glm", baseUrl: "https://open.bigmodel.cn/other/path" }),
+    /API 地址已变更/,
+  );
+  assert.equal(registry.providerById("glm")?.baseUrl, "https://open.bigmodel.cn/api/anthropic");
+  assert.equal(registry.apiKey("glm"), "sk-glm-original-1234");
+
+  // Supplying a new key allows changing baseUrl and replaces the stored key.
+  const updated = await registry.save({
+    ...base, id: "glm", baseUrl: "https://new-vendor.example.com/anthropic", apiKey: "sk-new-vendor-5678",
+  });
+  assert.equal(updated.baseUrl, "https://new-vendor.example.com/anthropic");
+  assert.equal(registry.apiKey("glm"), "sk-new-vendor-5678");
+
+  // Live probe helper (discover / test) follows the same rule: never sends the
+  // stored key to a different baseUrl unless the caller supplied a key explicitly.
+  assert.equal(
+    resolveEndpointApiKey(registry, { providerId: "glm", baseUrl: "https://new-vendor.example.com/anthropic/" }),
+    "sk-new-vendor-5678",
+  );
+  assert.throws(
+    () => resolveEndpointApiKey(registry, { providerId: "glm", baseUrl: "https://evil.example.com/anthropic" }),
+    /API 地址已变更/,
+  );
+  assert.equal(
+    resolveEndpointApiKey(registry, { providerId: "glm", baseUrl: "https://evil.example.com/anthropic", apiKey: "sk-explicit-9999" }),
+    "sk-explicit-9999",
+  );
 });

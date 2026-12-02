@@ -398,6 +398,9 @@ export function ProviderEditor({
 
   const sectionStyle = wide ? { flexGrow: 1, flexBasis: 320, minWidth: 300 } : undefined;
   const preset = PROVIDER_PRESETS.find((entry) => entry.id === presetId);
+  const baseUrlChanged = Boolean(
+    initial && form.baseUrl.trim().replace(/\/+$/, "") !== initial.baseUrl.trim().replace(/\/+$/, ""),
+  );
 
   return (
     <View style={{ flex: 1 }}>
@@ -510,11 +513,15 @@ export function ProviderEditor({
             </View>
             <TextField
               label="API Key"
-              placeholder={initial?.keyHint ? `已保存 ${initial.keyHint}，留空保持不变` : "粘贴 API Key"}
+              placeholder={
+                initial?.keyHint
+                  ? (baseUrlChanged ? "API 地址已变更，请重新输入 API Key" : `已保存 ${initial.keyHint}，留空保持不变`)
+                  : "粘贴 API Key"
+              }
               value={form.apiKey}
               onChangeText={(text) => patch({ apiKey: text })}
               secureTextEntry
-              hint={preset?.keyHint}
+              hint={baseUrlChanged && !form.apiKey.trim() ? "为避免把旧 Key 发往新地址，变更 API 地址时需重新输入 Key" : preset?.keyHint}
             />
           </Card>
 

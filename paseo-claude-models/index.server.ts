@@ -7,7 +7,7 @@ import { fetchVendorModels } from "./server/fetch-models.ts";
 import { testVendorModel } from "./server/test-model.ts";
 import { claudeSessionEnv, MODEL_SELECTED_ENV, resolveProviderEnv, sessionModels, takeSelectedMarker } from "./server/session.ts";
 import { syncClaudeModels, type ProviderApi } from "./server/sync.ts";
-import { createModelRegistry, normalizeApiKey } from "./server/store.ts";
+import { createModelRegistry, resolveEndpointApiKey } from "./server/store.ts";
 
 /**
  * Assembly: providers are configured through RPC from the settings screen,
@@ -91,13 +91,10 @@ export default function contribute(server: PluginServerContext) {
   });
 
   // Model discovery for the settings screen: the key typed in the form wins,
-  // else the provider's stored key.
+  // else the provider's stored key — but only while baseUrl is unchanged.
   server.handle(fetchModelsRpc, async (input) => {
     try {
-      const key = input.apiKey?.trim()
-        ? normalizeApiKey(input.apiKey)
-        : input.providerId ? registry.apiKey(input.providerId) : null;
-      if (!key) return { ok: false, error: "请先填写 API Key", models: [] };
+      const key = resolveEndpointApiKey(registry, input);
       const result = await fetchVendorModels({
         baseUrl: input.baseUrl,
         authHeader: input.authHeader,
@@ -112,10 +109,7 @@ export default function contribute(server: PluginServerContext) {
   // One minimal live request against a model, to verify the whole path.
   server.handle(testModelRpc, async (input) => {
     try {
-      const key = input.apiKey?.trim()
-        ? normalizeApiKey(input.apiKey)
-        : input.providerId ? registry.apiKey(input.providerId) : null;
-      if (!key) return { ok: false, error: "请先填写 API Key" };
+      const key = resolveEndpointApiKey(registry, input);
       const result = await testVendorModel({
         baseUrl: input.baseUrl,
         protocol: input.protocol,

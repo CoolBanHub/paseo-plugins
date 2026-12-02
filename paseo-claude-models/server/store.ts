@@ -66,6 +66,37 @@ export function normalizeApiKey(value: string): string {
   return key;
 }
 
+function sameBaseUrl(left: string, right: string): boolean {
+  try {
+    return normalizeBaseUrl(left) === normalizeBaseUrl(right);
+  } catch {
+    return left.trim().replace(/\/+$/, "") === right.trim().replace(/\/+$/, "");
+  }
+}
+
+/**
+ * Resolves the key for an endpoint probe (model discovery / connectivity test):
+ * an explicit key always wins; otherwise the stored key is reused only if the
+ * target baseUrl still matches the saved provider, preventing credential leaks
+ * to a changed host or path.
+ */
+export function resolveEndpointApiKey(
+  registry: Pick<ModelRegistry, "providerById" | "apiKey">,
+  options: { providerId?: string; baseUrl: string; apiKey?: string },
+): string {
+  const baseUrl = normalizeBaseUrl(options.baseUrl);
+  if (options.apiKey?.trim()) return normalizeApiKey(options.apiKey);
+  if (!options.providerId) throw new Error("请先填写 API Key");
+  const existing = registry.providerById(options.providerId);
+  if (!existing) throw new Error("请先填写 API Key");
+  if (!sameBaseUrl(existing.baseUrl, baseUrl)) {
+    throw new Error("API 地址已变更，请重新输入 API Key");
+  }
+  const stored = registry.apiKey(options.providerId);
+  if (!stored) throw new Error("请先填写 API Key");
+  return stored;
+}
+
 const slugPattern = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 function slugify(label: string): string {
@@ -294,8 +325,14 @@ export function createModelRegistry(options: ModelRegistryOptions = {}) {
       return enqueue(async () => {
         const providers = readProviders();
         const id = uniqueId(providers, input.id, input.label);
+        const existing = providers.find((provider) => provider.id === id);
         const suppliedKey = input.apiKey?.trim() ? normalizeApiKey(input.apiKey) : null;
-        if (!suppliedKey && !readKey(id)) throw new Error("请先填写 API Key");
+        if (!suppliedKey) {
+          if (existing && !sameBaseUrl(existing.baseUrl, baseUrl)) {
+            throw new Error("API 地址已变更，请重新输入 API Key");
+          }
+          if (!existing || !readKey(id)) throw new Error("请先填写 API Key");
+        }
         if (suppliedKey) {
           await mkdir(keysDirectory, { recursive: true, mode: 0o700 });
           await atomicWrite(keyPath(id), `${suppliedKey}\n`, 0o600);
