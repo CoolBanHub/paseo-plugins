@@ -5,11 +5,12 @@ import {
   readFileSync,
   readdirSync,
   readSync,
+  realpathSync,
   rmSync,
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import * as zlib from "node:zlib";
 
 /**
@@ -26,6 +27,7 @@ import * as zlib from "node:zlib";
  */
 
 const SESSION_LOG_PATTERN = /^session\..*\.jsonl(?:\.zstd)?$/;
+const VALID_SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_PROBE_LOG_BYTES = 512 * 1024;
 const MAX_PROBE_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_HISTORY_LOG_BYTES = 32 * 1024 * 1024;
@@ -378,7 +380,19 @@ function hasConversationEvent(log: string): boolean {
   );
 }
 
+function isSafeSessionDir(sessionsRoot: string, candidate: string): boolean {
+  try {
+    const realRoot = realpathSync(sessionsRoot);
+    const realCandidate = realpathSync(candidate);
+    const prefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
+    return realCandidate.startsWith(prefix);
+  } catch {
+    return false;
+  }
+}
+
 function findSessionDirectory(sessionId: string, home: string): string | undefined {
+  if (!VALID_SESSION_ID.test(sessionId)) return undefined;
   const root = join(home, "sessions");
   let cwdDirs: string[];
   try {
@@ -389,7 +403,9 @@ function findSessionDirectory(sessionId: string, home: string): string | undefin
   for (const cwdDir of cwdDirs) {
     const candidate = join(root, cwdDir, sessionId);
     try {
-      if (statSync(candidate).isDirectory()) return candidate;
+      if (statSync(candidate).isDirectory() && isSafeSessionDir(root, candidate)) {
+        return candidate;
+      }
     } catch {
       // Not this cwd bucket.
     }
@@ -493,12 +509,13 @@ export function removeEmptyProbeSession(
   sessionId: string,
   options: ProbeCleanupOptions = {},
 ): boolean {
+  if (!VALID_SESSION_ID.test(sessionId)) return false;
   const home = options.home ?? dshHomePath();
   const protectedIds = options.protectedIds ?? loadProtectedSessionIds(home);
   if (protectedIds.has(normalizeSessionId(sessionId))) return false;
 
   const sessionDir = findSessionDirectory(sessionId, home);
-  if (!sessionDir) return false;
+  if (!sessionDir || !isSafeSessionDir(join(home, "sessions"), sessionDir)) return false;
 
   if (options.minAgeMs !== undefined) {
     const mtime = sessionMtimeMs(sessionDir);

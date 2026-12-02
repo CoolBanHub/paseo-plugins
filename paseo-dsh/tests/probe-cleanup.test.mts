@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -127,5 +128,30 @@ test("streamZstdTail keeps the newest window when multi-frame output exceeds the
     assert.ok(tail.includes('"seq":4'), "newest frame should be preserved");
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("removeEmptyProbeSession rejects invalid sessionIds and symlinks escaping sessions root", () => {
+  const home = tempHome();
+  const outside = mkdtempSync(join(tmpdir(), "dsh-outside-"));
+  try {
+    // Create a valid cwd bucket and an empty probe log inside `outside` so
+    // any traversal or symlink escape would otherwise satisfy the empty-probe check.
+    mkdirSync(join(home, "sessions", "--tmp--"), { recursive: true });
+    writeFileSync(join(outside, "session.v4.jsonl.zstd"), zstdCompressSync(Buffer.from(EMPTY_PROBE, "utf8")));
+
+    for (const badId of ["", ".", "..", "../--tmp--", "../../outside", "a/b", "a\\b"]) {
+      assert.equal(removeEmptyProbeSession(badId, { home }), false);
+    }
+
+    // Even with a valid-looking sessionId, a symlink pointing outside `sessions/` must be rejected.
+    const escapedLink = join(home, "sessions", "--tmp--", "escaped-probe");
+    symlinkSync(outside, escapedLink);
+    assert.equal(removeEmptyProbeSession("escaped-probe", { home }), false);
+    assert.equal(existsSync(outside), true);
+    assert.equal(existsSync(join(outside, "session.v4.jsonl.zstd")), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
   }
 });
