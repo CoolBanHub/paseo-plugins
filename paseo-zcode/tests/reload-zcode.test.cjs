@@ -1,6 +1,9 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const test = require("node:test");
-const { reloadZcode } = require("../scripts/reload-zcode.cjs");
+const { reloadZcode, storedAgentIds } = require("../scripts/reload-zcode.cjs");
 
 function fixture(inspection) {
   const calls = [];
@@ -51,3 +54,54 @@ test("idle agents permit reloading only the selected local daemon", async () => 
   assert.equal(result.reloaded, true);
   assert.deepEqual(f.calls.at(-1), ["plugin", "reload", "zcode", "--home", "/mock/paseo-home"]);
 });
+
+test("reload refuses when no ZCode agents are found", async () => {
+  const calls = [];
+  await assert.rejects(
+    reloadZcode({
+      paseoHome: "/mock/paseo-home",
+      listAgentIds: () => [],
+      run: async (args) => {
+        calls.push(args);
+        return { stdout: "reloaded\n" };
+      },
+    }),
+    /Reload canceled: no active ZCode agents found/,
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("storedAgentIds skips archived ZCode agents", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "reload-zcode-test-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const wsDir = path.join(home, "agents", "ws-1");
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.writeFileSync(path.join(wsDir, "a1.json"), JSON.stringify({ id: "agent-active", provider: "zcode" }));
+  fs.writeFileSync(path.join(wsDir, "a2.json"), JSON.stringify({ id: "agent-archived", provider: "zcode", archivedAt: "2026-01-01T00:00:00Z" }));
+  fs.writeFileSync(path.join(wsDir, "a3.json"), JSON.stringify({ id: "agent-other", provider: "claude" }));
+
+  assert.deepEqual(storedAgentIds(home), ["agent-active"]);
+});
+
+test("inspects multiple agents with bounded concurrency", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const ids = Array.from({ length: 10 }, (_, i) => `agent-${i}`);
+  const result = await reloadZcode({
+    paseoHome: "/mock/paseo-home",
+    checkOnly: true,
+    concurrency: 3,
+    listAgentIds: () => ids,
+    run: async (args) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight -= 1;
+      return { stdout: JSON.stringify({ Id: args[1], Provider: "zcode", Status: "idle", PendingPermissions: [] }) };
+    },
+  });
+  assert.deepEqual(result, { checkedAgents: 10, reloaded: false });
+  assert.ok(maxInFlight <= 3, `expected max concurrency <= 3, got ${maxInFlight}`);
+  assert.ok(maxInFlight > 1, `expected concurrent inspection, got max ${maxInFlight}`);
+});
+
