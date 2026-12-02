@@ -3,6 +3,7 @@ import { ActivityIndicator, PanResponder, Text, View } from "react-native";
 import { Icon, copyText } from "@getpaseo/plugin/client/react-native";
 import { REF_COLORS, laneColor, mixWithBackground } from "./colors";
 import { formatShortTime } from "./format";
+import { committerDiffers, identityKey } from "./identity";
 import { HoverPressable, MONO_FONT, type PanelTheme } from "./parts";
 import { ContextMenuModal, MenuButton, type MenuItem } from "./ContextMenu";
 import { ROW_H, computeGraph, graphWidth, laneX, rowSegments, type GraphRow } from "./graph";
@@ -455,6 +456,7 @@ function CommitRow({
   width,
   showColumns,
   colWidths,
+  authorLabels,
   actions,
   onSelect,
 }: {
@@ -467,6 +469,8 @@ function CommitRow({
   width: number;
   showColumns: { time: boolean; hash: boolean; author: boolean };
   colWidths: ColumnWidths;
+  /** Identity key → label over the whole loaded log (see collectAuthors). */
+  authorLabels: ReadonlyMap<string, string>;
   actions: CommitActions;
   onSelect: (hash: string) => void;
 }) {
@@ -528,12 +532,21 @@ function CommitRow({
           {commit.subject}
         </Text>
       </View>
+      {showColumns.author && committerDiffers(commit) ? (
+        <View
+          accessible
+          accessibilityLabel={`提交者 ${identityKey(commit.committerName, commit.committerEmail)}`}
+          style={{ width: 12, alignItems: "center" }}
+        >
+          <Icon name="RefreshCw" size={10} color={theme.colors.foregroundMuted} />
+        </View>
+      ) : null}
       {showColumns.author ? (
         <Text
           numberOfLines={1}
           style={{ color: theme.colors.foregroundMuted, fontSize: 10, width: colWidths.author, textAlign: "right" }}
         >
-          {commit.authorName}
+          {authorLabels.get(identityKey(commit.authorName, commit.authorEmail)) ?? commit.authorName}
         </Text>
       ) : null}
       <MenuButton theme={theme} label={`提交 ${commit.shortHash} 的操作`} items={menuItems} size={13} />
@@ -552,6 +565,7 @@ export function CommitList({
   onLoadMore,
   totalCount,
   actions,
+  authorLabels,
   widthMode = "full",
 }: {
   theme: PanelTheme;
@@ -564,6 +578,8 @@ export function CommitList({
   onLoadMore: () => void;
   totalCount: number;
   actions: CommitActions;
+  /** Identity key → author label; computed over the whole loaded log, not the filtered view. */
+  authorLabels: ReadonlyMap<string, string>;
   /** Narrow panels drop the author (medium) and time (narrow) columns to keep
    *  the message readable; explicit column toggles only apply when full. */
   widthMode?: "full" | "medium" | "narrow";
@@ -692,6 +708,7 @@ export function CommitList({
             width={width}
             showColumns={showColumns}
             colWidths={colWidths}
+            authorLabels={authorLabels}
             actions={actions}
             onSelect={onSelect}
           />

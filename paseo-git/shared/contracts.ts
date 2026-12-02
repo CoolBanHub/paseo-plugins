@@ -69,6 +69,8 @@ const commitSummary = z.object({
   authorName: z.string(),
   authorEmail: z.string(),
   authorDate: isoDate,
+  committerName: z.string(),
+  committerEmail: z.string(),
   committerDate: isoDate,
   /** Decorations like "HEAD -> main", "origin/main", "tag: v1.0". */
   refs: z.array(z.string()),
@@ -131,6 +133,7 @@ export const gitCommitRpc = defineRpc({
     authorEmail: z.string(),
     authorDate: isoDate,
     committerName: z.string(),
+    committerEmail: z.string(),
     committerDate: isoDate,
     subject: z.string(),
     body: z.string(),

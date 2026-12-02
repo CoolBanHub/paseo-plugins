@@ -69,8 +69,10 @@ const FS = "\u001f"; // unit separator between fields of one record
 const RS = "\u001e"; // record separator between commits
 const US = "\u0001"; // separator between for-each-ref fields
 
-const LOG_FORMAT = ["%H", "%h", "%P", "%an", "%ae", "%aI", "%cI", "%D", "%s", "%b"].join(FS) + RS;
-const SHOW_FORMAT = ["%H", "%h", "%P", "%an", "%ae", "%aI", "%cn", "%cI", "%D", "%s", "%b"].join(FS) + RS;
+// Author and committer are both "name + email": the same name can hide
+// several identities, so the UI needs both pairs to tell commits apart.
+const LOG_FORMAT = ["%H", "%h", "%P", "%an", "%ae", "%aI", "%cn", "%ce", "%cI", "%D", "%s", "%b"].join(FS) + RS;
+const SHOW_FORMAT = ["%H", "%h", "%P", "%an", "%ae", "%aI", "%cn", "%ce", "%cI", "%D", "%s", "%b"].join(FS) + RS;
 const REF_FORMAT = [
   "%(refname)",
   "%(refname:short)",
@@ -298,8 +300,9 @@ export function parseLogBody(body: string): CommitSummary[] {
     const record = rawRecord.replace(/^\n/, "");
     if (record.trim().length === 0) continue;
     const fields = record.split(FS);
-    if (fields.length < 10) continue;
-    const [hash, shortHash, parents, authorName, authorEmail, authorDate, committerDate, refs, subject, ...bodyParts] = fields;
+    if (fields.length < 12) continue;
+    const [hash, shortHash, parents, authorName, authorEmail, authorDate, committerName, committerEmail, committerDate, refs, subject, ...bodyParts] =
+      fields;
     commits.push({
       hash: hash ?? "",
       shortHash: shortHash ?? "",
@@ -307,6 +310,8 @@ export function parseLogBody(body: string): CommitSummary[] {
       authorName: authorName ?? "",
       authorEmail: authorEmail ?? "",
       authorDate: authorDate ?? "",
+      committerName: committerName ?? "",
+      committerEmail: committerEmail ?? "",
       committerDate: committerDate ?? "",
       refs: refs && refs.length > 0 ? refs.split(", ").filter((value) => value.length > 0) : [],
       subject: subject ?? "",
@@ -438,6 +443,7 @@ export async function gitCommit(run: GitRun, cwd: string, hash: string): Promise
     authorEmail: "",
     authorDate: "",
     committerName: "",
+    committerEmail: "",
     committerDate: "",
     subject: "",
     body: "",
@@ -468,10 +474,11 @@ export async function gitCommit(run: GitRun, cwd: string, hash: string): Promise
     const showBody = await runChecked(run, showArgs, root);
     const [headerRecord, numstatBlob] = splitShowBody(showBody);
     const fields = headerRecord.split(FS);
-    if (fields.length < 11) {
+    if (fields.length < 12) {
       return failed("无法解析提交信息");
     }
-    const [hashFull, shortHash, parents, authorName, authorEmail, authorDate, committerName, committerDate, refs, subject, ...bodyParts] = fields;
+    const [hashFull, shortHash, parents, authorName, authorEmail, authorDate, committerName, committerEmail, committerDate, refs, subject, ...bodyParts] =
+      fields;
 
     const statusBody = await runChecked(
       run,
@@ -512,6 +519,7 @@ export async function gitCommit(run: GitRun, cwd: string, hash: string): Promise
       authorEmail: authorEmail ?? "",
       authorDate: authorDate ?? "",
       committerName: committerName ?? "",
+      committerEmail: committerEmail ?? "",
       committerDate: committerDate ?? "",
       subject: subject ?? "",
       body: bodyParts.join(FS).replace(/\n+$/, ""),

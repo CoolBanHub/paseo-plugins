@@ -101,6 +101,11 @@ test("gitLog 返回带父提交/引用/正文的提交（--all）", async () => 
     assert.ok(head);
     assert.equal(head?.subject, "重命名 src/main.ts");
     assert.equal(head?.parents.length, 1);
+    // 夹具的作者与提交者是两个人：两对身份都要原样带出来
+    assert.equal(head?.authorName, "张三");
+    assert.equal(head?.authorEmail, "zhang@example.com");
+    assert.equal(head?.committerName, "李四");
+    assert.equal(head?.committerEmail, "li@example.com");
 
     const merge = result.commits.find((commit) => commit.hash === repo.hashes.c4);
     assert.ok(merge);
@@ -160,6 +165,10 @@ test("gitCommit 输出文件增删、重命名与状态", async () => {
   await withFixtureRepo(async (repo) => {
     const rename = await gitCommit(testRun, repo.root, repo.hashes.c6);
     assert.equal(rename.ok, true);
+    assert.equal(rename.authorName, "张三");
+    assert.equal(rename.authorEmail, "zhang@example.com");
+    assert.equal(rename.committerName, "李四");
+    assert.equal(rename.committerEmail, "li@example.com");
     assert.equal(rename.files.length, 1);
     const file = rename.files[0];
     assert.equal(file?.status, "R");
@@ -280,11 +289,15 @@ test("parseLogBody 分隔符安全", () => {
   assert.equal(commits.length, 0);
   // 引用列表里的逗号按 ", " 拆分，字段分隔符不受影响
   const one = parseLogBody(
-    ["h", "s", "p", "an", "ae", "aI", "cI", "HEAD -> main, origin/main", "subject here", "body"].join("\u001f") + "\u001e",
+    ["h", "s", "p", "an", "ae", "aI", "cn", "ce", "cI", "HEAD -> main, origin/main", "subject here", "body"].join("\u001f") + "\u001e",
   );
   assert.equal(one.length, 1);
   assert.equal(one[0]?.subject, "subject here");
   assert.deepEqual(one[0]?.refs, ["HEAD -> main", "origin/main"]);
+  assert.equal(one[0]?.authorDate, "aI");
+  assert.equal(one[0]?.committerName, "cn");
+  assert.equal(one[0]?.committerEmail, "ce");
+  assert.equal(one[0]?.committerDate, "cI");
 });
 
 test("parseNumstatTokens 处理重命名与二进制", () => {

@@ -53,6 +53,8 @@ export interface CommitSummary {
   authorName: string;
   authorEmail: string;
   authorDate: string;
+  committerName: string;
+  committerEmail: string;
   committerDate: string;
   refs: string[];
   subject: string;
@@ -81,6 +83,7 @@ export interface CommitDetail extends RawError {
   authorEmail: string;
   authorDate: string;
   committerName: string;
+  committerEmail: string;
   committerDate: string;
   subject: string;
   body: string;

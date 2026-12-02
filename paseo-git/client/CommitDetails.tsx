@@ -5,6 +5,7 @@ import { mixWithBackground, statusColorOf } from "./colors";
 import { DiffView, type DiffRequest } from "./DiffView";
 import { formatFullTime, formatRelativeTime } from "./format";
 import { buildDirTree, type TreeDir } from "./filetree";
+import { committerDiffers } from "./identity";
 import { HoverPressable, MONO_FONT, StatText, type PanelTheme } from "./parts";
 import type { CommitDetail, CommitFile } from "../shared/types";
 
@@ -303,6 +304,14 @@ function DetailBody({
               </Text>
             ) : null}
           </View>
+          {committerDiffers(detail) ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 10.5, flexShrink: 1 }}>
+                提交者 {detail.committerName}
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}> &lt;{detail.committerEmail}&gt;</Text>
+              </Text>
+            </View>
+          ) : null}
         </View>
 
         {detail.body.length > 0 ? (

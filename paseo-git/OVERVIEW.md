@@ -25,13 +25,18 @@ merge/rebase/cherry-pick banners.
   光环、未加载历史的悬空箭头）、列宽拖拽与列显隐（时间/哈希/作者）、
   本地与远程同名分支合并显示的 ref 徽章（绿本地/紫远程/金标签/红 HEAD，
   多于 2 个分支或 1 个标签时折叠为「+N」，悬停徽章弹出完整引用列表）、
-  作者列；客户端搜索（信息/作者/哈希前缀）；分页加载（每页 300 条）。
+  作者列（身份按「名字 + 邮箱」识别：已加载历史里同一个名字对应多个
+  邮箱时显示 `名字 <邮箱>`，否则只显示名字；提交者与作者身份不同的提交
+  在作者列前带 ↻ 标记）；客户端搜索（信息/作者/提交者名字与邮箱/哈希
+  前缀）；分页加载（每页 300 条）。
 - **提交 ⋯ 菜单** — 复制哈希、cherry-pick 到当前分支、检出此提交
   （分离头指针）、重置到此处（soft/mixed/hard，hard 需二次确认）、
   revert、在此提交新建分支/标签。
 - **筛选条**（工具栏内联下拉）— 分支（搜索 + 本地/远程/标签）、作者
-  （提交数聚合）、日期范围月历、路径（目录树浏览 + 手动输入）、文本搜索。
-- **提交详情** — 完整哈希（点击复制）、父提交、作者/提交时间、正文；
+  （按「名字 + 邮箱」聚合提交数，同名不同邮箱是各自独立的选项，可按
+  名字或邮箱搜索）、日期范围月历、路径（目录树浏览 + 手动输入）、文本搜索。
+- **提交详情** — 完整哈希（点击复制）、父提交、作者与邮箱、作者/提交
+  时间（提交者与作者身份不同时另起一行显示提交者）、正文；
   改动文件按目录分组，点击任一文件弹出该提交中此文件的行内 diff。
 - **状态头** — 仓库名、当前分支与上游领先/落后、改动计数（点击切到
   改动 Tab）；fetch（`--prune`）、pull（`--ff-only`）、push、手动刷新；
@@ -86,7 +91,9 @@ merge/rebase/cherry-pick banners.
   RN Views: vertical stubs, rotated diagonals whose height equals the
   lane distance (IDEA shape), merge rings and a HEAD halo. Directory
   grouping for file/branch lists lives in `client/filetree.ts` (pure,
-  tested). Host-scoped proxy settings (`shared/settings.ts`,
+  tested), and author identities (name + email, disambiguating a name
+  shared by several emails) in `client/identity.ts` (pure, tested).
+  Host-scoped proxy settings (`shared/settings.ts`,
   `server/proxy-env.ts`).
 - Safe by construction: ref/hash inputs are regex-validated before being
   passed to git, paths always travel after `--`, and `execCommand` spawns
@@ -104,6 +111,8 @@ merge/rebase/cherry-pick banners.
 - 冲突解决为本方/对方二选一 + 继续变基/合并；没有 3-way merge 编辑器。
 - Merge diffs use `--first-parent`, not combined diffs.
 - Search only covers loaded pages (first 300 by default).
+- 作者身份只按已加载的提交判定：翻页加载出同一名字的另一个邮箱后，
+  作者列标签与筛选候选随之变化；候选最多列出提交数最多的 12 个身份。
 - Push 面板暂未做远端分支选择；推送始终针对当前分支的上游
   （`--force-with-lease` 已在服务端支持，UI 暂未暴露）。
 - 标签仅管理本地引用；没有远端标签的 push/delete。
@@ -118,7 +127,8 @@ management, worktree operations, changes parsing (double status/conflicts/
 rename -z order), stage/unstage round-trips, checked-files commit via
 `commit --only`, stash push/list/apply/drop (incl. pathspec), merge/rebase/
 cherry-pick conflict flows with continue/abort, reset/revert/rollback,
-diff modes with truncation, and the graph lane + IDEA segment models).
+diff modes with truncation, author/committer identity parsing with
+same-name grouping, and the graph lane + IDEA segment models).
 After editing, `paseo plugin reload git-manager` picks up server changes.
 
 ## 参数校验（2026-11 加固）

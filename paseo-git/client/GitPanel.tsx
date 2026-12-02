@@ -20,6 +20,7 @@ import {
   DateRangeDropdown,
   PathDropdown,
 } from "./filters";
+import { collectAuthors, identityKey } from "./identity";
 import { HoverPressable, MONO_FONT, type PanelTheme } from "./parts";
 import {
   gitBranchCreateRpc,
@@ -526,7 +527,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
     const from = dateFrom.trim();
     const to = dateTo.trim();
     return commits.filter((commit) => {
-      if (authorFilter.length > 0 && commit.authorName !== authorFilter) return false;
+      if (authorFilter.length > 0 && identityKey(commit.authorName, commit.authorEmail) !== authorFilter) return false;
       if (from.length > 0 || to.length > 0) {
         const key = localDateKey(commit.authorDate);
         if (key.length === 0) return false;
@@ -538,20 +539,17 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
         commit.subject.toLowerCase().includes(needle) ||
         commit.authorName.toLowerCase().includes(needle) ||
         commit.authorEmail.toLowerCase().includes(needle) ||
+        commit.committerName.toLowerCase().includes(needle) ||
+        commit.committerEmail.toLowerCase().includes(needle) ||
         commit.hash.toLowerCase().startsWith(needle) ||
         commit.shortHash.toLowerCase().startsWith(needle)
       );
     });
   }, [authorFilter, dateFrom, dateTo, log, search]);
 
-  const authors = useMemo(() => {
-    const commits = log?.ok ? log.commits : [];
-    const counts = new Map<string, number>();
-    for (const commit of commits) {
-      counts.set(commit.authorName, (counts.get(commit.authorName) ?? 0) + 1);
-    }
-    return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12);
-  }, [log]);
+  const authors = useMemo(() => collectAuthors(log?.ok ? log.commits : []), [log]);
+  /** Identity key → label, so rows disambiguate the same way the filter options do. */
+  const authorLabels = useMemo(() => new Map(authors.map((author) => [author.key, author.label])), [authors]);
 
   const notARepo = status !== null && !status.ok && /not a git repository/i.test(status.error ?? "");
   const loading = status === null && directory !== null;
@@ -716,7 +714,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
 
                   <AuthorDropdown
                     theme={theme}
-                    authors={authors}
+                    authors={authors.slice(0, 12)}
                     value={authorFilter}
                     onChange={(value) => setAuthorFilter(value === authorFilter ? "" : value)}
                   />
@@ -779,6 +777,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
                     onLoadMore={onLoadMore}
                     totalCount={log?.ok ? log.commits.length : 0}
                     actions={commitActions}
+                    authorLabels={authorLabels}
                     widthMode={widthMode}
                   />
                 </ScrollView>

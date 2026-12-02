@@ -4,6 +4,7 @@ import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/reac
 import { useRpc } from "@getpaseo/plugin/client";
 import { hashStringColor, mixWithBackground } from "./colors";
 import { isDateKey } from "./format";
+import type { AuthorIdentity } from "./identity";
 import { HoverPressable, MONO_FONT, type PanelTheme } from "./parts";
 import { gitPathsRpc } from "../shared/contracts";
 import type { BranchesResult, PathsResult, StatusResult, TagsResult } from "../shared/types";
@@ -310,22 +311,29 @@ export function AuthorDropdown({
   onChange,
 }: {
   theme: PanelTheme;
-  authors: readonly (readonly [string, number])[];
+  authors: readonly AuthorIdentity[];
+  /** Selected identity key (see identityKey); empty clears the filter. */
   value: string;
   onChange: (value: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
-  const filtered = authors.filter(([name]) => needle.length === 0 || name.toLowerCase().includes(needle));
+  // Emails are searchable too, so one of several same-named identities can be picked by hand.
+  const filtered = authors.filter(
+    (author) =>
+      needle.length === 0 || author.name.toLowerCase().includes(needle) || author.email.toLowerCase().includes(needle),
+  );
   const active = value.length > 0;
-  const color = active ? hashStringColor(value) : theme.colors.foregroundMuted;
+  const selected = active ? authors.find((author) => author.key === value) : undefined;
+  const selectedLabel = selected?.label ?? value;
+  const color = active ? hashStringColor(selectedLabel) : theme.colors.foregroundMuted;
 
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
       <HoverPressable
         accessibilityRole="button"
-        accessibilityLabel={`按作者筛选（当前：${value || "全部"}）`}
+        accessibilityLabel={`按作者筛选（当前：${active ? selectedLabel : "全部"}）`}
         onPress={() => {
           setQuery("");
           setOpen(true);
@@ -352,7 +360,7 @@ export function AuthorDropdown({
           numberOfLines={1}
           style={{ color: active ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 10.5, flexShrink: 1 }}
         >
-          {active ? value : "作者"}
+          {active ? selectedLabel : "作者"}
         </Text>
         <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
       </HoverPressable>
@@ -369,7 +377,7 @@ export function AuthorDropdown({
             <TextInput
               value={query}
               onChangeText={setQuery}
-              placeholder="搜索作者…"
+              placeholder="搜索名字或邮箱…"
               placeholderTextColor={theme.colors.foregroundMuted}
               style={{
                 color: theme.colors.foreground,
@@ -386,23 +394,23 @@ export function AuthorDropdown({
               <OptionRow
                 theme={theme}
                 label="全部作者"
-                detail={`${authors.reduce((sum, [, count]) => sum + count, 0)} 条`}
+                detail={`${authors.reduce((sum, author) => sum + author.count, 0)} 条`}
                 selected={!active}
                 onPress={() => {
                   onChange("");
                   setOpen(false);
                 }}
               />
-              {filtered.map(([name, count]) => (
+              {filtered.map((author) => (
                 <OptionRow
-                  key={name}
+                  key={author.key}
                   theme={theme}
-                  label={name}
-                  detail={`${count} 条`}
-                  color={hashStringColor(name)}
-                  selected={value === name}
+                  label={author.label}
+                  detail={`${author.count} 条`}
+                  color={hashStringColor(author.label)}
+                  selected={value === author.key}
                   onPress={() => {
-                    onChange(name);
+                    onChange(author.key);
                     setOpen(false);
                   }}
                 />
