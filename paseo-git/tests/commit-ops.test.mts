@@ -597,6 +597,50 @@ test("gitRevert 生成反向提交", async () => {
   });
 });
 
+test("gitRevert 冲突进入还原序列并支持解决继续与中止", async () => {
+  await withFixtureRepo(async (repo) => {
+    await cleanTree(repo.root);
+    await writeFile(join(repo.root, "hello.txt"), "rev-1\n", "utf8");
+    await git(repo.root, "add", "hello.txt");
+    await git(repo.root, "commit", "-m", "提交 1");
+    const rev1 = (await git(repo.root, "rev-parse", "HEAD")).trim();
+
+    await writeFile(join(repo.root, "hello.txt"), "rev-2\n", "utf8");
+    await git(repo.root, "add", "hello.txt");
+    await git(repo.root, "commit", "-m", "提交 2");
+    const before = (await git(repo.root, "rev-parse", "HEAD")).trim();
+
+    const conflict = await gitRevert(testRun, repo.root, rev1);
+    assert.equal(conflict.ok, true, conflict.error ?? "");
+    assert.equal(conflict.conflicts, true);
+
+    const state = await gitSequenceState(testRun, repo.root);
+    assert.equal(state.ok, true);
+    assert.equal(state.kind, "revert");
+    assert.deepEqual(state.conflicts, ["hello.txt"]);
+
+    // Abort restores HEAD and clears the sequence.
+    const aborted = await gitSequenceAction(testRun, repo.root, "revert", "abort");
+    assert.equal(aborted.ok, true, aborted.error ?? "");
+    assert.equal((await git(repo.root, "rev-parse", "HEAD")).trim(), before);
+    assert.equal((await gitSequenceState(testRun, repo.root)).kind, "none");
+
+    // Re-trigger conflict, resolve taking theirs (reverted version), and continue.
+    const conflict2 = await gitRevert(testRun, repo.root, rev1);
+    assert.equal(conflict2.ok, true, conflict2.error ?? "");
+    assert.equal(conflict2.conflicts, true);
+    const resolved = await gitConflictResolve(testRun, repo.root, "hello.txt", "theirs");
+    assert.equal(resolved.ok, true, resolved.error ?? "");
+    assert.equal(await readFile(join(repo.root, "hello.txt"), "utf8"), "line1\nline2\n");
+
+    const cont = await gitSequenceAction(testRun, repo.root, "revert", "continue");
+    assert.equal(cont.ok, true, cont.error ?? "");
+    assert.equal((await gitSequenceState(testRun, repo.root)).kind, "none");
+    const subject = await git(repo.root, "log", "-1", "--format=%s");
+    assert.match(subject, /Revert/);
+  });
+});
+
 test("gitRollbackFile 还原已跟踪文件、删除新文件", async () => {
   await withFixtureRepo(async (repo) => {
     const tracked = await gitRollbackFile(testRun, repo.root, "hello.txt");

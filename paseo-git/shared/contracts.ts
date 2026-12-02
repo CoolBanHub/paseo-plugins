@@ -470,7 +470,7 @@ export const gitSequenceStateRpc = defineRpc({
   name: "git.sequence.state",
   input: repoInput,
   output: gitError.extend({
-    kind: z.enum(["none", "merge", "rebase", "cherryPick"]).default("none"),
+    kind: z.enum(["none", "merge", "rebase", "cherryPick", "revert"]).default("none"),
     branch: z.string().nullable(),
     step: z.number().int().nullable(),
     total: z.number().int().nullable(),
@@ -518,7 +518,7 @@ export const gitCherryPickRpc = defineRpc({
 export const gitSequenceActionRpc = defineRpc({
   name: "git.sequence.action",
   input: repoInput.extend({
-    sequence: z.enum(["merge", "rebase", "cherryPick"]),
+    sequence: z.enum(["merge", "rebase", "cherryPick", "revert"]),
     action: z.enum(["continue", "skip", "abort"]),
   }),
   output: gitError.extend({
@@ -561,6 +561,7 @@ export const gitRevertRpc = defineRpc({
   }),
   output: gitError.extend({
     message: z.string().nullable(),
+    conflicts: z.boolean().default(false),
   }),
 });
 

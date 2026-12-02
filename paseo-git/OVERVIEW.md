@@ -55,7 +55,7 @@ merge/rebase/cherry-pick banners.
   暂存、回滚改动（未跟踪即删除文件，需确认）、复制路径。
 - **冲突解决** — 冲突组内每文件可「采用本方/采用对方」（变基期间自动按
   用户视角翻转 git 的 ours/theirs，使本方始终指向当前分支改动）并自动 stage；
-  面板顶部出现 merge/rebase（step/total）/cherry-pick 状态横幅，提供继续（绿）/
+  面板顶部出现 merge/rebase（step/total）/cherry-pick/revert 状态横幅，提供继续（绿）/
   跳过（橙）/中止（红）。
 - **贮藏（Stash）子 Tab** — 列出贮藏条目（标题/相对时间/文件数），
   可按勾选文件或全部贮藏（`stash push -u`，含未跟踪）、恢复（保留或
@@ -84,8 +84,8 @@ merge/rebase/cherry-pick banners.
   paths print verbatim. Parsing lives in `server/git-ops.ts` with runner
   injection so tests exercise the real git binary. Working-tree changes
   parse `status --porcelain=v1 -z -uall` (double-status files become two
-  rows); the sequence state (merge/rebase/cherry-pick) reads `.git`
-  bookkeeping files (`MERGE_HEAD`, `CHERRY_PICK_HEAD`,
+  rows); the sequence state (merge/rebase/cherry-pick/revert) reads `.git`
+  bookkeeping files (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
   `rebase-merge`/`rebase-apply`). Proxy settings apply as extra
   environment variables on every git invocation.
 - The commit graph is rendered from a lane model computed client-side

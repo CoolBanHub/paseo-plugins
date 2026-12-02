@@ -65,6 +65,9 @@ function conflictSideLabels(kind: SequenceKind): { ours: string; theirs: string 
   if (kind === "cherryPick") {
     return { ours: "采用本方（当前分支版本）", theirs: "采用对方（拣选提交版本）" };
   }
+  if (kind === "revert") {
+    return { ours: "采用本方（当前分支版本）", theirs: "采用对方（还原目标版本）" };
+  }
   if (kind === "merge") {
     return { ours: "采用本方（当前分支）", theirs: "采用对方（合入分支）" };
   }

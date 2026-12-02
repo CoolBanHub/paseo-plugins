@@ -912,11 +912,13 @@ function SequenceBanner({
     merge: "正在合并",
     rebase: "正在变基",
     cherryPick: "正在拣选",
+    revert: "正在还原",
   };
-  const kinds: Record<string, "merge" | "rebase" | "cherryPick"> = {
+  const kinds: Record<string, "merge" | "rebase" | "cherryPick" | "revert"> = {
     merge: "merge",
     rebase: "rebase",
     cherryPick: "cherryPick",
+    revert: "revert",
   };
   const kind = kinds[sequence.kind] ?? "merge";
   let text = labels[sequence.kind] ?? "操作进行中";

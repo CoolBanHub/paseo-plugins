@@ -173,9 +173,9 @@ export interface StashListResult extends RawError {
   stashes: StashEntry[];
 }
 
-export type SequenceKind = "none" | "merge" | "rebase" | "cherryPick";
+export type SequenceKind = "none" | "merge" | "rebase" | "cherryPick" | "revert";
 
-/** Ongoing merge/rebase/cherry-pick state read from .git bookkeeping files. */
+/** Ongoing merge/rebase/cherry-pick/revert state read from .git bookkeeping files. */
 export interface SequenceState extends RawError {
   kind: SequenceKind;
   /** Merge: the ref being merged; rebase: the branch being rebased. */

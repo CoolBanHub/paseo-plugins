@@ -1508,6 +1508,9 @@ export async function gitSequenceState(run: GitRun, cwd: string): Promise<Sequen
     if (await pathExists(pathJoin(gitDir, "CHERRY_PICK_HEAD"))) {
       return { ok: true, error: null, kind: "cherryPick", branch: null, step: null, total: null, conflicts: conflictPaths };
     }
+    if (await pathExists(pathJoin(gitDir, "REVERT_HEAD"))) {
+      return { ok: true, error: null, kind: "revert", branch: null, step: null, total: null, conflicts: conflictPaths };
+    }
     if (await pathExists(pathJoin(gitDir, "rebase-merge"))) {
       const headName = await readTextSafe(pathJoin(gitDir, "rebase-merge", "head-name"));
       const branch = headName !== null ? headName.replace(/^refs\/heads\//, "").trim() : null;
@@ -1530,10 +1533,27 @@ export async function gitSequenceState(run: GitRun, cwd: string): Promise<Sequen
   }
 }
 
-async function sequenceInProgress(run: GitRun, root: string, kind: "merge" | "rebase" | "cherryPick"): Promise<boolean> {
+type ActiveSequence = Exclude<SequenceKind, "none">;
+
+const SEQUENCE_VERB: Record<ActiveSequence, string> = {
+  merge: "merge",
+  rebase: "rebase",
+  cherryPick: "cherry-pick",
+  revert: "revert",
+};
+
+const SEQUENCE_LABEL: Record<ActiveSequence, string> = {
+  merge: "合并",
+  rebase: "变基",
+  cherryPick: "拣选",
+  revert: "还原",
+};
+
+async function sequenceInProgress(run: GitRun, root: string, kind: ActiveSequence): Promise<boolean> {
   const gitDir = await gitDirOf(run, root);
   if (kind === "merge") return pathExists(pathJoin(gitDir, "MERGE_HEAD"));
   if (kind === "cherryPick") return pathExists(pathJoin(gitDir, "CHERRY_PICK_HEAD"));
+  if (kind === "revert") return pathExists(pathJoin(gitDir, "REVERT_HEAD"));
   return (await pathExists(pathJoin(gitDir, "rebase-merge"))) || (await pathExists(pathJoin(gitDir, "rebase-apply")));
 }
 
@@ -1542,11 +1562,11 @@ export interface MergeActionResult extends ActionResult {
   conflicts: boolean;
 }
 
-/** Run merge/rebase/cherry-pick; a conflict pause is a success-shaped outcome. */
+/** Run merge/rebase/cherry-pick/revert; a conflict pause is a success-shaped outcome. */
 async function runSequencer(
   run: GitRun,
   root: string,
-  kind: "merge" | "rebase" | "cherryPick",
+  kind: ActiveSequence,
   args: readonly string[],
   doneMessage: string,
   conflictMessage: string,
@@ -1648,7 +1668,7 @@ async function stageResolvedConflicts(run: GitRun, root: string): Promise<string
 export async function gitSequenceAction(
   run: GitRun,
   cwd: string,
-  sequence: "merge" | "rebase" | "cherryPick",
+  sequence: ActiveSequence,
   action: "continue" | "skip" | "abort",
 ): Promise<ActionResult> {
   const failed = (error: string): ActionResult => ({ ok: false, error, message: null });
@@ -1656,15 +1676,14 @@ export async function gitSequenceAction(
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
   const root = rootInfo.root;
+  const verb = SEQUENCE_VERB[sequence];
+  const label = SEQUENCE_LABEL[sequence];
   try {
     if (action === "abort") {
-      const verb = sequence === "merge" ? "merge" : sequence === "rebase" ? "rebase" : "cherry-pick";
       await runChecked(run, [verb, "--abort"], root, 60_000);
-      const label = sequence === "merge" ? "合并" : sequence === "rebase" ? "变基" : "拣选";
       return { ok: true, error: null, message: `已中止${label}` };
     }
     if (action === "skip") {
-      const verb = sequence === "rebase" ? "rebase" : "cherry-pick";
       await runChecked(run, [verb, "--skip"], root, 60_000);
       return { ok: true, error: null, message: "已跳过该步骤" };
     }
@@ -1672,9 +1691,7 @@ export async function gitSequenceAction(
     // never run `git add -u`, which would sweep unrelated WIP into the commit.
     const unresolvedError = await stageResolvedConflicts(run, root);
     if (unresolvedError !== null) return failed(unresolvedError);
-    const verb = sequence === "merge" ? "merge" : sequence === "rebase" ? "rebase" : "cherry-pick";
     await runChecked(run, [verb, "--continue"], root, 60_000);
-    const label = sequence === "merge" ? "合并" : sequence === "rebase" ? "变基" : "拣选";
     return { ok: true, error: null, message: `${label}已继续` };
   } catch (err) {
     return failed(err instanceof Error ? err.message : String(err));
@@ -1736,17 +1753,19 @@ export async function gitReset(
   }
 }
 
-export async function gitRevert(run: GitRun, cwd: string, hash: string): Promise<ActionResult> {
-  const failed = (error: string): ActionResult => ({ ok: false, error, message: null });
+export async function gitRevert(run: GitRun, cwd: string, hash: string): Promise<MergeActionResult> {
+  const failed = (error: string): MergeActionResult => ({ ok: false, error, message: null, conflicts: false });
   if (!/^[0-9a-fA-F]{4,40}$/.test(hash)) return failed("无效的提交哈希");
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
-  try {
-    await runChecked(run, ["revert", "--no-edit", hash], rootInfo.root, 60_000);
-    return { ok: true, error: null, message: `已还原提交 ${hash.slice(0, 8)}` };
-  } catch (err) {
-    return failed(err instanceof Error ? err.message : String(err));
-  }
+  return runSequencer(
+    run,
+    rootInfo.root,
+    "revert",
+    ["revert", "--no-edit", hash],
+    `已还原提交 ${hash.slice(0, 8)}`,
+    "还原遇到冲突，请解决后继续",
+  );
 }
 
 export async function gitBranchRename(
