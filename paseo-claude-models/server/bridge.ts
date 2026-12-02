@@ -168,7 +168,10 @@ export function fetchWithoutHeaderDeadline(url: string, init: { method: string; 
 export type BridgeOptions = {
   registry: ModelRegistry;
   directory?: string;
+  /** Deadline for non-streaming requests and for streaming response headers (default 10 min). */
   requestTimeoutMs?: number;
+  /** Max silence between chunks on a streaming response (default: requestTimeoutMs). */
+  streamIdleTimeoutMs?: number;
   fetch?: typeof fetchWithoutHeaderDeadline;
 };
 
@@ -180,7 +183,8 @@ export function createBridge(options: BridgeOptions) {
   const { registry } = options;
   const root = options.directory ?? registry.root;
   const statePath = join(root, "bridge-state.json");
-  const timeoutMs = Math.max(1, Math.min(600_000, options.requestTimeoutMs ?? 600_000));
+  const timeoutMs = Math.max(1, options.requestTimeoutMs ?? 600_000);
+  const streamIdleTimeoutMs = Math.max(1, options.streamIdleTimeoutMs ?? timeoutMs);
   const fetchUpstream = options.fetch ?? fetchWithoutHeaderDeadline;
 
   const routes = new Map<string, Route>();
@@ -277,11 +281,15 @@ export function createBridge(options: BridgeOptions) {
       active = { controller: new AbortController(), response };
       route.active.add(active);
       const controller = active.controller;
+      const armTimeout = (ms: number) => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => controller.abort(), ms);
+        timer.unref();
+      };
       disconnected = () => { if (!response.writableEnded) controller.abort(); };
       request.once("aborted", disconnected);
       response.once("close", disconnected);
-      timer = setTimeout(() => controller.abort(), timeoutMs);
-      timer.unref();
+      armTimeout(timeoutMs);
       const raw = await readBody(request, controller.signal);
       let body: Record<string, any>;
       try { body = JSON.parse(raw.toString("utf8")); } catch { throw new LocalFailure(400, "请求内容无效", "invalid_request_error"); }
@@ -340,6 +348,9 @@ export function createBridge(options: BridgeOptions) {
       // A client that asked to stream gets a stream, even from a route that
       // answered with one JSON body: the converter turns either into events.
       const upstreamStreams = upstream.headers.get("content-type")?.startsWith("text/event-stream") === true || (!!bridge && streaming);
+      // Streaming responses are bounded by chunk-to-chunk idle silence rather
+      // than a fixed total wall-clock cap, so long generations are not cut off.
+      if (upstreamStreams) armTimeout(streamIdleTimeoutMs);
       response.writeHead(upstream.status, { "content-type": upstreamStreams ? "text/event-stream" : "application/json", "cache-control": "no-store" });
       reader = upstream.body?.getReader();
       const write = async (data: string | Uint8Array) => {
@@ -352,6 +363,7 @@ export function createBridge(options: BridgeOptions) {
             const chunk = await reader.read();
             if (controller.signal.aborted) throw new LocalFailure(503);
             if (chunk.done) break;
+            if (upstreamStreams && chunk.value.length) armTimeout(streamIdleTimeoutMs);
             await write(chunk.value);
           }
         }
@@ -363,6 +375,7 @@ export function createBridge(options: BridgeOptions) {
             const chunk = await reader.read();
             if (controller.signal.aborted) throw new LocalFailure(503);
             if (chunk.done) break;
+            if (chunk.value.length) armTimeout(streamIdleTimeoutMs);
             await write(converter.push(decoder.write(Buffer.from(chunk.value))));
           }
         }

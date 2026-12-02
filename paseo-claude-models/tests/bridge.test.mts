@@ -436,3 +436,112 @@ test("upstream failure bodies are read capped and the message is truncated", asy
     await world.cleanup();
   }
 });
+
+test("streaming responses outlive the request timeout while chunks keep arriving", async () => {
+  const anthropicChunks = anthropicSse.split("\n\n").map((block) => `${block}\n\n`);
+  const chatChunks = chatSse.split("\n\n").map((block) => `${block}\n\n`);
+  const upstream = createServer((request, response) => {
+    const chunks = request.url === "/v1/chat/completions" ? chatChunks : anthropicChunks;
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    let index = 0;
+    const sendNext = () => {
+      if (index >= chunks.length) { response.end(); return; }
+      response.write(chunks[index++]!);
+      const t = setTimeout(sendNext, 60);
+      t.unref();
+    };
+    sendNext();
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const addr = upstream.address();
+  if (!addr || typeof addr === "string") throw new Error("no upstream port");
+
+  const directory = mkdtempSync(join(tmpdir(), "custom-models-stream-long-"));
+  const registry = createModelRegistry({ directory });
+  const anthropicProvider = await registry.save({
+    label: "GLM", baseUrl: `http://127.0.0.1:${addr.port}`, protocol: "anthropic", authHeader: "bearer",
+    enabled: true, models: [{ id: "glm-4.6", label: "glm-4.6" }], apiKey: "sk-key-1234567890",
+  });
+  const chatProvider = await registry.save({
+    label: "Chat", baseUrl: `http://127.0.0.1:${addr.port}`, protocol: "chat", authHeader: "bearer",
+    enabled: true, models: [{ id: "qwen3-coder-plus", label: "qwen3-coder-plus" }], apiKey: "sk-key-1234567890",
+  });
+  // Total streams take ~180–360 ms, longer than the 140 ms timeout, while each
+  // chunk gap (~60 ms) stays well within the 140 ms idle window.
+  const bridge = createBridge({ registry, directory, requestTimeoutMs: 140, streamIdleTimeoutMs: 140 });
+  try {
+    const glmMenu = menuModelId(anthropicProvider.id, "glm-4.6");
+    const glmRoute = await bridge.openRoute("agent-stream-anthropic", glmMenu);
+    const anthropicResponse = await post(`${glmRoute.address}/v1/messages`, {
+      model: glmMenu, stream: true, max_tokens: 64, messages: [{ role: "user", content: "你好" }],
+    }, { authorization: `Bearer ${glmRoute.capability}` });
+    assert.equal(anthropicResponse.status, 200);
+    const anthropicText = await anthropicResponse.text();
+    assert.ok(anthropicText.includes("message_start"));
+    assert.ok(anthropicText.includes("你好"));
+    assert.ok(anthropicText.includes("message_stop"), "long anthropic stream finishes without hitting a fixed total-duration wall");
+
+    const chatMenu = menuModelId(chatProvider.id, "qwen3-coder-plus");
+    const chatRoute = await bridge.openRoute("agent-stream-chat", chatMenu);
+    const chatResponse = await post(`${chatRoute.address}/v1/messages`, {
+      model: chatMenu, stream: true, max_tokens: 64, messages: [{ role: "user", content: "嗨" }],
+    }, { authorization: `Bearer ${chatRoute.capability}` });
+    assert.equal(chatResponse.status, 200);
+    const chatText = await chatResponse.text();
+    assert.ok(chatText.includes("message_start"));
+    assert.ok(chatText.includes("嗨"));
+    assert.ok(chatText.includes("message_stop"), "long chat stream finishes without hitting a fixed total-duration wall");
+  } finally {
+    await bridge.close();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
+
+test("a stalled streaming response is aborted after the idle timeout", async () => {
+  let upstreamClosed = false;
+  const upstream = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write('data: {"type":"message_start","message":{"id":"m1","model":"glm-4.6","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}\n\n');
+    response.on("close", () => { upstreamClosed = true; });
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const addr = upstream.address();
+  if (!addr || typeof addr === "string") throw new Error("no upstream port");
+
+  const directory = mkdtempSync(join(tmpdir(), "custom-models-stream-stall-"));
+  const registry = createModelRegistry({ directory });
+  const saved = await registry.save({
+    label: "GLM", baseUrl: `http://127.0.0.1:${addr.port}`, protocol: "anthropic", authHeader: "bearer",
+    enabled: true, models: [{ id: "glm-4.6", label: "glm-4.6" }], apiKey: "sk-key-1234567890",
+  });
+  const bridge = createBridge({ registry, directory, requestTimeoutMs: 5_000, streamIdleTimeoutMs: 120 });
+  try {
+    const menu = menuModelId(saved.id, "glm-4.6");
+    const { address, capability } = await bridge.openRoute("agent-stall", menu);
+    const started = Date.now();
+    const response = await post(`${address}/v1/messages`, {
+      model: menu, stream: true, max_tokens: 64, messages: [{ role: "user", content: "hi" }],
+    }, { authorization: `Bearer ${capability}` });
+    assert.equal(response.status, 200);
+    // Reading the stalled stream must terminate on the idle timeout (either by
+    // erroring or ending early), well before the 5 s requestTimeoutMs.
+    let failedOrTruncated = false;
+    try {
+      const text = await response.text();
+      failedOrTruncated = !text.includes("message_stop");
+    } catch {
+      failedOrTruncated = true;
+    }
+    const elapsed = Date.now() - started;
+    assert.equal(failedOrTruncated, true);
+    assert.ok(elapsed < 2_000, `stalled stream should abort promptly on idle timeout, took ${elapsed} ms`);
+    // Give the loopback socket close event a brief tick to reach the mock upstream.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(upstreamClosed, true);
+  } finally {
+    await bridge.close();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
