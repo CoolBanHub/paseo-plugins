@@ -1786,15 +1786,12 @@ export function createDshConnector(
       const call = params?.toolCall;
       if (!call || typeof call.toolCallId !== "string") return;
       const snapshot = toolSnapshots.get(call.toolCallId);
-      call.rawInput = call.rawInput !== undefined
-        ? call.rawInput
-        : snapshot?.rawInput !== undefined
-          ? snapshot.rawInput
-          : {};
-      if (call.title === undefined || call.title === null) {
-        call.title = snapshot?.title;
-      }
-      log("enriched permission request", { toolCallId: call.toolCallId, title: snapshot?.title });
+      enrichPermissionToolCall(call, snapshot);
+      log("enriched permission request", {
+        toolCallId: call.toolCallId,
+        title: call.title,
+        previewAvailable: snapshot?.rawInput !== undefined,
+      });
     };
 
     /**
@@ -2562,6 +2559,32 @@ export function createDshConnector(
 
     return { writable: toAgent, readable: fromAgent };
   };
+}
+
+export interface ToolSnapshot {
+  title?: unknown;
+  kind?: unknown;
+  rawInput?: unknown;
+}
+
+/**
+ * Fill in title/rawInput on a minimal dsh permission request. When no
+ * snapshot is available (for example a PTC sub-call whose arguments never
+ * arrived as an ACP tool_call), surface an explicit "preview unavailable"
+ * notice instead of an empty `{}` object.
+ */
+export function enrichPermissionToolCall(
+  call: { toolCallId?: unknown; title?: unknown; rawInput?: unknown },
+  snapshot: ToolSnapshot | undefined,
+): void {
+  if (call.rawInput === undefined) {
+    call.rawInput = snapshot?.rawInput !== undefined
+      ? snapshot.rawInput
+      : { notice: "预览不可用：未捕获到该工具调用的参数快照，请谨慎审批" };
+  }
+  if (call.title === undefined || call.title === null) {
+    call.title = snapshot?.title ?? "工具调用（预览不可用）";
+  }
 }
 
 export interface FileReceipt {

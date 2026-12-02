@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ClientSideConnection } from "@agentclientprotocol/sdk";
-import { createDshConnector, revertFilesFromReceiptLog } from "../server/dsh-acp.ts";
+import { createDshConnector, enrichPermissionToolCall, revertFilesFromReceiptLog } from "../server/dsh-acp.ts";
 import {
   DEFAULT_PERMISSION_OPTIONS,
   PERMISSION_LABELS,
@@ -949,4 +949,18 @@ test("revertFilesFromReceiptLog keeps symlinks intact, preserves file mode, and 
   assert.equal(statSync(script).mode & 0o777, 0o755);
   const backups = readdirSync(dir).filter((name) => name.startsWith("run.sh.dsh-backup-"));
   assert.equal(backups.length, 2, `expected 2 distinct backups, got: ${backups.join(", ")}`);
+});
+
+test("enrichPermissionToolCall surfaces an explicit notice when no snapshot is available", () => {
+  const missing: { toolCallId: string; title?: unknown; rawInput?: unknown } = { toolCallId: "ptc-sub-1" };
+  enrichPermissionToolCall(missing, undefined);
+  assert.equal(missing.title, "工具调用（预览不可用）");
+  assert.deepEqual(missing.rawInput, {
+    notice: "预览不可用：未捕获到该工具调用的参数快照，请谨慎审批",
+  });
+
+  const present: { toolCallId: string; title?: unknown; rawInput?: unknown } = { toolCallId: "call-2" };
+  enrichPermissionToolCall(present, { title: "edit", rawInput: { path: "/tmp/a.txt" } });
+  assert.equal(present.title, "edit");
+  assert.deepEqual(present.rawInput, { path: "/tmp/a.txt" });
 });
