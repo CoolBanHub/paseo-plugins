@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { StringDecoder } from "node:string_decoder";
 import { Readable } from "node:stream";
@@ -212,13 +212,20 @@ export function createBridge(options: BridgeOptions) {
     const task = stateWrites.then(async () => {
       const state = await savedState;
       change(state);
-      await mkdir(root, { recursive: true, mode: 0o700 });
-      const serialized: Record<string, unknown> = {};
-      for (const [agentId, route] of state.routes) serialized[agentId] = route;
-      const content = `${JSON.stringify({ version: 1, port: state.port, routes: serialized })}\n`;
       const temporary = `${statePath}.${process.pid}.tmp`;
-      await writeFile(temporary, content, { mode: 0o600 });
-      await rename(temporary, statePath);
+      try {
+        await mkdir(root, { recursive: true, mode: 0o700 });
+        const serialized: Record<string, unknown> = {};
+        for (const [agentId, route] of state.routes) serialized[agentId] = route;
+        const content = `${JSON.stringify({ version: 1, port: state.port, routes: serialized })}\n`;
+        await writeFile(temporary, content, { mode: 0o600 });
+        await rename(temporary, statePath);
+      } catch (error) {
+        // State persistence only enables reload continuity; a write failure
+        // must degrade to in-memory routing rather than blocking new sessions.
+        console.warn("[claude-models] 持久化桥接状态失败，已降级为仅内存路由", error);
+        await rm(temporary, { force: true }).catch(() => undefined);
+      }
     });
     stateWrites = task.catch(() => undefined);
     return task;

@@ -545,3 +545,44 @@ test("a stalled streaming response is aborted after the idle timeout", async () 
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
   }
 });
+
+test("state persistence failure degrades gracefully without blocking new sessions", async () => {
+  const upstream = await startUpstream();
+  const baseDir = mkdtempSync(join(tmpdir(), "custom-models-state-write-fail-"));
+  const registry = createModelRegistry({ directory: join(baseDir, "store") });
+  const saved = await registry.save({
+    label: "GLM", baseUrl: upstream.url, protocol: "anthropic", authHeader: "bearer",
+    enabled: true, models: [{ id: "glm-4.6", label: "glm-4.6" }], apiKey: "sk-key-1234567890",
+  });
+  // A regular file where the bridge's state directory would be created causes
+  // mkdir/writeFile to fail deterministically regardless of uid/permissions.
+  const { writeFileSync } = await import("node:fs");
+  const unwritableStateDir = join(baseDir, "not-a-directory");
+  writeFileSync(unwritableStateDir, "occupied", "utf8");
+
+  const warnings: unknown[][] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args); };
+  const bridge = createBridge({ registry, directory: unwritableStateDir, requestTimeoutMs: 5_000 });
+  try {
+    const menu = menuModelId(saved.id, "glm-4.6");
+    const { address, capability } = await bridge.openRoute("agent-degraded", menu);
+    assert.ok(address.startsWith("http://127.0.0.1:"));
+    assert.equal(bridge.routed("agent-degraded"), true);
+    assert.ok(warnings.some((args) => String(args[0]).includes("持久化")), "logs a warning on persistence failure");
+
+    // The opened in-memory route must still serve requests normally.
+    const response = await post(`${address}/v1/messages`, {
+      model: menu, stream: false, max_tokens: 16, messages: [{ role: "user", content: "你好" }],
+    }, { authorization: `Bearer ${capability}` });
+    assert.equal(response.status, 200);
+    assert.equal(upstream.captured.length, 1);
+
+    bridge.release("agent-degraded");
+    assert.equal(bridge.routed("agent-degraded"), false);
+  } finally {
+    await bridge.close();
+    console.warn = originalWarn;
+    await new Promise<void>((resolve) => upstream.server.close(() => resolve()));
+  }
+});
