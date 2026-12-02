@@ -406,6 +406,15 @@ test("gitBranchCreate 建分支并可选检出", async () => {
     const status = await gitStatus(testRun, repo.root);
     assert.equal(status.currentBranch, "quick");
 
+    const fromHash = await gitBranchCreate(testRun, repo.root, "from-c2", repo.hashes.c2!, false);
+    assert.equal(fromHash.ok, true, fromHash.error ?? "");
+    const afterHash = await gitBranches(testRun, repo.root);
+    assert.equal(
+      afterHash.locals.find((branch) => branch.shortName === "from-c2")?.hash,
+      repo.hashes.c2,
+      "支持从指定提交哈希新建分支",
+    );
+
     const invalid = await gitBranchCreate(testRun, repo.root, "-x", "", false);
     assert.equal(invalid.ok, false);
     assert.match(invalid.error ?? "", /无效的分支名/);

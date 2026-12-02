@@ -12,7 +12,7 @@ import { BranchPane, type BranchActions } from "./BranchPane";
 import { CommitList, type CommitActions } from "./CommitList";
 import { CommitDetails } from "./CommitDetails";
 import { CommitPanel } from "./CommitPanel";
-import { ConfirmDialog } from "./dialogs";
+import { BranchCreateDialog, ConfirmDialog, TagCreateDialog } from "./dialogs";
 import { isDateKey, localDateKey } from "./format";
 import {
   AuthorDropdown,
@@ -126,6 +126,8 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
   /** Branch name while asking whether to push -u origin after an upstream-less push. */
   const [pushSetupBranch, setPushSetupBranch] = useState<string | null>(null);
   const [hardResetTarget, setHardResetTarget] = useState<string | null>(null);
+  const [branchFromCommit, setBranchFromCommit] = useState<string | null>(null);
+  const [tagFromCommit, setTagFromCommit] = useState<string | null>(null);
   const repoPathRef = useRef<string | null>(null);
 
   const refresh = useCallback(
@@ -502,8 +504,8 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
           return revertRpc({ repoPath, hash });
         });
       },
-      onCreateBranchHere: () => undefined, // BranchPane owns the dialog
-      onCreateTagHere: () => undefined, // BranchPane owns the dialog
+      onCreateBranchHere: (hash) => setBranchFromCommit(hash),
+      onCreateTagHere: (hash) => setTagFromCommit(hash),
     }),
     [cherryPickRpc, onCheckout, resetRpc, revertRpc, runAction],
   );
@@ -837,6 +839,26 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
             });
           }
         }}
+      />
+
+      <BranchCreateDialog
+        theme={theme}
+        open={branchFromCommit !== null}
+        onOpenChange={(open) => {
+          if (!open) setBranchFromCommit(null);
+        }}
+        defaultStartPoint={branchFromCommit ?? "HEAD"}
+        onCreate={(name, startPoint, checkout) => onCreateBranch(name, startPoint, checkout)}
+      />
+
+      <TagCreateDialog
+        theme={theme}
+        open={tagFromCommit !== null}
+        onOpenChange={(open) => {
+          if (!open) setTagFromCommit(null);
+        }}
+        defaultRef={tagFromCommit ?? "HEAD"}
+        onCreate={(name, ref, message) => onCreateTag(name, ref, message)}
       />
     </View>
   );
