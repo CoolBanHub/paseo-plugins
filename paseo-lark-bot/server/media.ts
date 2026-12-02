@@ -19,6 +19,8 @@ export function resolveFfmpeg(env: NodeJS.ProcessEnv = process.env): string | nu
   for (const candidate of candidates) {
     try {
       accessSync(candidate, constants.X_OK);
+      // A directory named ffmpeg on PATH passes the X_OK probe.
+      if (!statSync(candidate).isFile()) continue;
       return candidate;
     } catch {
       // Try the next candidate.

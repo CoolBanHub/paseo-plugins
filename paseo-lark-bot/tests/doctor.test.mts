@@ -84,4 +84,15 @@ describe("doctor", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("skips a PATH entry that is a directory named ffmpeg", () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-bot-ffmpeg-"));
+    try {
+      const nested = join(dir, "ffmpeg");
+      mkdirSync(nested);
+      assert.notEqual(resolveFfmpeg({ PATH: dir }), nested);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
