@@ -355,6 +355,31 @@ describe("createSessionRegistry", () => {
     assert.deepEqual(h.runCalls.map((call) => call.text), ["第二条"]);
   });
 
+  it("tells the sender when their message has to wait behind a running turn", async () => {
+    const h = makeHarness();
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    assert.equal(h.notices.length, 0, "a message that starts right away is not announced as queued");
+    const agent = h.currentAgent();
+
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+    h.registry.enqueue("om_1", "oc_group", "om_3", "第三条", binding);
+    await flush();
+    assert.deepEqual(
+      h.notices.map((notice) => notice.messageId),
+      ["om_2", "om_3"],
+      "each waiting message gets one notice replying to it",
+    );
+    assert.ok(
+      h.notices.every((notice) => notice.chatId === "oc_group" && notice.text.includes("已排队")),
+    );
+
+    h.registry.handleTurnEnded(agent.id, completed("第一轮答复"));
+    await flush();
+    assert.deepEqual(h.runCalls.map((call) => call.text), ["第二条"]);
+    assert.equal(h.notices.length, 2, "starting a queued message sends no further notice");
+  });
+
   it("replies with failure and rebuilds when run() errors", async () => {
     const h = makeHarness();
     h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);

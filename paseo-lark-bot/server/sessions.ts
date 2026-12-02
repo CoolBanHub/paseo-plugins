@@ -638,6 +638,8 @@ const FINISHED_STATUS = /idle|complete|done|finish|success|closed/i;
 const FAILED_STATUS = /error|fail|cancel|abort|stop/i;
 /** Hard cap for queued messages per topic; prevents unbounded group spam. */
 const MAX_QUEUE_PER_TOPIC = 20;
+/** Reply to a message that has to wait behind the topic's running turn. */
+const QUEUED_NOTICE = "当前话题还在处理上一条消息，这条已排队，会在本轮结束后自动处理。";
 /** Bound topic state for long-running daemons. */
 const MAX_TOPICS = 500;
 /**
@@ -1047,7 +1049,10 @@ export function createSessionRegistry(options: {
     state.lastSeenMessageId = messageId;
   }
 
-  /** Queue a prompt for a topic; the queue drains one turn at a time. */
+  /**
+   * Queue a prompt for a topic; the queue drains one turn at a time. A message
+   * that cannot start right away is announced to its sender.
+   */
   function enqueue(
     topicKey: string,
     chatId: string,
@@ -1083,6 +1088,10 @@ export function createSessionRegistry(options: {
       if (probeTurn !== null) void checkStuckTopic(topicKey, state, probeTurn);
       return false;
     }
+    // Say so when the message has to wait: a turn held up by something the
+    // sender cannot see (a question that never reached them, say) would
+    // otherwise swallow every later @ without a trace.
+    const waits = state.busy || state.queue.length > 0;
     state.queue.push({
       messageId,
       prompt,
@@ -1095,6 +1104,7 @@ export function createSessionRegistry(options: {
     // Run after the new item is queued: a probe that abandons the old turn
     // must leave this message in place for the fresh session's queue.
     if (probeTurn !== null) void checkStuckTopic(topicKey, state, probeTurn);
+    if (waits) options.callbacks.onNotice(state.chatId, messageId, QUEUED_NOTICE);
     return true;
   }
 
