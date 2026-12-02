@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { createModelRegistry, normalizeApiKey, normalizeBaseUrl } from "../server/store.ts";
+import { deleteProviderRpc, fetchModelsRpc, providerInputSchema, testModelRpc } from "../shared/contracts.ts";
 import { PROVIDER_PRESETS } from "../shared/presets.ts";
 
 const directories: string[] = [];
@@ -248,4 +249,36 @@ test("unreadable providers.json throws instead of pretending to be empty", async
     }
     assert.equal(readFileSync(restrictedPath, "utf8"), original);
   }
+});
+
+test("provider id rejects path traversal in RPC schemas and store key paths", async () => {
+  const baseProvider = {
+    label: "Test", baseUrl: "https://example.com", protocol: "anthropic" as const,
+    authHeader: "bearer" as const, enabled: true, models: [{ id: "m1", label: "M1" }],
+    apiKey: "sk-test-key-1234",
+  };
+
+  for (const badId of ["../outside", "a/b", "a\\b", "foo..bar", ".hidden", "-lead", "", "a".repeat(65)]) {
+    assert.equal(providerInputSchema.safeParse({ ...baseProvider, id: badId }).success, false, `providerInputSchema should reject ${badId}`);
+    assert.equal(deleteProviderRpc.input.safeParse({ id: badId }).success, false, `deleteProviderRpc should reject ${badId}`);
+    assert.equal(fetchModelsRpc.input.safeParse({ providerId: badId, baseUrl: "https://example.com", authHeader: "bearer" }).success, false, `fetchModelsRpc should reject ${badId}`);
+    assert.equal(testModelRpc.input.safeParse({ providerId: badId, baseUrl: "https://example.com", protocol: "anthropic", authHeader: "bearer", model: "m1" }).success, false, `testModelRpc should reject ${badId}`);
+  }
+
+  for (const goodId of ["glm", "glm-2", "my_gw.1", "A1_b.2-c"]) {
+    assert.equal(providerInputSchema.safeParse({ ...baseProvider, id: goodId }).success, true, `providerInputSchema should accept ${goodId}`);
+    assert.equal(deleteProviderRpc.input.safeParse({ id: goodId }).success, true);
+    assert.equal(fetchModelsRpc.input.safeParse({ providerId: goodId, baseUrl: "https://example.com", authHeader: "bearer" }).success, true);
+    assert.equal(testModelRpc.input.safeParse({ providerId: goodId, baseUrl: "https://example.com", protocol: "anthropic", authHeader: "bearer", model: "m1" }).success, true);
+  }
+
+  // Defensive server-side check: even bypassing Zod, a traversal id can neither
+  // read, write, nor delete a file outside keys/.
+  const registry = registryIn();
+  const outsideSecret = join(registry.root, "outside.secret");
+  writeFileSync(outsideSecret, "sk-outside-secret-9999\n", "utf8");
+  assert.throws(() => registry.apiKey("../outside"), /Provider ID/);
+  await assert.rejects(() => registry.save({ ...baseProvider, id: "../outside" }), /Provider ID/);
+  await assert.rejects(() => registry.remove("../outside"), /Provider ID/);
+  assert.equal(readFileSync(outsideSecret, "utf8"), "sk-outside-secret-9999\n");
 });

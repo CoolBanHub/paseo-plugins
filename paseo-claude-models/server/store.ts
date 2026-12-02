@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
 import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { RESERVED_ENV_KEYS, envKeyPattern, type ProviderInput, type ProviderView } from "../shared/contracts.ts";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { RESERVED_ENV_KEYS, envKeyPattern, providerIdPattern, type ProviderInput, type ProviderView } from "../shared/contracts.ts";
 import { isMenuModel, menuModelId, ownModelDescription, parseMenuModelId, vendorModelId } from "../shared/model-id.ts";
 
 /**
@@ -119,7 +119,7 @@ function parseProvidersFile(value: unknown): StoredProvider[] {
   for (const entry of providers) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const record = entry as Record<string, unknown>;
-    if (typeof record.id !== "string" || typeof record.label !== "string" || typeof record.baseUrl !== "string"
+    if (typeof record.id !== "string" || !providerIdPattern.test(record.id) || typeof record.label !== "string" || typeof record.baseUrl !== "string"
       || (record.protocol !== "anthropic" && record.protocol !== "chat")
       || (record.authHeader !== "bearer" && record.authHeader !== "x-api-key")
       || typeof record.enabled !== "boolean" || typeof record.updatedAt !== "string" || !Array.isArray(record.models)) continue;
@@ -201,12 +201,20 @@ export function createModelRegistry(options: ModelRegistryOptions = {}) {
     readProviders().filter((provider) => provider.enabled && readKey(provider.id) !== null);
 
   function keyPath(id: string): string {
-    return join(keysDirectory, `${id}.secret`);
+    if (!providerIdPattern.test(id)) throw new Error("Provider ID 含非法字符");
+    const keysRoot = resolve(keysDirectory);
+    const target = resolve(keysRoot, `${id}.secret`);
+    const rel = relative(keysRoot, target);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel) || rel.includes("/") || rel.includes("\\")) {
+      throw new Error("Provider ID 含非法字符");
+    }
+    return target;
   }
 
   function readKey(id: string): string | null {
+    const path = keyPath(id);
     try {
-      return normalizeApiKey(readFileSync(keyPath(id), "utf8"));
+      return normalizeApiKey(readFileSync(path, "utf8"));
     } catch {
       return null;
     }
@@ -236,7 +244,7 @@ export function createModelRegistry(options: ModelRegistryOptions = {}) {
   function uniqueId(existing: StoredProvider[], keepId: string | undefined, label: string): string {
     const taken = new Set(existing.filter((provider) => provider.id !== keepId).map((provider) => provider.id));
     const base = slugify(label);
-    if (keepId && slugPattern.test(keepId) && !taken.has(keepId)) return keepId;
+    if (keepId && providerIdPattern.test(keepId) && !taken.has(keepId)) return keepId;
     if (!taken.has(base)) return base;
     for (let index = 2; index < 1000; index += 1) {
       const candidate = `${base}-${index}`;
@@ -261,6 +269,9 @@ export function createModelRegistry(options: ModelRegistryOptions = {}) {
     apiKey: (id: string): string | null => readKey(id),
 
     async save(input: ProviderInput): Promise<StoredProvider> {
+      if (input.id !== undefined && !providerIdPattern.test(input.id)) {
+        throw new Error("Provider ID 含非法字符");
+      }
       const baseUrl = normalizeBaseUrl(input.baseUrl);
       const models = input.models.map((model) => ({
         id: model.id,
@@ -302,6 +313,7 @@ export function createModelRegistry(options: ModelRegistryOptions = {}) {
     },
 
     async remove(id: string): Promise<boolean> {
+      if (!providerIdPattern.test(id)) throw new Error("Provider ID 含非法字符");
       return enqueue(async () => {
         const providers = readProviders();
         const next = providers.filter((provider) => provider.id !== id);

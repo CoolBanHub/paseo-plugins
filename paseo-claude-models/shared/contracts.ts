@@ -13,6 +13,10 @@ import type { AuthHeader, ProviderProtocol } from "./presets.ts";
 const protocolSchema = z.enum(["anthropic", "chat"]);
 const authHeaderSchema = z.enum(["bearer", "x-api-key"]);
 
+/** Safe provider id: single filename segment, no slashes or "..". */
+export const providerIdPattern = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const providerIdSchema = z.string().regex(providerIdPattern, "Provider ID 含非法字符");
+
 export const modelEntrySchema = z.object({
   id: z.string().regex(modelIdPattern, "模型 ID 含非法字符"),
   label: z.string().trim().max(64).default(""),
@@ -36,7 +40,7 @@ export type AliasSelection = z.output<typeof aliasSelectionSchema>;
 
 export const providerInputSchema = z.object({
   /** Present to edit an existing provider, absent to create one. */
-  id: z.string().max(64).optional(),
+  id: providerIdSchema.optional(),
   label: z.string().trim().min(1, "请填写名称").max(40, "名称过长"),
   baseUrl: z.string().trim().min(1, "请填写 API 地址"),
   protocol: protocolSchema,
@@ -96,7 +100,7 @@ export const saveProviderRpc = defineRpc({
 
 export const deleteProviderRpc = defineRpc({
   name: "claude-models.providers.delete",
-  input: z.object({ id: z.string() }),
+  input: z.object({ id: providerIdSchema }),
   output: providersResult,
 });
 
@@ -104,7 +108,7 @@ export const deleteProviderRpc = defineRpc({
 export const fetchModelsRpc = defineRpc({
   name: "claude-models.models.fetch",
   input: z.object({
-    providerId: z.string().max(64).optional(),
+    providerId: providerIdSchema.optional(),
     baseUrl: z.string().trim().min(1, "请填写 API 地址"),
     authHeader: authHeaderSchema,
     apiKey: z.string().max(512).optional(),
@@ -120,7 +124,7 @@ export const fetchModelsRpc = defineRpc({
 export const testModelRpc = defineRpc({
   name: "claude-models.models.test",
   input: z.object({
-    providerId: z.string().max(64).optional(),
+    providerId: providerIdSchema.optional(),
     baseUrl: z.string().trim().min(1, "请填写 API 地址"),
     protocol: protocolSchema,
     authHeader: authHeaderSchema,
