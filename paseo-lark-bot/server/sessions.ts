@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   DSH_DEFAULT_PERMISSION,
   isDshProvider,
@@ -293,6 +294,11 @@ export interface SessionPermissionResponse {
   message?: string;
 }
 
+type SdkAgentHandle = ReturnType<PluginHandlerContext["paseo"]["agents"]["ref"]>;
+
+/** Real SDK payload returned by PaseoAgentHandle.refresh() when the agent exists. */
+export type SessionAgentRefreshResult = NonNullable<Awaited<ReturnType<SdkAgentHandle["refresh"]>>>;
+
 export interface SessionAgentHandle {
   readonly id: string;
   /** Owning workspace, when the host reports it on creation/refetch. */
@@ -304,7 +310,7 @@ export interface SessionAgentHandle {
    * which lets a restored mapping be validated before resuming it. Older hosts
    * (and test fakes) omit it; the runtime not-found path still recovers.
    */
-  refresh?(): Promise<unknown | null>;
+  refresh?: SdkAgentHandle["refresh"];
   /**
    * Optional permission answer. dsh's ask_user_question arrives as a synthetic
    * permission request; the answer map is passed through `updatedInput`.
@@ -586,25 +592,16 @@ function parsePendingTurn(value: unknown): StoredPendingTurn | null {
   return { target, startedAt };
 }
 
-/** Best-effort status/timestamp extraction from an agent snapshot. */
-function snapshotStatus(value: unknown): string | null {
-  if (!value || typeof value !== "object") return null;
-  const record = value as Record<string, unknown>;
-  for (const key of ["lastStatus", "status"]) {
-    if (typeof record[key] === "string" && record[key]) return record[key] as string;
-  }
-  return null;
+/** Extract agent status and update time from a PaseoAgentHandle.refresh() result. */
+function snapshotStatus(value: SessionAgentRefreshResult | null | undefined): string | null {
+  const status = value?.agent?.status;
+  return typeof status === "string" && status ? status : null;
 }
 
-function snapshotTimestamp(value: unknown): number | null {
-  if (!value || typeof value !== "object") return null;
-  const record = value as Record<string, unknown>;
-  for (const key of ["lastActivityAt", "updatedAt"]) {
-    const raw = record[key];
-    const ms = typeof raw === "number" ? raw : typeof raw === "string" ? Date.parse(raw) : NaN;
-    if (Number.isFinite(ms)) return ms;
-  }
-  return null;
+function snapshotTimestamp(value: SessionAgentRefreshResult | null | undefined): number | null {
+  const raw = value?.agent?.updatedAt;
+  const ms = typeof raw === "string" ? Date.parse(raw) : NaN;
+  return Number.isFinite(ms) ? ms : null;
 }
 
 const RUN_TIMEOUT_MS = 10 * 60_000;
@@ -634,7 +631,7 @@ const DEFAULT_TURN_FALLBACK_MS = 5_000;
 /** Sentinel activeTurn token for a turn restored from the persisted store. */
 const RESTORED_TURN = -1;
 /** Agent statuses that still have a turn running in Paseo. */
-const RUNNING_STATUS = /run|busy|work|start|stream|permission|wait/i;
+const RUNNING_STATUS = /run|init|busy|work|start|stream|permission|wait/i;
 /** Agent statuses that mean the turn is over and turn_ended was missed. */
 const FINISHED_STATUS = /idle|complete|done|finish|success|closed/i;
 /** Agent statuses that mean the turn failed or was cancelled/stopped. */
@@ -1207,7 +1204,7 @@ export function createSessionRegistry(options: {
         return;
       }
 
-      let snapshot: unknown;
+      let snapshot: SessionAgentRefreshResult | null | undefined;
       let probeFailed = false;
       try {
         snapshot = await handle.refresh();
@@ -1934,7 +1931,7 @@ export function createSessionRegistry(options: {
       if (!marker || !agentId || disposed || state.pendingTurn !== marker) continue;
 
       let status = statuses?.get(agentId) ?? null;
-      let snapshot: unknown = null;
+      let snapshot: SessionAgentRefreshResult | null = null;
       let snapshotRead = false;
       // Always probe once: the list status can be stale right after a restart,
       // and the snapshot confirms the agent still exists and carries the

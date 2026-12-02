@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   createSessionRegistry,
   type SessionAgentHandle,
+  type SessionAgentRefreshResult,
   type SessionPaseoApi,
   type SessionRunResult,
   type TurnOutcome,
@@ -102,13 +103,50 @@ const binding: ChatBinding = {
   rewriteInstruction: "",
 };
 
+function makeRefreshResult(
+  overrides: {
+    id?: string;
+    status?: SessionAgentRefreshResult["agent"]["status"];
+    updatedAt?: string;
+  } = {},
+): SessionAgentRefreshResult {
+  const nowIso = new Date().toISOString();
+  return {
+    agent: {
+      id: overrides.id ?? "agent-1",
+      provider: "claude",
+      cwd: "/tmp/project",
+      model: null,
+      createdAt: nowIso,
+      updatedAt: overrides.updatedAt ?? nowIso,
+      lastUserMessageAt: null,
+      status: overrides.status ?? "idle",
+      capabilities: {
+        supportsStreaming: true,
+        supportsSessionPersistence: true,
+        supportsDynamicModes: false,
+        supportsMcpServers: false,
+        supportsReasoningStream: false,
+        supportsToolInvocations: true,
+      },
+      currentModeId: null,
+      availableModes: [],
+      pendingPermissions: [],
+      persistence: null,
+      title: null,
+      labels: {},
+    },
+    project: null,
+  };
+}
+
 function makeHarness(
   options?: {
     aiTitle?: boolean;
     workspaces?: WorkspacesFakeOptions;
     turnRetryDelaysMs?: number[];
     stuckBusyMs?: number;
-    refresh?: () => Promise<unknown | null>;
+    refresh?: SessionAgentHandle["refresh"];
     fetchLastReply?: (agentId: string) => Promise<string | null>;
     workspacePerBinding?: boolean;
     getMemberDirectory?: (chatId: string, replyFormat: string) => Promise<string | null>;
@@ -1151,7 +1189,7 @@ describe("stuck-busy watchdog", () => {
   it("keeps a turn that the agent reports as running", async () => {
     const h = makeHarness({
       stuckBusyMs: 20,
-      refresh: async () => ({ lastStatus: "running" }),
+      refresh: async () => makeRefreshResult({ status: "running" }),
     });
     h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
     await flush();
@@ -1161,8 +1199,11 @@ describe("stuck-busy watchdog", () => {
     assert.equal(h.created.length, 1, "a running agent must not be replaced");
     assert.equal(h.registry.ownsAgent(agent.id), true);
     assert.ok(
-      h.notices.some((notice) => notice.text.includes("不会仅因耗时就重建会话")),
-      "the topic is told that the turn is still running",
+      h.notices.some(
+        (notice) =>
+          notice.text.includes("不会仅因耗时就重建会话") && notice.text.includes("Agent 状态：running"),
+      ),
+      "the topic is told that the turn is still running with the real agent status",
     );
 
     h.registry.handleTurnEnded(agent.id, completed("终于完成"));
@@ -1170,10 +1211,29 @@ describe("stuck-busy watchdog", () => {
     assert.equal(h.replies[h.replies.length - 1]?.outcome.lastText, "终于完成");
   });
 
+  it("treats an initializing agent as still running instead of unreadable", async () => {
+    const h = makeHarness({
+      stuckBusyMs: 20,
+      refresh: async () => makeRefreshResult({ status: "initializing" }),
+    });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const agent = h.currentAgent();
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(h.created.length, 1, "an initializing agent must not be replaced");
+    assert.equal(h.registry.ownsAgent(agent.id), true);
+    assert.ok(
+      h.notices.some((notice) => notice.text.includes("Agent 状态：initializing")),
+      "the topic is told that the turn is initializing",
+    );
+    h.registry.dispose();
+  });
+
   it("recovers the final reply when the agent is idle but turn_ended was lost", async () => {
     const h = makeHarness({
       stuckBusyMs: 20,
-      refresh: async () => ({ lastStatus: "idle", lastActivityAt: Date.now() }),
+      refresh: async () => makeRefreshResult({ status: "idle", updatedAt: new Date().toISOString() }),
       fetchLastReply: async () => "补发答案",
     });
     h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
@@ -1190,7 +1250,8 @@ describe("stuck-busy watchdog", () => {
   it("does not resend a stale reply when the idle snapshot predates the turn", async () => {
     const h = makeHarness({
       stuckBusyMs: 20,
-      refresh: async () => ({ lastStatus: "idle", lastActivityAt: Date.now() - 60_000 }),
+      refresh: async () =>
+        makeRefreshResult({ status: "idle", updatedAt: new Date(Date.now() - 60_000).toISOString() }),
       fetchLastReply: async () => "上一轮的旧答案",
     });
     h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
@@ -1201,10 +1262,25 @@ describe("stuck-busy watchdog", () => {
     assert.ok(h.notices.some((notice) => notice.text.includes("没有取到最终回复")));
   });
 
+  it("stops waiting immediately without retrying when the agent reports error", async () => {
+    const h = makeHarness({
+      stuckBusyMs: 20,
+      refresh: async () => makeRefreshResult({ status: "error" }),
+    });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const agent = h.currentAgent();
+
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    assert.equal(h.created.length, 1, "an errored turn must not be rerun automatically");
+    assert.equal(h.registry.ownsAgent(agent.id), false);
+    assert.ok(h.notices.some((notice) => notice.text.includes("已失败或取消")));
+  });
+
   it("stops waiting without retrying a turn that keeps running", async () => {
     const h = makeHarness({
       stuckBusyMs: 10,
-      refresh: async () => ({ lastStatus: "running" }),
+      refresh: async () => makeRefreshResult({ status: "running" }),
     });
     h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
     await flush();
@@ -1214,8 +1290,8 @@ describe("stuck-busy watchdog", () => {
     assert.equal(h.created.length, 1, "a still-running request must not be rerun");
     assert.equal(h.registry.ownsAgent(agent.id), false, "the mapping is released after the grace period");
     assert.ok(
-      h.notices.some((notice) => notice.text.includes("没有自动重试")),
-      "the topic is told that no automatic retry happened",
+      h.notices.some((notice) => notice.text.includes("仍在 Paseo 中运行") && notice.text.includes("没有自动重试")),
+      "the topic is told that the turn is still running and no automatic retry happened",
     );
   });
 
@@ -1695,7 +1771,10 @@ describe("restart recovery", () => {
             create: async () => {
               throw new Error("a running turn must not create a new agent");
             },
-            ref: () => ({ ...handle, refresh: async () => ({ lastStatus: "running" }) }),
+            ref: () => ({
+              ...handle,
+              refresh: async () => makeRefreshResult({ status: "running" }),
+            }),
           },
         },
         getAiTitle: () => false,
@@ -1813,7 +1892,11 @@ describe("restart recovery", () => {
             },
             ref: () => ({
               ...handle,
-              refresh: async () => ({ lastStatus: "idle", lastActivityAt: startedAt - 1_000 }),
+              refresh: async () =>
+                makeRefreshResult({
+                  status: "idle",
+                  updatedAt: new Date(startedAt - 1_000).toISOString(),
+                }),
             }),
           },
         },
@@ -1831,6 +1914,88 @@ describe("restart recovery", () => {
       assert.equal(notices.length, 1);
       assert.match(notices[0] ?? "", /重启中断/);
       assert.doesNotMatch(notices[0] ?? "", /old answer/);
+      registry.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps waiting when refresh reports running even without agents.list", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-recovery-"));
+    const storePath = writePendingStore(dir);
+    const notices: string[] = [];
+    const recovered: string[] = [];
+    try {
+      const registry = createSessionRegistry({
+        paseo: {
+          agents: {
+            create: async () => {
+              throw new Error("must not create");
+            },
+            ref: () => ({
+              ...handle,
+              refresh: async () => makeRefreshResult({ status: "running" }),
+            }),
+          },
+        },
+        getAiTitle: () => false,
+        topicStorePath: storePath,
+        topicStoreDebounceMs: 10,
+        fetchLastReply: async () => "should not recover while running",
+        callbacks: {
+          onReply: () => {},
+          onRecoveredReply: (_chatId, _messageId, text) => recovered.push(text),
+          onNotice: (_chatId, _messageId, text) => notices.push(text),
+        },
+      });
+
+      await registry.recoverPendingTurns();
+      assert.equal(registry.sessionInfo("om_1", "oc_group").busy, true);
+      assert.equal(notices.length, 0);
+      assert.equal(recovered.length, 0);
+      registry.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers a finished turn when refresh reports idle with updatedAt at or after startedAt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-recovery-"));
+    const storePath = writePendingStore(dir);
+    const recovered: string[] = [];
+    const notices: string[] = [];
+    try {
+      const registry = createSessionRegistry({
+        paseo: {
+          agents: {
+            create: async () => {
+              throw new Error("must not create");
+            },
+            ref: () => ({
+              ...handle,
+              refresh: async () =>
+                makeRefreshResult({
+                  status: "idle",
+                  updatedAt: new Date(startedAt + 2_000).toISOString(),
+                }),
+            }),
+          },
+        },
+        getAiTitle: () => false,
+        topicStorePath: storePath,
+        topicStoreDebounceMs: 10,
+        fetchLastReply: async () => "fresh recovered answer",
+        callbacks: {
+          onReply: () => {},
+          onRecoveredReply: (_chatId, _messageId, text) => recovered.push(text),
+          onNotice: (_chatId, _messageId, text) => notices.push(text),
+        },
+      });
+
+      await registry.recoverPendingTurns();
+      assert.deepEqual(recovered, ["fresh recovered answer"]);
+      assert.equal(notices.length, 0);
+      assert.equal(registry.sessionInfo("om_1", "oc_group").busy, false);
       registry.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
