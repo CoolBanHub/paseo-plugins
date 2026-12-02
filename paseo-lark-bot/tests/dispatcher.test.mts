@@ -853,6 +853,64 @@ console.log(JSON.stringify({ ok: false, error: { message: "unexpected argv" } })
     assert.ok(h.replies[0].text.includes("需要确认"));
   });
 
+  it("catches settings read failures in handlePermission without unhandled rejection and keeps handling messages", async () => {
+    const h = makeHarness();
+    const logs: string[] = [];
+    let failNextRead = false;
+    const dispatch = createDispatcher({
+      paseo: h.paseoRef,
+      readValues: async () => {
+        if (failNextRead) {
+          failNextRead = false;
+          throw new Error("settings read boom");
+        }
+        return baseValues({ notifyPermission: true });
+      },
+      resolveCli: () => "/fake/lark-cli",
+      readOpenId: async () => BOT,
+      reply: async (options) => {
+        h.replies.push({ messageId: options.messageId, text: options.text, format: options.format, replyInThread: options.replyInThread });
+        return null;
+      },
+      log: (...args) => logs.push(args.join(" ")),
+    });
+
+    await dispatch.handleMessageEvent(groupEvent({ message_id: "om_perm_1", content: "@测试机器人 先跑一下" }));
+    await flush();
+    assert.equal(h.created.length, 1);
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      failNextRead = true;
+      dispatch.handlePermission({
+        agent: { id: h.agentId, workspaceId: null, parentAgentId: null, provider: "claude", cwd: "/tmp", title: null, background: false, metadata: {} },
+        request: { id: "req-boom", provider: "claude", name: "Bash", kind: "tool", title: "执行命令", description: "ls" },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+
+    assert.deepEqual(unhandled, [], "handlePermission must not leak an unhandled rejection");
+    assert.ok(
+      logs.some((line) => line.includes("settings read boom")),
+      "the failure must be logged",
+    );
+
+    // Subsequent messages continue to work normally after the failure.
+    dispatch.handleTurnEnded(turnEnded(h.agentId, "第一轮完成"));
+    await flush();
+    await dispatch.handleMessageEvent(groupEvent({ message_id: "om_perm_2", root_id: "om_perm_1", content: "@测试机器人 继续" }));
+    await flush();
+    assert.equal(h.runCalls.length, 1);
+    assert.ok(h.runCalls[0]?.text.includes("继续"));
+    dispatch.dispose();
+  });
+
   it("prepends the thread root as context for in-thread replies", async () => {
     const h = makeHarness();
     const dispatch = createDispatcher({

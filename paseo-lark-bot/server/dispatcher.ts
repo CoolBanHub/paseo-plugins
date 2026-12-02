@@ -2281,23 +2281,27 @@ export function createDispatcher(options: DispatcherOptions) {
       event.request.title || [event.request.kind, event.request.name].filter(Boolean).join(" ")
     ).trim();
     void (async () => {
-      const values = await currentValues();
-      const cliPath = cliPathFor(values);
-      if (!cliPath) return;
-      const questions =
-        event.request.kind === "question" ? parseQuestionForms(event.request.input) : [];
-      if (questions.length > 0 && values.questionCards) {
-        await sendQuestionCard(cliPath, values, event, chatId, target, questions);
-        return;
+      try {
+        const values = await currentValues();
+        const cliPath = cliPathFor(values);
+        if (!cliPath) return;
+        const questions =
+          event.request.kind === "question" ? parseQuestionForms(event.request.input) : [];
+        if (questions.length > 0 && values.questionCards) {
+          await sendQuestionCard(cliPath, values, event, chatId, target, questions);
+          return;
+        }
+        if (!values.notifyPermission) return;
+        await send(
+          cliPath,
+          target,
+          formatPermissionNotice({ heading, extra: event.request.description?.trim() || null }),
+          values,
+          "markdown",
+        );
+      } catch (error) {
+        log("处理权限请求失败", error instanceof Error ? error.message : String(error));
       }
-      if (!values.notifyPermission) return;
-      await send(
-        cliPath,
-        target,
-        formatPermissionNotice({ heading, extra: event.request.description?.trim() || null }),
-        values,
-        "markdown",
-      );
     })();
   }
 
