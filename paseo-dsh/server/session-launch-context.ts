@@ -26,8 +26,17 @@ export function withDshSessionLaunchContext(provider: ProviderRegistration): Pro
         close: () => connection.close(),
         send(input: ProviderInput) {
           if (input.type !== "session.open") return connection.send(input);
+          // Newer daemons deliver option values as providerOptions and keep
+          // filling the deprecated settings only for providers that report
+          // settings. Read both so the permission preset survives either way,
+          // with providerOptions winning for the same key.
+          const { settings, providerOptions } = input.config;
           return launchContext.run(
-            { cwd: input.config.cwd, mode: input.config.mode, settings: input.config.settings },
+            {
+              cwd: input.config.cwd,
+              mode: input.config.mode,
+              settings: { ...settings, ...providerOptions },
+            },
             () => connection.send(input),
           );
         },

@@ -464,6 +464,44 @@ test("session-open mode context survives async provider dispatch", async () => {
   assert.deepEqual(observed, { cwd: "/workspace/project-a", mode: "full-access", settings: {} });
 });
 
+test("session-open context reads providerOptions ahead of the deprecated settings", async () => {
+  let observed: unknown;
+  const provider = withDshSessionLaunchContext({
+    id: "dsh",
+    label: "dsh",
+    connect: async () => ({
+      version: 1,
+      capabilities: [],
+      onEvent: () => () => undefined,
+      close: async () => undefined,
+      send: async () => {
+        observed = currentDshSessionLaunchContext();
+      },
+    }),
+  });
+  const connection = await provider.connect({ versions: [1], capabilities: [] });
+
+  await connection.send({
+    type: "session.open",
+    requestId: "request",
+    sessionId: "session",
+    config: {
+      cwd: "/workspace/project-b",
+      env: {},
+      mcpServers: {},
+      settings: { paseo_dsh_permission_preset: "workspace-write", legacy_only: "kept" },
+      providerOptions: { paseo_dsh_permission_preset: "read-only" },
+      persist: true,
+    },
+  } as never);
+
+  assert.deepEqual(observed, {
+    cwd: "/workspace/project-b",
+    mode: undefined,
+    settings: { paseo_dsh_permission_preset: "read-only", legacy_only: "kept" },
+  });
+});
+
 test("catalog cache key changes when either profile changes", async (t) => {
   const profiles = mkdtempSync(join(tmpdir(), "dsh-profile-cache-test-"));
   t.after(() => rmSync(profiles, { recursive: true, force: true }));
