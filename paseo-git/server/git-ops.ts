@@ -1631,7 +1631,16 @@ export async function gitSequenceAction(
   }
 }
 
-/** Resolve one unmerged path by taking our or their side, then stage it. */
+async function isRebaseInProgress(gitDir: string): Promise<boolean> {
+  return (await pathExists(pathJoin(gitDir, "rebase-merge"))) || (await pathExists(pathJoin(gitDir, "rebase-apply")));
+}
+
+/**
+ * Resolve one unmerged path by taking our (user's own) or their side, then stage it.
+ * During rebase git checks out the target/upstream base as HEAD, flipping git's
+ * `--ours` / `--theirs` relative to merge/cherry-pick/revert; we swap flags on
+ * rebase so `take: "ours"` consistently means the user's own branch changes.
+ */
 export async function gitConflictResolve(
   run: GitRun,
   cwd: string,
@@ -1643,7 +1652,10 @@ export async function gitConflictResolve(
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
   try {
-    await runChecked(run, ["checkout", take === "ours" ? "--ours" : "--theirs", "--", path], rootInfo.root, 15_000);
+    const gitDir = await gitDirOf(run, rootInfo.root);
+    const swapped = await isRebaseInProgress(gitDir);
+    const gitSide = (take === "ours") !== swapped ? "--ours" : "--theirs";
+    await runChecked(run, ["checkout", gitSide, "--", path], rootInfo.root, 15_000);
     await runChecked(run, ["add", "--", path], rootInfo.root, 15_000);
     return { ok: true, error: null, message: `已采用${take === "ours" ? "本方" : "对方"}版本：${path}` };
   } catch (err) {

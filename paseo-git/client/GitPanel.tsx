@@ -648,6 +648,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
               repoPath={directory}
               compact={layout.compact || (panelWidth > 0 && panelWidth < STACK_WIDTH)}
               refreshKey={commitRefreshKey}
+              sequenceKind={sequenceActive?.kind ?? "none"}
               onMutated={() => void refresh({ quiet: true })}
               onCommitAndPush={() => void onPush(false)}
             />

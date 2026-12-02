@@ -22,7 +22,7 @@ import {
   gitStageRpc,
   gitUnstageRpc,
 } from "../shared/contracts";
-import type { ChangeEntry, ChangesResult, StashEntry, StashListResult } from "../shared/types";
+import type { ChangeEntry, ChangesResult, SequenceKind, StashEntry, StashListResult } from "../shared/types";
 
 /**
  * The working-tree tab (IDEA's Commit panel): grouped & checked files on the
@@ -58,11 +58,25 @@ function groupChanges(entries: readonly ChangeEntry[]): ChangeGroups {
   return groups;
 }
 
+function conflictSideLabels(kind: SequenceKind): { ours: string; theirs: string } {
+  if (kind === "rebase") {
+    return { ours: "采用本方（当前分支改动）", theirs: "采用对方（目标分支版本）" };
+  }
+  if (kind === "cherryPick") {
+    return { ours: "采用本方（当前分支版本）", theirs: "采用对方（拣选提交版本）" };
+  }
+  if (kind === "merge") {
+    return { ours: "采用本方（当前分支）", theirs: "采用对方（合入分支）" };
+  }
+  return { ours: "采用本方（当前分支）", theirs: "采用对方（传入改动）" };
+}
+
 export function CommitPanel({
   theme,
   repoPath,
   compact,
   refreshKey,
+  sequenceKind = "none",
   onMutated,
   onCommitAndPush,
 }: {
@@ -71,6 +85,8 @@ export function CommitPanel({
   compact: boolean;
   /** Bumped by the parent whenever the repo state may have moved. */
   refreshKey: number;
+  /** Ongoing sequence kind, used to label ours/theirs accurately. */
+  sequenceKind?: SequenceKind;
   /** Notify the parent to refresh status/log/sequence state. */
   onMutated: () => void;
   onCommitAndPush: () => void;
@@ -265,9 +281,10 @@ export function CommitPanel({
       { key: "-", label: "", onPress: () => undefined },
     ];
     if (entry.conflict) {
+      const side = conflictSideLabels(sequenceKind);
       items.push(
-        { key: "ours", label: "采用本方（ours）", icon: "ShieldCheck", onPress: () => resolveConflict(entry, "ours") },
-        { key: "theirs", label: "采用对方（theirs）", icon: "Shield", onPress: () => resolveConflict(entry, "theirs") },
+        { key: "ours", label: side.ours, icon: "ShieldCheck", onPress: () => resolveConflict(entry, "ours") },
+        { key: "theirs", label: side.theirs, icon: "Shield", onPress: () => resolveConflict(entry, "theirs") },
       );
     } else if (entry.staged) {
       items.push({ key: "unstage", label: "取消暂存", icon: "CircleDashed", onPress: () => unstage([entry.path]) });

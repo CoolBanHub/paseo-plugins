@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -313,6 +313,86 @@ test("rebase 冲突可中止并恢复", async () => {
     assert.equal(abort.ok, true, abort.error ?? "");
     const after = (await git(repo.root, "rev-parse", "HEAD")).trim();
     assert.equal(after, before, "abort 后回到原 HEAD");
+  });
+});
+
+test("rebase 冲突解决：采用本方保留当前分支改动，采用对方取目标分支版本", async () => {
+  await withFixtureRepo(async (repo) => {
+    await cleanTree(repo.root);
+    await git(repo.root, "checkout", "-b", "rb-target", repo.hashes.c1!);
+    await writeFile(join(repo.root, "hello.txt"), "target-branch\n", "utf8");
+    await git(repo.root, "add", "hello.txt");
+    await git(repo.root, "commit", "-m", "目标分支修改");
+
+    await git(repo.root, "checkout", "-b", "rb-mine", repo.hashes.c1!);
+    await writeFile(join(repo.root, "hello.txt"), "my-branch\n", "utf8");
+    await git(repo.root, "add", "hello.txt");
+    await git(repo.root, "commit", "-m", "我的分支修改");
+
+    // 1) take "ours" -> should keep user's replayed commit ("my-branch")
+    const rb1 = await gitRebase(testRun, repo.root, "rb-target");
+    assert.equal(rb1.ok, true, rb1.error ?? "");
+    assert.equal(rb1.conflicts, true);
+
+    const keepOurs = await gitConflictResolve(testRun, repo.root, "hello.txt", "ours");
+    assert.equal(keepOurs.ok, true, keepOurs.error ?? "");
+    assert.equal(await readFile(join(repo.root, "hello.txt"), "utf8"), "my-branch\n");
+
+    const done = await gitSequenceAction(testRun, repo.root, "rebase", "continue");
+    assert.equal(done.ok, true, done.error ?? "");
+    assert.equal(await readFile(join(repo.root, "hello.txt"), "utf8"), "my-branch\n");
+
+    // 2) take "theirs" -> should take the target/upstream branch ("target-branch")
+    await git(repo.root, "checkout", "-b", "rb-mine-2", repo.hashes.c1!);
+    await writeFile(join(repo.root, "hello.txt"), "my-branch-2\n", "utf8");
+    await git(repo.root, "add", "hello.txt");
+    await git(repo.root, "commit", "-m", "我的分支修改 2");
+
+    const rb2 = await gitRebase(testRun, repo.root, "rb-target");
+    assert.equal(rb2.ok, true, rb2.error ?? "");
+    assert.equal(rb2.conflicts, true);
+
+    const keepTheirs = await gitConflictResolve(testRun, repo.root, "hello.txt", "theirs");
+    assert.equal(keepTheirs.ok, true, keepTheirs.error ?? "");
+    assert.equal(await readFile(join(repo.root, "hello.txt"), "utf8"), "target-branch\n");
+
+    await gitSequenceAction(testRun, repo.root, "rebase", "abort");
+  });
+});
+
+test("cherry-pick 冲突解决：采用本方保留当前分支，采用对方取被拣选提交", async () => {
+  await withFixtureRepo(async (repo) => {
+    await cleanTree(repo.root);
+    await git(repo.root, "checkout", "-b", "cp-src", repo.hashes.c1!);
+    await writeFile(join(repo.root, "hello.txt"), "picked-commit\n", "utf8");
+    await git(repo.root, "add", "hello.txt");
+    await git(repo.root, "commit", "-m", "被拣选提交");
+    const pickHash = (await git(repo.root, "rev-parse", "HEAD")).trim();
+
+    await git(repo.root, "checkout", "main");
+    await writeFile(join(repo.root, "hello.txt"), "current-branch\n", "utf8");
+    await git(repo.root, "add", "hello.txt");
+    await git(repo.root, "commit", "-m", "当前分支修改");
+
+    // ours keeps current branch ("current-branch")
+    const cp1 = await gitCherryPick(testRun, repo.root, [pickHash]);
+    assert.equal(cp1.ok, true, cp1.error ?? "");
+    assert.equal(cp1.conflicts, true);
+    const keepOurs = await gitConflictResolve(testRun, repo.root, "hello.txt", "ours");
+    assert.equal(keepOurs.ok, true, keepOurs.error ?? "");
+    assert.equal(await readFile(join(repo.root, "hello.txt"), "utf8"), "current-branch\n");
+    await gitSequenceAction(testRun, repo.root, "cherryPick", "abort");
+
+    // theirs takes the picked commit ("picked-commit")
+    const cp2 = await gitCherryPick(testRun, repo.root, [pickHash]);
+    assert.equal(cp2.ok, true, cp2.error ?? "");
+    assert.equal(cp2.conflicts, true);
+    const keepTheirs = await gitConflictResolve(testRun, repo.root, "hello.txt", "theirs");
+    assert.equal(keepTheirs.ok, true, keepTheirs.error ?? "");
+    assert.equal(await readFile(join(repo.root, "hello.txt"), "utf8"), "picked-commit\n");
+    const cont = await gitSequenceAction(testRun, repo.root, "cherryPick", "continue");
+    assert.equal(cont.ok, true, cont.error ?? "");
+    assert.equal(await readFile(join(repo.root, "hello.txt"), "utf8"), "picked-commit\n");
   });
 });
 
