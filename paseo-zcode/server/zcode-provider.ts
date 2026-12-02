@@ -2401,7 +2401,6 @@ export function createZcodeProvider(): ProviderRegistration {
             models: catalog.models,
             modes: catalog.modes,
             thinkingOptions: catalog.models.find((model) => model.id === current)?.thinkingOptions ?? [],
-            settings: [],
           },
         });
       };

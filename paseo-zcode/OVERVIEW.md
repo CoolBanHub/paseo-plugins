@@ -56,7 +56,7 @@ local ZCode sessions are listed in Paseo's session picker.
   path; Linux uses Secret Service) or the `ZCODE_CREDENTIAL_SECRET` /
   `credential-secret` managed secret. The plugin only decrypts; the desktop
   app owns writing credentials and the keychain key.
-- Paseo >= 0.15.3.
+- Paseo >= 0.18.2.
 
 ## Capabilities and limits
 
