@@ -21,11 +21,11 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 <!-- plugin-requirements:start -->
 | 目录 | 插件 ID | 显示名称 | Paseo 要求 | 开发 SDK | 额外 Node 要求 |
 | --- | --- | --- | --- | --- | --- |
-| [paseo-claude-models/](paseo-claude-models/) | `claude-models` | Claude 自定义模型 | `>=0.15.3` | `0.15.3` | — |
-| [paseo-dsh/](paseo-dsh/) | `dsh` | dsh (DeepSeek) | `>=0.15.3` | `0.15.3` | `>=22.15.0` |
-| [paseo-git/](paseo-git/) | `git-manager` | Git 管理 | `>=0.15.3` | `0.15.3` | — |
-| [paseo-lark-bot/](paseo-lark-bot/) | `lark-bot` | 飞书机器人 | `>=0.15.3` | `0.15.3` | — |
-| [paseo-zcode/](paseo-zcode/) | `zcode` | ZCode（GLM） | `>=0.15.3` | `0.15.3` | — |
+| [paseo-claude-models/](paseo-claude-models/) | `claude-models` | Claude 自定义模型 | `>=0.18.2` | `0.18.2` | — |
+| [paseo-dsh/](paseo-dsh/) | `dsh` | dsh (DeepSeek) | `>=0.18.2` | `0.18.2` | `>=22.15.0` |
+| [paseo-git/](paseo-git/) | `git-manager` | Git 管理 | `>=0.18.2` | `0.18.2` | — |
+| [paseo-lark-bot/](paseo-lark-bot/) | `lark-bot` | 飞书机器人 | `>=0.18.2` | `0.18.2` | — |
+| [paseo-zcode/](paseo-zcode/) | `zcode` | ZCode（GLM） | `>=0.18.2` | `0.18.2` | — |
 <!-- plugin-requirements:end -->
 
 各插件自身的其他依赖与限制见上表及对应 `OVERVIEW.md`。
@@ -55,10 +55,11 @@ npm run typecheck # TypeScript 检查
 
 修改插件后，在 Paseo 中执行 `paseo plugin reload <插件ID>` 重新加载：
 
-- `dsh` / `git-manager`：直接 reload 即可；
+- `git-manager`：直接 reload 即可；
+- `dsh`：每个会话对应一个 `dsh --profile acp` 子进程，reload 会中断进行中的 dsh 回合；会话由 dsh 持久化，重新打开可接着聊。建议避开活跃会话；
 - `lark-bot`：reload 会重启事件监听并中断所有进行中的轮次等待，不影响 Paseo 里已有的智能体会话；
 - `claude-models`：reload 会重启本机代理桥（自动恢复端口与路由），建议避开正在流式输出的自定义模型会话；
-- `zcode`：reload 会断开所有进行中的 ZCode 会话，建议使用 `npm run reload:check` 检查存活智能体、`npm run reload` 安全重载（有智能体运行时拒绝重载）。
+- `zcode`：reload 会断开所有进行中的 ZCode 会话，建议使用 `npm run reload:check` 检查存活智能体、`npm run reload` 安全重载（有智能体运行时、或找不到任何 ZCode 智能体无法确认状态时都会拒绝重载，后者需手动确认后直接 reload）。
 
 文档、测试或开发脚本的改动不需要 reload。
 
