@@ -41,6 +41,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -3453,13 +3454,42 @@ export function createDispatcher(options: DispatcherOptions) {
     return [...new Set(roots)];
   }
 
+  function tryRealpath(target: string): string | null {
+    try {
+      return realpathSync(target);
+    } catch {
+      return null;
+    }
+  }
+
   function checkAttachmentPath(path: string, roots: string[], maxMb: number): string {
     const absolute = resolve(path);
-    if (!isInsideRoots(absolute, roots)) {
+    const realRoots = [...new Set(roots.map((root) => tryRealpath(resolve(root)) ?? resolve(root)))];
+    const realTarget = tryRealpath(absolute);
+    if (!realTarget) {
+      if (!isInsideRoots(absolute, roots) && !isInsideRoots(absolute, realRoots)) {
+        throw new Error(`路径不在允许的目录内：${absolute}`);
+      }
+      // Reject missing targets reached through a directory symlink that leaves realRoots.
+      let cursor = dirname(absolute);
+      while (isInsideRoots(cursor, roots)) {
+        const parentReal = tryRealpath(cursor);
+        if (parentReal) {
+          if (!isInsideRoots(parentReal, realRoots)) {
+            throw new Error(`路径不在允许的目录内：${absolute}`);
+          }
+          break;
+        }
+        const next = dirname(cursor);
+        if (next === cursor) break;
+        cursor = next;
+      }
+      throw new Error(`文件不存在：${absolute}`);
+    }
+    if (!isInsideRoots(realTarget, realRoots)) {
       throw new Error(`路径不在允许的目录内：${absolute}`);
     }
-    if (!existsSync(absolute)) throw new Error(`文件不存在：${absolute}`);
-    const stats = statSync(absolute);
+    const stats = statSync(realTarget);
     if (!stats.isFile()) throw new Error(`不是文件：${absolute}`);
     if (stats.size > maxMb * 1024 * 1024) {
       throw new Error(`文件超过 ${maxMb}MB：${basename(absolute)}`);

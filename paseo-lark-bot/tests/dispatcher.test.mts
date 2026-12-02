@@ -13,7 +13,7 @@ import type {
 import { questionCardToken } from "../server/question-card.ts";
 import type { RewriteReplyOptions } from "../server/rewrite.ts";
 import { DEFAULT_BOT_VALUES, NEUTRAL_REWRITE_INSTRUCTION, type BotValues, type ChatBinding } from "../shared/settings.ts";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -2969,6 +2969,57 @@ describe("inbound files and outbound attachments", () => {
     assert.equal(h.replies.at(-1)?.text, "二维码在附件里");
     assert.deepEqual(h.uploads, []);
     assert.deepEqual(h.mediaReplies, []);
+  });
+
+  it("rejects symlinks inside allowed roots that point outside the allowlist", async () => {
+    const root = mkdtempSync(join(tmpdir(), "lark-bot-symlink-"));
+    try {
+      const outbox = join(root, "outbox");
+      mkdirSync(outbox, { recursive: true });
+      const escapeFile = join(root, "escape.txt");
+      symlinkSync("/etc/hosts", escapeFile);
+      const escapeDir = join(root, "etc-link");
+      symlinkSync("/etc", escapeDir);
+      const escapeViaDir = join(escapeDir, "hosts");
+      const realImage = join(root, "real.png");
+      writeFileSync(realImage, "png");
+      const validLink = join(root, "valid-link.png");
+      symlinkSync(realImage, validLink);
+
+      const values = baseValues({ attachmentSend: true });
+      const h = makeHarness(values, { attachmentOutboxDir: outbox });
+      await h.dispatch.handleMessageEvent(groupEvent({ message_id: "om_trigger", content: "@_user_1 发文件" }));
+      await flush();
+
+      // Outbox request referencing symlink escapes must be rejected.
+      writeFileSync(
+        join(outbox, "req-escape-file.json"),
+        JSON.stringify({ version: 1, chatId: "oc_group", topicKey: "om_trigger", images: [], files: [escapeFile] }),
+      );
+      writeFileSync(
+        join(outbox, "req-escape-dir.json"),
+        JSON.stringify({ version: 1, chatId: "oc_group", topicKey: "om_trigger", images: [], files: [escapeViaDir] }),
+      );
+      await h.dispatch.drainOutbox();
+      assert.deepEqual(h.uploads, [], "symlink escapes via outbox must not be uploaded");
+      assert.deepEqual(h.mediaReplies, []);
+
+      // Presented files referencing symlink escapes must also be skipped.
+      h.dispatch.handleTurnEnded(turnEnded(h.agentId, "见附件", [escapeFile, escapeViaDir]));
+      await flush();
+      assert.deepEqual(h.uploads, [], "symlink escapes via present must not be uploaded");
+
+      // A symlink staying inside the allowed roots remains allowed.
+      writeFileSync(
+        join(outbox, "req-valid.json"),
+        JSON.stringify({ version: 1, chatId: "oc_group", topicKey: "om_trigger", images: [validLink], files: [] }),
+      );
+      await h.dispatch.drainOutbox();
+      assert.equal(h.uploads.length, 1, "in-root symlinks remain allowed");
+      assert.equal(h.mediaReplies.length, 1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
