@@ -2741,3 +2741,37 @@ test("app-server exit clears stale turns so next prompt starts a fresh turn", as
   );
 });
 
+test("turn.failed preserves streamed reasoning and assistant text in timeline", async (t) => {
+  const f = await fixture(t);
+  await f.open();
+  const sessionId = f.events.find((e) => e.type === "session.persistence").persistence.data.zcodeSessionId;
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-fail-1" });
+  f.sessionEvent({
+    type: "model.streaming",
+    sessionId,
+    turnId: "turn-fail-1",
+    payload: { kind: "reasoning_delta", delta: "partial thought" },
+  });
+  f.sessionEvent({
+    type: "model.streaming",
+    sessionId,
+    turnId: "turn-fail-1",
+    payload: { kind: "text_delta", delta: "partial answer" },
+  });
+  f.sessionEvent({
+    type: "turn.failed",
+    sessionId,
+    turnId: "turn-fail-1",
+    payload: { message: "upstream timeout" },
+  });
+  await flush();
+
+  const items = f.events
+    .filter((e) => e.type === "timeline.item" && e.sessionId === "paseo-session")
+    .map((e) => e.item);
+  assert.ok(items.some((item) => item.type === "reasoning" && item.text === "partial thought"));
+  assert.ok(items.some((item) => item.type === "assistant_message" && item.text === "partial answer"));
+  assert.ok(items.some((item) => item.type === "error"));
+});
+
+

@@ -1962,7 +1962,11 @@ export function createZcodeProvider(): ProviderRegistration {
         const clientMessageId = state.pendingClientMessageId;
         if (!turn && !clientMessageId) return;
         const reason = zcodeFailurePresentation({ message: rawReason }) || rawReason;
-        if (turn) closeDecodeWindow(turn);
+        if (turn) {
+          flushReasoning(state, turn);
+          emitAssistantOnce(state, turn, turn.text);
+          closeDecodeWindow(turn);
+        }
         state.pendingClientMessageId = undefined;
         if (turnId) state.turns.delete(turnId);
         emit({
