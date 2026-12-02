@@ -6,7 +6,7 @@ import { mixWithBackground, statusColorOf } from "./colors";
 import { ContextMenuModal, MenuButton, type MenuItem } from "./ContextMenu";
 import { DiffView, type DiffRequest } from "./DiffView";
 import { ConfirmDialog } from "./dialogs";
-import { basename, dirname, formatRelativeTime } from "./format";
+import { basename, dirname, formatRelativeTime, formatRollbackPrompt } from "./format";
 import { buildDirTree, collectAllPaths, type TreeDir } from "./filetree";
 import { HoverPressable, IconButton, MONO_FONT, type PanelTheme } from "./parts";
 import {
@@ -298,9 +298,10 @@ export function CommitPanel({
     } else {
       items.push({ key: "stage", label: "暂存", icon: "CirclePlus", onPress: () => stage([entry.path]) });
     }
+    const rollbackPrompt = formatRollbackPrompt(entry, changes?.ok ? changes.entries : []);
     items.push(
       { key: "-", label: "", onPress: () => undefined },
-      { key: "rollback", label: entry.untracked ? "删除文件…" : "回滚改动…", icon: "Undo2", danger: true, onPress: () => setRollbackTarget(entry) },
+      { key: "rollback", label: rollbackPrompt.menuLabel, icon: rollbackPrompt.deletesFile ? "Trash2" : "Undo2", danger: true, onPress: () => setRollbackTarget(entry) },
       { key: "copy", label: "复制路径", icon: "Copy", onPress: () => void copyText(entry.path).catch(() => undefined) },
     );
     return items;
@@ -371,6 +372,9 @@ export function CommitPanel({
   if (showUntracked && groups.untracked.length > 0) visibleGroups.push({ key: "untracked", title: "未跟踪文件", entries: groups.untracked });
 
   const nothingToShow = visibleGroups.length === 0 && !loading;
+  const rollbackConfirm = rollbackTarget
+    ? formatRollbackPrompt(rollbackTarget, changes?.ok ? changes.entries : [])
+    : null;
 
   return (
     <View style={{ flex: 1, flexDirection: compact ? "column" : "row", backgroundColor: theme.colors.surface0, minWidth: 0 }}>
@@ -665,15 +669,11 @@ export function CommitPanel({
         onOpenChange={(open) => {
           if (!open) setRollbackTarget(null);
         }}
-        title={rollbackTarget?.untracked ? "删除文件" : "回滚改动"}
-        message={
-          rollbackTarget?.untracked
-            ? `确定删除未跟踪文件 ${rollbackTarget.path} 吗？文件将从磁盘移除，不可恢复。`
-            : `确定回滚 ${rollbackTarget?.path ?? ""} 吗？该文件的未提交改动将丢失。`
-        }
+        title={rollbackConfirm?.title ?? "回滚改动"}
+        message={rollbackConfirm?.message ?? ""}
         detail={rollbackTarget?.path}
         mono
-        confirmLabel={rollbackTarget?.untracked ? "删除" : "回滚"}
+        confirmLabel={rollbackConfirm?.confirmLabel ?? "回滚"}
         danger
         onConfirm={() => {
           if (rollbackTarget) rollback(rollbackTarget);

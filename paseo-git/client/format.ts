@@ -1,3 +1,5 @@
+import type { ChangeEntry } from "../shared/types";
+
 const pad2 = (value: number): string => value.toString().padStart(2, "0");
 
 /** "2026-10-21" in local time — the key used by date-range filtering. */
@@ -48,4 +50,53 @@ export function dirname(path: string): string {
   const parts = path.replace(/\\/g, "/").split("/").filter((part) => part.length > 0);
   parts.pop();
   return parts.length > 0 ? parts.join("/") : path;
+}
+
+export interface RollbackPrompt {
+  /** Whether rollback will remove the file from disk (not in HEAD). */
+  deletesFile: boolean;
+  menuLabel: string;
+  title: string;
+  message: string;
+  confirmLabel: string;
+}
+
+/**
+ * Derive menu and confirmation copy that matches `gitRollbackFile`'s actual
+ * behaviour: files absent from HEAD (untracked files AND staged additions,
+ * including the unstaged row of an `AM` file) are deleted from disk rather
+ * than merely reverted.
+ */
+export function formatRollbackPrompt(
+  entry: ChangeEntry,
+  allEntries: readonly ChangeEntry[],
+): RollbackPrompt {
+  if (entry.untracked) {
+    return {
+      deletesFile: true,
+      menuLabel: "删除文件…",
+      title: "删除文件",
+      message: `确定删除未跟踪文件 ${entry.path} 吗？文件将从磁盘移除，不可恢复。`,
+      confirmLabel: "删除",
+    };
+  }
+  const isStagedAdd =
+    (entry.staged && entry.status === "A") ||
+    allEntries.some((other) => other.path === entry.path && other.staged && other.status === "A");
+  if (isStagedAdd) {
+    return {
+      deletesFile: true,
+      menuLabel: "取消暂存并删除…",
+      title: "删除新增文件",
+      message: `确定取消暂存并删除新增文件 ${entry.path} 吗？该文件尚未提交，将从磁盘永久移除，不可恢复。（如需保留工作区文件，请使用「取消暂存」）`,
+      confirmLabel: "删除",
+    };
+  }
+  return {
+    deletesFile: false,
+    menuLabel: "回滚改动…",
+    title: "回滚改动",
+    message: `确定回滚 ${entry.path} 吗？该文件的未提交改动将丢失。`,
+    confirmLabel: "回滚",
+  };
 }

@@ -28,6 +28,7 @@ import {
   parseChangesBody,
   parseTrackCounts,
 } from "../server/git-ops.ts";
+import { formatRollbackPrompt } from "../client/format.ts";
 import { git, testRun, withFixtureRepo } from "./fixture.mts";
 
 test("parseChangesBody 拆分双状态、未跟踪与冲突", () => {
@@ -673,7 +674,42 @@ test("gitRollbackFile 还原已跟踪文件、删除新文件", async () => {
     assert.equal(fresh.ok, true, fresh.error ?? "");
     const after = await gitChanges(testRun, repo.root);
     assert.deepEqual(after.entries, []);
+
+    // 已暂存的新增文件回滚后同样会取消暂存并从磁盘删除
+    await writeFile(join(repo.root, "staged-new.txt"), "new\n", "utf8");
+    await git(repo.root, "add", "staged-new.txt");
+    const stagedAdd = await gitRollbackFile(testRun, repo.root, "staged-new.txt");
+    assert.equal(stagedAdd.ok, true, stagedAdd.error ?? "");
+    assert.match(stagedAdd.message ?? "", /已删除/);
+    const afterStaged = await gitChanges(testRun, repo.root);
+    assert.deepEqual(afterStaged.entries, []);
   });
+});
+
+test("formatRollbackPrompt 区分已跟踪、未跟踪与已暂存新增（含 AM 双行）", () => {
+  const entries = parseChangesBody("A  added.txt\0AM added-and-edited.txt\0M  tracked.txt\0?? untracked.txt\0");
+  const stagedA = entries.find((entry) => entry.path === "added.txt")!;
+  const amStaged = entries.find((entry) => entry.path === "added-and-edited.txt" && entry.staged)!;
+  const amUnstaged = entries.find((entry) => entry.path === "added-and-edited.txt" && !entry.staged)!;
+  const tracked = entries.find((entry) => entry.path === "tracked.txt")!;
+  const untracked = entries.find((entry) => entry.path === "untracked.txt")!;
+
+  for (const target of [stagedA, amStaged, amUnstaged]) {
+    const prompt = formatRollbackPrompt(target, entries);
+    assert.equal(prompt.deletesFile, true);
+    assert.equal(prompt.title, "删除新增文件");
+    assert.equal(prompt.confirmLabel, "删除");
+    assert.match(prompt.message, /永久移除/);
+  }
+  const trackedPrompt = formatRollbackPrompt(tracked, entries);
+  assert.equal(trackedPrompt.deletesFile, false);
+  assert.equal(trackedPrompt.title, "回滚改动");
+  assert.equal(trackedPrompt.confirmLabel, "回滚");
+
+  const untrackedPrompt = formatRollbackPrompt(untracked, entries);
+  assert.equal(untrackedPrompt.deletesFile, true);
+  assert.equal(untrackedPrompt.title, "删除文件");
+  assert.equal(untrackedPrompt.confirmLabel, "删除");
 });
 
 test("gitBranchRename 重命名分支", async () => {
