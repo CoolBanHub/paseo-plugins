@@ -23,7 +23,7 @@
     "yaml": "^2.9.1"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.15.3",
+    "@getpaseo/plugin": "0.18.2",
     "@types/node": "^24.19.2",
     "@types/react": "~19.2.0",
     "react": "19.1.0",

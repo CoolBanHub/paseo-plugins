@@ -87,7 +87,7 @@ the plugin process down with every running dsh session.
   the same way. The Web profile's current model definitions, including
   reasoning-effort options, are overlaid automatically at discovery and
   session startup. Credentials resolve from `~/.dsh/.credentials.yaml`.
-- Paseo >= 0.15.3.
+- Paseo >= 0.18.2.
 
 ## Project modes
 
