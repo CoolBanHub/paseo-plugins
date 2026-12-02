@@ -372,3 +372,48 @@ test("builtinRevisionFor derives the revision from the built-in config file", (t
   fs.writeFileSync(file, JSON.stringify({ config: {} }));
   assert.equal(accounts.builtinRevisionFor(file), undefined);
 });
+
+test("concurrent first-use OAuth discovery coalesces API key creation", async () => {
+  let postKeyCalls = 0;
+  let customerCalls = 0;
+  const fetchImpl = async (url, init) => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    if (url.endsWith("/api/biz/customer/getCustomerInfo")) {
+      customerCalls += 1;
+      return success({
+        code: 0,
+        data: {
+          organizations: [{
+            organizationId: "org-1",
+            projects: [{ projectId: "proj-1", projectName: "default", projectType: "PERSONAL" }],
+          }],
+        },
+      });
+    }
+    if (url.endsWith("/projects/proj-1/api_keys") && init?.method === "GET") {
+      return success({ code: 0, data: [] });
+    }
+    if (url.endsWith("/projects/proj-1/api_keys") && init?.method === "POST") {
+      postKeyCalls += 1;
+      return success({ code: 0, data: { apiKey: `created-key-${postKeyCalls}` } });
+    }
+    if (url.includes("/access_tokens")) {
+      return success({ code: 0, data: { accessToken: "pat-shared", expiresIn: 3600 } });
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+
+  const account = oauthAccount({ location: undefined });
+  const [a, b] = await Promise.all([
+    oauth.resolveAccountRequestAuth(account, {}, { fetchImpl, now: () => 1_800_000_000_000 }),
+    oauth.resolveAccountRequestAuth(account, {}, { fetchImpl, now: () => 1_800_000_000_000 }),
+  ]);
+
+  assert.equal(a.headersApplied, true);
+  assert.equal(b.headersApplied, true);
+  assert.equal(a.requestAuth?.apiKeyId, "created-key-1");
+  assert.equal(b.requestAuth?.apiKeyId, "created-key-1");
+  assert.equal(customerCalls, 1);
+  assert.equal(postKeyCalls, 1);
+});
+

@@ -80,6 +80,7 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const tokenCache = new Map<string, ProjectTokenMaterial>();
 const pendingTokens = new Map<string, Promise<ProjectTokenMaterial>>();
 const discoveredLocations = new Map<string, ProjectLocation>();
+const pendingLocations = new Map<string, Promise<ProjectLocation>>();
 
 export class ProjectTokenError extends Error {
   readonly status?: number;
@@ -96,6 +97,7 @@ export function clearProjectTokenCache(): void {
   tokenCache.clear();
   pendingTokens.clear();
   discoveredLocations.clear();
+  pendingLocations.clear();
 }
 
 /**
@@ -234,47 +236,55 @@ async function discoverProjectLocation(
   const cacheKey = `${oauth.family}\0${oauth.accountIdentity}\0${origin}`;
   const cached = discoveredLocations.get(cacheKey);
   if (cached) return cached;
+  const pending = pendingLocations.get(cacheKey);
+  if (pending) return pending;
 
-  const accessToken = oauth.accessToken.trim();
-  if (!accessToken) throw new ProjectTokenError("OAuth 登录凭据为空，请在 ZCode 客户端重新登录");
-  const fetchImpl = options.fetchImpl ?? defaultFetch;
-  const authorization = oauth.family === "zai" ? `Bearer ${accessToken}` : accessToken;
-  const headers = { Authorization: authorization, "Content-Type": "application/json" };
+  const promise = (async (): Promise<ProjectLocation> => {
+    const accessToken = oauth.accessToken.trim();
+    if (!accessToken) throw new ProjectTokenError("OAuth 登录凭据为空，请在 ZCode 客户端重新登录");
+    const fetchImpl = options.fetchImpl ?? defaultFetch;
+    const authorization = oauth.family === "zai" ? `Bearer ${accessToken}` : accessToken;
+    const headers = { Authorization: authorization, "Content-Type": "application/json" };
 
-  const customer = await requestJson(fetchImpl, `${origin}/api/biz/customer/getCustomerInfo`, {
-    method: "GET",
-    headers,
-  });
-  const customerData = asRecord(readEnvelope(customer.body));
-  const organizations = Array.isArray(customerData?.organizations) ? customerData.organizations : [];
-  const project = choosePersonalProject(organizations);
-
-  const keysUrl = `${origin}/api/biz/v1/organization/${encodeURIComponent(project.organizationId)}`
-    + `/projects/${encodeURIComponent(project.projectId)}/api_keys`;
-  const keysResponse = await requestJson(fetchImpl, keysUrl, { method: "GET", headers });
-  const keysData = readEnvelope(keysResponse.body);
-  const keys = Array.isArray(keysData) ? keysData.map(asRecord).filter(Boolean) : [];
-  let key = keys.find((item) => item?.name === "zcode-api-key" && stringValue(item.apiKey));
-
-  if (!key) {
-    const created = await requestJson(fetchImpl, keysUrl, {
-      method: "POST",
+    const customer = await requestJson(fetchImpl, `${origin}/api/biz/customer/getCustomerInfo`, {
+      method: "GET",
       headers,
-      body: JSON.stringify({ name: "zcode-api-key", usageScene: 1 }),
     });
-    key = asRecord(readEnvelope(created.body)) ?? undefined;
-  }
+    const customerData = asRecord(readEnvelope(customer.body));
+    const organizations = Array.isArray(customerData?.organizations) ? customerData.organizations : [];
+    const project = choosePersonalProject(organizations);
 
-  const apiKey = stringValue(key?.apiKey);
-  if (!apiKey) throw new ProjectTokenError("找不到可用的项目 API Key");
-  const location: ProjectLocation = {
-    origin,
-    organizationId: project.organizationId,
-    projectId: project.projectId,
-    apiKeyId: apiKey,
-  };
-  discoveredLocations.set(cacheKey, location);
-  return location;
+    const keysUrl = `${origin}/api/biz/v1/organization/${encodeURIComponent(project.organizationId)}`
+      + `/projects/${encodeURIComponent(project.projectId)}/api_keys`;
+    const keysResponse = await requestJson(fetchImpl, keysUrl, { method: "GET", headers });
+    const keysData = readEnvelope(keysResponse.body);
+    const keys = Array.isArray(keysData) ? keysData.map(asRecord).filter(Boolean) : [];
+    let key = keys.find((item) => item?.name === "zcode-api-key" && stringValue(item.apiKey));
+
+    if (!key) {
+      const created = await requestJson(fetchImpl, keysUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ name: "zcode-api-key", usageScene: 1 }),
+      });
+      key = asRecord(readEnvelope(created.body)) ?? undefined;
+    }
+
+    const apiKey = stringValue(key?.apiKey);
+    if (!apiKey) throw new ProjectTokenError("找不到可用的项目 API Key");
+    const location: ProjectLocation = {
+      origin,
+      organizationId: project.organizationId,
+      projectId: project.projectId,
+      apiKeyId: apiKey,
+    };
+    discoveredLocations.set(cacheKey, location);
+    return location;
+  })().finally(() => {
+    if (pendingLocations.get(cacheKey) === promise) pendingLocations.delete(cacheKey);
+  });
+  pendingLocations.set(cacheKey, promise);
+  return promise;
 }
 
 function choosePersonalProject(organizations: unknown[]): { organizationId: string; projectId: string } {
