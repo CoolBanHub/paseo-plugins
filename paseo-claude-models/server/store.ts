@@ -108,9 +108,13 @@ function parseAliases(value: unknown): StoredAliases {
 }
 
 function parseProvidersFile(value: unknown): StoredProvider[] {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("providers.json 格式不正确");
+  }
   const providers = (value as Record<string, unknown>).providers;
-  if (!Array.isArray(providers)) return [];
+  if (!Array.isArray(providers)) {
+    throw new Error("providers.json 缺少 providers 列表");
+  }
   const parsed: StoredProvider[] = [];
   for (const entry of providers) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
@@ -167,11 +171,28 @@ export function createModelRegistry(options: ModelRegistryOptions = {}) {
     await rename(temporary, path);
   }
 
+  // Only ENOENT represents a clean empty store; any read/parse/schema failure
+  // surfaces loudly so callers never treat a corrupt file as empty and overwrite it.
   function readProviders(): StoredProvider[] {
+    let raw: string;
     try {
-      return parseProvidersFile(JSON.parse(readFileSync(providersPath, "utf8")));
+      raw = readFileSync(providersPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`无法读取 providers.json（已保留原文件）：${detail}`);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
     } catch {
-      return [];
+      throw new Error(`providers.json 已损坏（JSON 解析失败），已保留现场（${providersPath}），请先检查或修复后再操作`);
+    }
+    try {
+      return parseProvidersFile(parsed);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`${detail}，已保留现场（${providersPath}），请先检查或修复后再操作`);
     }
   }
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
@@ -179,4 +179,73 @@ test("env and alias overrides persist and are validated", async () => {
     () => registry.save({ ...base, aliasOverrides: { sonnet: "glm-9.9" } }),
     /不在列表里/,
   );
+});
+
+test("corrupt providers.json throws on read and refuses to overwrite on save or remove", async () => {
+  const registry = registryIn();
+  assert.deepEqual(registry.list(), []);
+
+  const providersPath = join(registry.root, "providers.json");
+  const broken = "{ broken json";
+  writeFileSync(providersPath, broken, "utf8");
+
+  assert.throws(() => registry.list(), /providers\.json/);
+  assert.throws(() => registry.views(), /providers\.json/);
+  await assert.rejects(() => registry.save({
+    label: "GLM", baseUrl: "https://open.bigmodel.cn/api/anthropic", protocol: "anthropic",
+    authHeader: "bearer", enabled: true, models: [{ id: "glm-4.6", label: "GLM-4.6" }],
+    apiKey: "sk-glm-key-000001",
+  }), /providers\.json/);
+  assert.equal(readFileSync(providersPath, "utf8"), broken);
+  assert.equal(existsSync(join(registry.root, "keys", "glm.secret")), false);
+  await assert.rejects(() => registry.remove("glm"), /providers\.json/);
+  assert.equal(readFileSync(providersPath, "utf8"), broken);
+
+  // Valid JSON with the wrong top-level shape is also rejected instead of silently reset.
+  for (const invalidShape of ["{}", "[]", "null"]) {
+    writeFileSync(providersPath, invalidShape, "utf8");
+    assert.throws(() => registry.list(), /providers\.json/);
+    await assert.rejects(() => registry.save({
+      label: "GLM", baseUrl: "https://open.bigmodel.cn/api/anthropic", protocol: "anthropic",
+      authHeader: "bearer", enabled: true, models: [{ id: "glm-4.6", label: "GLM-4.6" }],
+      apiKey: "sk-glm-key-000001",
+    }), /providers\.json/);
+    assert.equal(readFileSync(providersPath, "utf8"), invalidShape);
+  }
+});
+
+test("unreadable providers.json throws instead of pretending to be empty", async () => {
+  const registry = registryIn();
+  const providersPath = join(registry.root, "providers.json");
+  // Directory at providers.json triggers EISDIR regardless of uid/permissions.
+  mkdirSync(providersPath);
+  assert.throws(() => registry.list(), /无法读取/);
+  await assert.rejects(() => registry.save({
+    label: "GLM", baseUrl: "https://open.bigmodel.cn/api/anthropic", protocol: "anthropic",
+    authHeader: "bearer", enabled: true, models: [{ id: "glm-4.6", label: "GLM-4.6" }],
+    apiKey: "sk-glm-key-000001",
+  }), /无法读取/);
+
+  if (typeof process.getuid === "function" && process.getuid() !== 0) {
+    const restricted = registryIn();
+    await restricted.save({
+      label: "GLM", baseUrl: "https://open.bigmodel.cn/api/anthropic", protocol: "anthropic",
+      authHeader: "bearer", enabled: true, models: [{ id: "glm-4.6", label: "GLM-4.6" }],
+      apiKey: "sk-glm-key-000001",
+    });
+    const restrictedPath = join(restricted.root, "providers.json");
+    const original = readFileSync(restrictedPath, "utf8");
+    chmodSync(restrictedPath, 0o000);
+    try {
+      assert.throws(() => restricted.list(), /无法读取/);
+      await assert.rejects(() => restricted.save({
+        label: "Kimi", baseUrl: "https://api.moonshot.ai/anthropic", protocol: "anthropic",
+        authHeader: "bearer", enabled: true, models: [{ id: "kimi-k2.5", label: "Kimi" }],
+        apiKey: "sk-kimi-key-000001",
+      }), /无法读取/);
+    } finally {
+      chmodSync(restrictedPath, 0o600);
+    }
+    assert.equal(readFileSync(restrictedPath, "utf8"), original);
+  }
 });

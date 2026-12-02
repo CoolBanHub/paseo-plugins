@@ -34,23 +34,38 @@ export default function contribute(server: PluginServerContext) {
   // every save re-syncs).
   let initialSyncDone = false;
 
-  const syncMenu = async (): Promise<void> => {
-    if (!lastPaseo) return;
-    await syncClaudeModels(lastPaseo, registry.menuModels())
-      .catch((error) => console.warn("[claude-models] 模型菜单同步失败", error));
+  const syncMenu = async (): Promise<boolean> => {
+    if (!lastPaseo) return false;
+    try {
+      await syncClaudeModels(lastPaseo, registry.menuModels());
+      return true;
+    } catch (error) {
+      console.warn("[claude-models] 模型菜单同步失败", error);
+      return false;
+    }
   };
   const ensureSynced = async (paseo: ProviderApi): Promise<void> => {
     lastPaseo = paseo;
     if (initialSyncDone) return;
-    initialSyncDone = true;
-    await syncMenu();
+    initialSyncDone = await syncMenu();
   };
 
   const views = (providers: ProviderView[]) => ({ ok: true, error: null, providers });
+  const safeViews = (): ProviderView[] => {
+    try {
+      return registry.views();
+    } catch {
+      return [];
+    }
+  };
 
   server.handle(listProvidersRpc, async (_input, context) => {
     await ensureSynced(context.paseo);
-    return views(registry.views());
+    try {
+      return views(registry.views());
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error), providers: [] };
+    }
   });
 
   server.handle(saveProviderRpc, async (input: ProviderInput, context) => {
@@ -60,7 +75,7 @@ export default function contribute(server: PluginServerContext) {
       await syncMenu();
       return views(registry.views());
     } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error), providers: registry.views() };
+      return { ok: false, error: error instanceof Error ? error.message : String(error), providers: safeViews() };
     }
   });
 
@@ -71,7 +86,7 @@ export default function contribute(server: PluginServerContext) {
       await syncMenu();
       return views(registry.views());
     } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error), providers: registry.views() };
+      return { ok: false, error: error instanceof Error ? error.message : String(error), providers: safeViews() };
     }
   });
 
