@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { accessSync, constants, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import { buildPostContent } from "./format.ts";
 import type { ReplyFormat } from "../shared/settings.ts";
@@ -202,20 +203,24 @@ export async function applyAppCredentials(options: ApplyCredentialsOptions): Pro
  */
 async function runWithStdin(cliPath: string, args: string[], stdinData: string): Promise<string> {
   const child = spawn(cliPath, args, { stdio: ["pipe", "pipe", "pipe"] });
+  const stdoutDecoder = new StringDecoder("utf8");
+  const stderrDecoder = new StringDecoder("utf8");
   let stdout = "";
   let stderr = "";
-  child.stdout?.on("data", (chunk: Buffer) => {
-    stdout += chunk.toString("utf8");
+  child.stdout?.on("data", (chunk: Buffer | string) => {
+    stdout += typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
   });
-  child.stderr?.on("data", (chunk: Buffer) => {
-    stderr += chunk.toString("utf8");
+  child.stderr?.on("data", (chunk: Buffer | string) => {
+    stderr += typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
   });
   child.stdin?.on("error", () => {
     // The child may exit before reading stdin; the exit path reports the error.
   });
   const done = new Promise<string>((resolve, reject) => {
     child.on("error", reject);
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
+      stdout += stdoutDecoder.end();
+      stderr += stderrDecoder.end();
       if (code === 0) resolve(stdout);
       else reject(new Error("lark-cli 执行失败：" + stderr.trim().slice(0, 300)));
     });

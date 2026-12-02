@@ -284,6 +284,50 @@ describe("createEventConsumer", () => {
     assert.equal(h.processes[0].stdinEnded, true);
     assert.deepEqual(h.processes[0].kills, ["SIGTERM"]);
   });
+
+  it("preserves multibyte UTF-8 characters split across stdout and stderr chunks", () => {
+    const events: LarkMessageEvent[] = [];
+    const processes: FakeChildProcess[] = [];
+    const consumer = createEventConsumer<LarkMessageEvent>({
+      cliPath: "/fake/lark-cli",
+      fatalErrorPattern: /权限不足/,
+      onEvent: (event) => events.push(event),
+      deps: {
+        spawn: (command, args) => {
+          const fake = new FakeChildProcess(command, args);
+          processes.push(fake);
+          return asProcess(fake);
+        },
+        schedule: () => ({ clear: () => {} }),
+        log: () => {},
+      },
+    });
+    consumer.start();
+
+    const line = JSON.stringify({ ...sampleEvent, content: "你好世界🚀测试" }) + "\n";
+    const full = Buffer.from(line, "utf8");
+    // Split right in the middle of the 3-byte Chinese character "世" and 4-byte emoji "🚀".
+    const shiOffset = full.indexOf(Buffer.from("世", "utf8"));
+    const rocketOffset = full.indexOf(Buffer.from("🚀", "utf8"));
+    assert.ok(shiOffset > 0 && rocketOffset > shiOffset);
+
+    processes[0].stdout.emit("data", full.subarray(0, shiOffset + 1));
+    processes[0].stdout.emit("data", full.subarray(shiOffset + 1, rocketOffset + 2));
+    processes[0].stdout.emit("data", full.subarray(rocketOffset + 2));
+
+    assert.equal(events.length, 1);
+    assert.equal(events[0].content, "你好世界🚀测试");
+
+    // Also split a Chinese fatal error on stderr across two chunks.
+    const errBuf = Buffer.from("错误：权限不足，请检查配置\n", "utf8");
+    const cut = errBuf.indexOf(Buffer.from("限", "utf8")) + 1;
+    processes[0].stderr.emit("data", errBuf.subarray(0, cut));
+    processes[0].stderr.emit("data", errBuf.subarray(cut));
+    processes[0].emitExit(1, null);
+
+    assert.equal(consumer.status().state, "stopped");
+    assert.ok(consumer.status().lastError?.includes("权限不足"));
+  });
 });
 
 describe("reaction event normalization", () => {

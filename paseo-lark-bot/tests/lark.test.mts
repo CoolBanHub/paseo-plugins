@@ -153,6 +153,69 @@ process.stdin.on("end", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("preserves multibyte UTF-8 characters split across stdout and stderr chunks", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-bot-utf8-"));
+    const cli = join(dir, "fake-lark-cli");
+    writeFileSync(
+      cli,
+      `#!${process.execPath}
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const mode = process.env.FAKE_LARK_MODE;
+  if (mode === "stderr") {
+    const buf = Buffer.from("中文错误：权限不足", "utf8");
+    const cut = buf.indexOf(Buffer.from("错", "utf8")) + 1;
+    process.stderr.write(buf.subarray(0, cut));
+    setTimeout(() => {
+      process.stderr.write(buf.subarray(cut));
+      process.exit(1);
+    }, 20);
+    return;
+  }
+  const buf = Buffer.from(JSON.stringify({ ok: true, data: { message_id: "om_中文测试🚀" } }) + "\\n", "utf8");
+  const cut = buf.indexOf(Buffer.from("中", "utf8")) + 1;
+  process.stdout.write(buf.subarray(0, cut));
+  setTimeout(() => {
+    process.stdout.write(buf.subarray(cut));
+    process.exit(0);
+  }, 20);
+});
+`,
+    );
+    chmodSync(cli, 0o755);
+    const prevMode = process.env.FAKE_LARK_MODE;
+    try {
+      delete process.env.FAKE_LARK_MODE;
+      const messageId = await replyCard({
+        cliPath: cli,
+        messageId: "om_trigger",
+        card: { schema: "2.0", body: { elements: [] } },
+        replyInThread: true,
+      });
+      assert.equal(messageId, "om_中文测试🚀");
+
+      process.env.FAKE_LARK_MODE = "stderr";
+      await assert.rejects(
+        () =>
+          replyCard({
+            cliPath: cli,
+            messageId: "om_trigger",
+            card: { schema: "2.0", body: { elements: [] } },
+            replyInThread: true,
+          }),
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.ok(error.message.includes("中文错误：权限不足"), error.message);
+          return true;
+        },
+      );
+    } finally {
+      if (prevMode === undefined) delete process.env.FAKE_LARK_MODE;
+      else process.env.FAKE_LARK_MODE = prevMode;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("listChatMembers", () => {

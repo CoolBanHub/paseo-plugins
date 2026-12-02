@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 
 /** Flattened im.message.receive_v1 payload as pre-rendered by lark-cli. */
 export interface LarkMessageEvent {
@@ -188,9 +189,10 @@ export function createEventConsumer<T = LarkMessageEvent>(options: {
     child = proc;
     outputTail = "";
 
+    const stdoutDecoder = new StringDecoder("utf8");
     let stdoutRest = "";
-    proc.stdout?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
+    const pushStdout = (text: string): void => {
+      if (!text) return;
       outputTail = (outputTail + text).slice(-4_096);
       stdoutRest += text;
       let newline = stdoutRest.indexOf("\n");
@@ -200,11 +202,21 @@ export function createEventConsumer<T = LarkMessageEvent>(options: {
         emitEventLine(line);
         newline = stdoutRest.indexOf("\n");
       }
+    };
+    proc.stdout?.on("data", (chunk: Buffer | string) => {
+      pushStdout(typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk));
+    });
+    proc.stdout?.on("end", () => {
+      pushStdout(stdoutDecoder.end());
+      const line = stdoutRest.trim();
+      stdoutRest = "";
+      if (line) emitEventLine(line);
     });
 
+    const stderrDecoder = new StringDecoder("utf8");
     let stderrRest = "";
-    proc.stderr?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
+    const pushStderr = (text: string): void => {
+      if (!text) return;
       outputTail = (outputTail + text).slice(-4_096);
       stderrRest += text;
       let newline = stderrRest.indexOf("\n");
@@ -218,6 +230,20 @@ export function createEventConsumer<T = LarkMessageEvent>(options: {
           log("event consumer ready");
         }
         newline = stderrRest.indexOf("\n");
+      }
+    };
+    proc.stderr?.on("data", (chunk: Buffer | string) => {
+      pushStderr(typeof chunk === "string" ? chunk : stderrDecoder.write(chunk));
+    });
+    proc.stderr?.on("end", () => {
+      pushStderr(stderrDecoder.end());
+      const line = stderrRest.trim();
+      stderrRest = "";
+      if (line.startsWith(READY_MARKER)) {
+        attempt = 0;
+        state = "ready";
+        lastError = null;
+        log("event consumer ready");
       }
     });
 
