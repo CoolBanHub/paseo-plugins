@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
-import { createModelRegistry, normalizeApiKey, normalizeBaseUrl, resolveEndpointApiKey } from "../server/store.ts";
+import { createModelRegistry, normalizeApiKey, normalizeBaseUrl, ownsSessionModel, resolveEndpointApiKey } from "../server/store.ts";
 import { deleteProviderRpc, fetchModelsRpc, providerInputSchema, testModelRpc } from "../shared/contracts.ts";
 import { PROVIDER_PRESETS } from "../shared/presets.ts";
 
@@ -248,6 +248,22 @@ test("unreadable providers.json throws instead of pretending to be empty", async
       chmodSync(restrictedPath, 0o600);
     }
     assert.equal(readFileSync(restrictedPath, "utf8"), original);
+  }
+});
+
+test("a broken providers.json only blocks sessions that picked a menu model", () => {
+  const registry = registryIn();
+  writeFileSync(join(registry.root, "providers.json"), "{ not json");
+  const warn = console.warn;
+  console.warn = () => undefined;
+  try {
+    // A menu model cannot be routed without the store: fail with the repair hint.
+    assert.throws(() => ownsSessionModel(registry, "cm:glm/glm-4.6"), /已损坏/);
+    // Official models need no store entry, so they keep working meanwhile.
+    assert.equal(ownsSessionModel(registry, "claude-sonnet-4-5"), false);
+    assert.equal(ownsSessionModel(registry, undefined), false);
+  } finally {
+    console.warn = warn;
   }
 });
 

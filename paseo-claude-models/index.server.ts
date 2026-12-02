@@ -7,7 +7,7 @@ import { fetchVendorModels } from "./server/fetch-models.ts";
 import { testVendorModel } from "./server/test-model.ts";
 import { claudeSessionEnv, MODEL_SELECTED_ENV, resolveProviderEnv, sessionModels, takeSelectedMarker } from "./server/session.ts";
 import { syncClaudeModels, type ProviderApi } from "./server/sync.ts";
-import { createModelRegistry, resolveEndpointApiKey } from "./server/store.ts";
+import { createModelRegistry, ownsSessionModel, resolveEndpointApiKey } from "./server/store.ts";
 
 /**
  * Assembly: providers are configured through RPC from the settings screen,
@@ -131,7 +131,7 @@ export default function contribute(server: PluginServerContext) {
     if (request.config.internal) return;
     if (request.config.provider !== "claude") return;
     const model = request.config.model;
-    if (typeof model === "string" && registry.isOwnMenuModel(model)) {
+    if (typeof model === "string" && ownsSessionModel(registry, model)) {
       return { ...request, env: { ...request.env, [MODEL_SELECTED_ENV]: model } };
     }
   });
@@ -145,7 +145,7 @@ export default function contribute(server: PluginServerContext) {
     // History replays need no bridge and no key.
     if (request.purpose !== "interactive") return selected ? plain : undefined;
     const model = selected ?? (await readAgentModel(context.paseo, request.agentId));
-    if (typeof model !== "string" || !registry.isOwnMenuModel(model)) {
+    if (typeof model !== "string" || !ownsSessionModel(registry, model)) {
       // Reopened on an official Claude model ends the session's bridge route.
       bridge.release(request.agentId);
       return selected ? plain : undefined;

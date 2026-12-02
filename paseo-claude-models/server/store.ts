@@ -97,6 +97,22 @@ export function resolveEndpointApiKey(
   return stored;
 }
 
+/**
+ * Whether a session's model is served by this registry. A broken
+ * providers.json makes the store throw; only a session that picked one of our
+ * menu models needs the answer, so every other Claude session keeps working
+ * while the file is being repaired.
+ */
+export function ownsSessionModel(registry: Pick<ModelRegistry, "isOwnMenuModel">, model: unknown): boolean {
+  try {
+    return registry.isOwnMenuModel(model);
+  } catch (error) {
+    if (typeof model === "string" && isMenuModel(model)) throw error;
+    console.warn("[claude-models] 无法读取 Provider 配置，按未使用自定义模型继续", error);
+    return false;
+  }
+}
+
 const slugPattern = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 function slugify(label: string): string {
