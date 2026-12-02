@@ -2687,3 +2687,57 @@ test("history replay surfaces compaction, fork and goal-verification markers", a
   assert.ok(notifications.some((item) => /checkpoint-9/.test(item.message)));
   assert.ok(items.some((item) => item.type === "assistant_message" && item.text === "done"));
 });
+
+test("app-server exit clears stale turns so next prompt starts a fresh turn", async (t) => {
+  const f = await fixture(t);
+  await f.open();
+  const sessionId = f.events.find((e) => e.type === "session.persistence").persistence.data.zcodeSessionId;
+  await f.connection.send({
+    type: "session.prompt",
+    sessionId: "paseo-session",
+    requestId: "req-prompt-1",
+    prompt: {
+      clientMessageId: "msg-1",
+      input: { type: "message", content: [{ type: "text", text: "first" }] },
+    },
+  });
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-old" });
+  await flush();
+
+  f.appServerExit();
+  await flush();
+
+  assert.ok(f.events.some((e) => e.type === "session.turn" && e.turnId === "turn-old" && e.state === "failed"));
+  assert.ok(f.events.some((e) => e.type === "session.runtime_failed"));
+
+  // Reopen the session after the crash and send a new prompt.
+  await f.open({}, { version: 1, data: { zcodeSessionId: sessionId } }, "skip");
+  const beforeSecondPrompt = f.events.length;
+  await f.connection.send({
+    type: "session.prompt",
+    sessionId: "paseo-session",
+    requestId: "req-prompt-2",
+    prompt: {
+      clientMessageId: "msg-2",
+      input: { type: "message", content: [{ type: "text", text: "second" }] },
+    },
+  });
+  await flush();
+
+  // The second prompt must NOT be bound to the dead "turn-old".
+  const afterSecondPrompt = f.events.slice(beforeSecondPrompt);
+  assert.equal(
+    afterSecondPrompt.some((e) => e.type === "session.prompt_result" && e.result?.turnId === "turn-old"),
+    false,
+  );
+
+  // When the new app-server starts a new turn, msg-2 binds to it cleanly.
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-new" });
+  await flush();
+  assert.ok(
+    f.events.slice(beforeSecondPrompt).some(
+      (e) => e.type === "session.prompt_result" && e.result?.turnId === "turn-new" && e.clientMessageId === "msg-2",
+    ),
+  );
+});
+

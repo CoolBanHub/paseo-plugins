@@ -1309,6 +1309,7 @@ export function createZcodeProvider(): ProviderRegistration {
               error: { message: `zcode app-server 意外退出${spawnError}，本轮已中止` },
             });
           }
+          state.turns.clear();
           // The background turn has no runtime left to stand for either;
           // leaving it open would keep Paseo showing the agent as running.
           if (state.backgroundTurnId) {
