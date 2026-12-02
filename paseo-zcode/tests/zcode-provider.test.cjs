@@ -2774,4 +2774,20 @@ test("turn.failed preserves streamed reasoning and assistant text in timeline", 
   assert.ok(items.some((item) => item.type === "error"));
 });
 
+test("sessions listing degrades gracefully when task index fails", async (t) => {
+  const f = await fixture(t);
+  await f.open();
+  t.mock.getter(taskIndex.ZcodeTaskIndex.prototype, "available", () => true);
+  t.mock.method(taskIndex.ZcodeTaskIndex.prototype, "hiddenSessionIds", async () => {
+    throw new Error("sqlite locked");
+  });
+
+  await f.listSessions();
+  const sessionsEvent = f.events.find((e) => e.type === "sessions" && e.requestId === "sessions");
+  assert.ok(sessionsEvent, "expected sessions event even when task index fails");
+  assert.ok(sessionsEvent.sessions.length >= 1);
+  assert.ok(f.events.some((e) => e.type === "request.completed" && e.requestId === "sessions"));
+});
+
+
 

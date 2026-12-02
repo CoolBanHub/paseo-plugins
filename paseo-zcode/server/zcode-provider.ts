@@ -3243,7 +3243,14 @@ export function createZcodeProvider(): ProviderRegistration {
             const list = (await client.requestOk("session/list", {})) as {
               sessions?: Array<Record<string, unknown>>;
             };
-            const hidden = taskIndex.available ? await taskIndex.hiddenSessionIds() : new Set<string>();
+            let hidden = new Set<string>();
+            if (taskIndex.available) {
+              try {
+                hidden = await taskIndex.hiddenSessionIds();
+              } catch (error) {
+                log("failed to read ZCode task index; listing sessions without archive filter", error);
+              }
+            }
             // Forked sessions are user-facing conversations too; auxiliary
             // side chats and workflow/subagent children stay out of the picker.
             const importableKinds = new Set(["interactive", "fork"]);
