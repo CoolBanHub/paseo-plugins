@@ -13,7 +13,7 @@
     "shared/"
   ],
   "scripts": {
-    "test": "node --experimental-strip-types --test tests/*.test.mts",
+    "test": "LARK_CLI_PATH=$PWD/tests/fake-lark-cli.sh node --experimental-strip-types --test tests/*.test.mts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

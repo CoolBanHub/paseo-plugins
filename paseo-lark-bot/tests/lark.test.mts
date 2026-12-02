@@ -41,6 +41,14 @@ describe("resolveLarkCli", () => {
     // machine; only demand that none of the fake dirs matched.
     assert.ok(found === null || !found.startsWith("/definitely"));
   });
+
+  it("npm test pins lark-cli to the stub so no suite can reach the real one", () => {
+    // A suite that resolves lark-cli without injecting a fake runner gets the
+    // stub on every machine, instead of whatever the dev box happens to have.
+    const stub = join(process.cwd(), "tests", "fake-lark-cli.sh");
+    assert.equal(process.env.LARK_CLI_PATH, stub);
+    assert.equal(resolveLarkCli(), stub);
+  });
 });
 
 describe("applyAppCredentials", () => {
