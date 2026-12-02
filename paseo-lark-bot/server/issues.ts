@@ -121,6 +121,12 @@ export const ISSUE_TABLE_NAME = "问题与需求";
 const DEFAULT_BASE_NAME = "问题跟踪";
 const OPEN_STATUSES: IssueStatus[] = ["待处理", "处理中", "待验收", "已修复"];
 
+function isTerminalStatus(
+  status: IssueStatus | null | undefined,
+): status is "已修复" | "已发布" | "已关闭" {
+  return status === "已修复" || status === "已发布" || status === "已关闭";
+}
+
 export const ISSUE_FIELD_NAMES = [
   "标题",
   "状态",
@@ -1507,13 +1513,36 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     if (event.sender_type === "bot") return;
     void (async () => {
       const current = await valuesFor(values);
+      const existing = find(event.chat_id, event.thread_id || event.root_id || event.message_id);
       const record =
-        find(event.chat_id, event.thread_id || event.root_id || event.message_id) ??
+        existing ??
         (event.root_id
           ? await ensureFromRootMessage(event, binding, current, event.root_id)
           : await ensureRecord(event, binding, current));
       if (!record) return;
-      if (record.status === "已修复" || record.status === "已发布" || record.status === "已关闭") return;
+      if (isTerminalStatus(record.status)) return;
+      if (existing) {
+        // Local status can lag behind a manual Base edit; verify the
+        // authoritative status before writing so closed/fixed/released items
+        // are never reopened. Fail closed when the read fails.
+        let baseStatus: IssueStatus | null = null;
+        try {
+          baseStatus = await readRecordStatus(current, record);
+        } catch (error) {
+          log("读取 Base 状态失败，跳过更新为处理中", errorDetail(error));
+          return;
+        }
+        if (!baseStatus) {
+          log("未能从 Base 读到问题状态，跳过更新为处理中", record.recordId);
+          return;
+        }
+        if (isTerminalStatus(baseStatus)) {
+          record.status = baseStatus;
+          record.updatedAt = now();
+          scheduleSave();
+          return;
+        }
+      }
       const fields: Record<string, unknown> = {
         状态: ["处理中"],
         最后活跃: formatIssueDateTime(now()),
@@ -1542,11 +1571,23 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
       };
       if (summary) fields["最近进展"] = summary;
       if (input.agentId) fields["Paseo 会话"] = input.agentId;
+      let promoteToWorking = false;
       if (record.status === "待处理") {
-        fields["状态"] = ["处理中"];
-        record.status = "处理中";
+        let baseStatus: IssueStatus | null = null;
+        try {
+          baseStatus = await readRecordStatus(current, record);
+        } catch (error) {
+          log("更新进展前读取 Base 状态失败，跳过状态变更", errorDetail(error));
+        }
+        if (baseStatus === "待处理") {
+          fields["状态"] = ["处理中"];
+          promoteToWorking = true;
+        } else if (baseStatus) {
+          record.status = baseStatus;
+        }
       }
       await updateRecord(current, record, fields);
+      if (promoteToWorking) record.status = "处理中";
       record.updatedAt = now();
       scheduleSave();
     })().catch((error) => log("更新问题进展失败", errorDetail(error)));
@@ -1562,7 +1603,7 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     const current = await valuesFor(input.values);
     const record = find(input.chatId, input.topicKey);
     if (!record) return null;
-    if (record.status === "已修复" || record.status === "已发布" || record.status === "已关闭") {
+    if (isTerminalStatus(record.status)) {
       return null;
     }
     // A manual Base change may be ahead of the local mapping; never regress a
@@ -1574,11 +1615,10 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     } catch (error) {
       log("读取 Base 状态失败，按本地状态继续", errorDetail(error));
     }
-    if (
-      baseStatus === "已修复" ||
-      baseStatus === "已发布" ||
-      baseStatus === "已关闭"
-    ) {
+    if (isTerminalStatus(baseStatus)) {
+      record.status = baseStatus;
+      record.updatedAt = now();
+      scheduleSave();
       return null;
     }
     const summary = clip(input.summary ?? "", 500) || "已处理完成，等待验收";

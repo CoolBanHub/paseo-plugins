@@ -413,12 +413,22 @@ describe("issue tracker", () => {
   it("moves a 待验收 record back to 处理中 when the topic is asked again", async () => {
     const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
     try {
+      let remoteStatus = "待处理";
       const fake = fakeRun((args) => {
         if (args.includes("+record-list")) {
           return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
         }
         if (args.includes("+record-batch-create")) {
           return { ok: true, data: { record_id_list: ["rec_1"] } };
+        }
+        if (args.includes("+record-get")) {
+          return { ok: true, data: { fields: ["状态"], data: [[remoteStatus]], record_id_list: ["rec_1"] } };
+        }
+        if (args.includes("+record-batch-update")) {
+          const raw = args[args.indexOf("--json") + 1] ?? "{}";
+          const parsed = JSON.parse(raw) as { update_records?: Record<string, { 状态?: string[] }> };
+          const next = Object.values(parsed.update_records ?? {})[0]?.状态?.[0];
+          if (next) remoteStatus = next;
         }
         return { ok: true, data: {} };
       });
@@ -468,6 +478,166 @@ describe("issue tracker", () => {
       await tracker.close("rec_1", USER, "重复问题", values());
       tracker.markWorking(rootEvent(), binding(), values());
       await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(tracker.recordForTopic(CHAT, THREAD)?.status, "已关闭");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not reopen a record closed manually in the Base when local status is 待处理", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const fake = fakeRun((args) => {
+        if (args.includes("+record-list")) {
+          return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+        }
+        if (args.includes("+record-batch-create")) {
+          return { ok: true, data: { record_id_list: ["rec_1"] } };
+        }
+        if (args.includes("+record-get")) {
+          return { ok: true, data: { fields: ["状态"], data: [["已关闭"]], record_id_list: ["rec_1"] } };
+        }
+        return { ok: true, data: {} };
+      });
+      const current = values({ larkCliPath: process.execPath });
+      const tracker = createIssueTracker({
+        readValues: async () => current,
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run: fake.run,
+      });
+      tracker.observe(rootEvent(), binding(), current);
+      await waitFor(() => tracker.recordForTopic(CHAT, THREAD) !== null);
+      assert.equal(tracker.recordForTopic(CHAT, THREAD)?.status, "待处理");
+
+      tracker.markWorking(rootEvent(), binding(), current);
+      await waitFor(() => fake.calls.some((args) => args.includes("+record-get")));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(
+        fake.calls.some((args) => args.includes("+record-batch-update")),
+        false,
+        "must not write 处理中 back to a Base-closed record",
+      );
+      assert.equal(tracker.recordForTopic(CHAT, THREAD)?.status, "已关闭");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not reopen a record marked 已修复 or 已发布 in the Base", async () => {
+    for (const remoteStatus of ["已修复", "已发布"] as const) {
+      const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+      try {
+        const fake = fakeRun((args) => {
+          if (args.includes("+record-list")) {
+            return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+          }
+          if (args.includes("+record-batch-create")) {
+            return { ok: true, data: { record_id_list: ["rec_1"] } };
+          }
+          if (args.includes("+record-get")) {
+            return { ok: true, data: { fields: ["状态"], data: [[remoteStatus]], record_id_list: ["rec_1"] } };
+          }
+          return { ok: true, data: {} };
+        });
+        const current = values({ larkCliPath: process.execPath });
+        const tracker = createIssueTracker({
+          readValues: async () => current,
+          storePath: join(dir, "records.json"),
+          baseStorePath: join(dir, "base.json"),
+          run: fake.run,
+        });
+        tracker.observe(rootEvent(), binding(), current);
+        await waitFor(() => tracker.recordForTopic(CHAT, THREAD) !== null);
+
+        tracker.markWorking(rootEvent(), binding(), current);
+        await waitFor(() => fake.calls.some((args) => args.includes("+record-get")));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.equal(
+          fake.calls.some((args) => args.includes("+record-batch-update")),
+          false,
+          `must not overwrite Base status ${remoteStatus}`,
+        );
+        assert.equal(tracker.recordForTopic(CHAT, THREAD)?.status, remoteStatus);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("skips markWorking status write when reading the Base status fails", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const logs: string[] = [];
+      const fake = fakeRun((args) => {
+        if (args.includes("+record-list")) {
+          return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+        }
+        if (args.includes("+record-batch-create")) {
+          return { ok: true, data: { record_id_list: ["rec_1"] } };
+        }
+        if (args.includes("+record-get")) {
+          throw new Error("network timeout");
+        }
+        return { ok: true, data: {} };
+      });
+      const current = values({ larkCliPath: process.execPath });
+      const tracker = createIssueTracker({
+        readValues: async () => current,
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run: fake.run,
+        log: (message) => logs.push(message),
+      });
+      tracker.observe(rootEvent(), binding(), current);
+      await waitFor(() => tracker.recordForTopic(CHAT, THREAD) !== null);
+
+      tracker.markWorking(rootEvent(), binding(), current);
+      await waitFor(() => fake.calls.some((args) => args.includes("+record-get")));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(fake.calls.some((args) => args.includes("+record-batch-update")), false);
+      assert.equal(tracker.recordForTopic(CHAT, THREAD)?.status, "待处理");
+      assert.ok(logs.some((entry) => entry.includes("读取 Base 状态失败")));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not reopen a Base-closed record from updateProgress", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const fake = fakeRun((args) => {
+        if (args.includes("+record-list")) {
+          return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+        }
+        if (args.includes("+record-batch-create")) {
+          return { ok: true, data: { record_id_list: ["rec_1"] } };
+        }
+        if (args.includes("+record-get")) {
+          return { ok: true, data: { fields: ["状态"], data: [["已关闭"]], record_id_list: ["rec_1"] } };
+        }
+        return { ok: true, data: {} };
+      });
+      const current = values({ larkCliPath: process.execPath });
+      const tracker = createIssueTracker({
+        readValues: async () => current,
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run: fake.run,
+      });
+      tracker.observe(rootEvent(), binding(), current);
+      await waitFor(() => tracker.recordForTopic(CHAT, THREAD) !== null);
+
+      tracker.updateProgress({
+        chatId: CHAT,
+        topicKey: THREAD,
+        summary: "补充了一段说明",
+        values: current,
+      });
+      await waitFor(() => updates(fake.calls).length > 0);
+      const patched = updates(fake.calls)[0]!;
+      assert.equal(patched["状态"], undefined);
+      assert.equal(patched["最近进展"], "补充了一段说明");
       assert.equal(tracker.recordForTopic(CHAT, THREAD)?.status, "已关闭");
     } finally {
       await rm(dir, { recursive: true, force: true });
