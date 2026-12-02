@@ -1,12 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ClientSideConnection } from "@agentclientprotocol/sdk";
-import { createDshConnector } from "../server/dsh-acp.ts";
+import { createDshConnector, revertFilesFromReceiptLog } from "../server/dsh-acp.ts";
 import {
   DEFAULT_PERMISSION_OPTIONS,
   PERMISSION_LABELS,
@@ -784,4 +785,116 @@ ${"          - id: deepseek-v4.1-flash\n".repeat(24)}`);
   }
   assert.ok(replacements > 0, `the overlay was never replaced while it was being read: ${stderr}`);
   assert.deepEqual([...observed], [expected]);
+});
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+test("revertFilesFromReceiptLog retires consumed receipts so repeated reverts succeed", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-revert-repeat-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const logPath = join(dir, "session.jsonl");
+  const fileA = join(dir, "a.txt");
+
+  // First edit and revert.
+  writeFileSync(fileA, "v1");
+  appendFileSync(logPath, `${JSON.stringify({
+    sessionId: "s1",
+    path: fileA,
+    beforeB64: Buffer.from("v0").toString("base64"),
+    afterDigest: sha256("v1"),
+    seq: 1,
+  })}\n`);
+  const first = revertFilesFromReceiptLog(logPath, undefined, undefined);
+  assert.deepEqual(first.undone, [fileA]);
+  assert.deepEqual(first.skipped, []);
+  assert.equal(readFileSync(fileA, "utf8"), "v0");
+  assert.equal(readFileSync(logPath, "utf8"), "");
+
+  // Second edit on the same file and second revert.
+  writeFileSync(fileA, "v2");
+  appendFileSync(logPath, `${JSON.stringify({
+    sessionId: "s1",
+    path: fileA,
+    beforeB64: Buffer.from("v0").toString("base64"),
+    afterDigest: sha256("v2"),
+    seq: 2,
+  })}\n`);
+  const second = revertFilesFromReceiptLog(logPath, undefined, undefined);
+  assert.deepEqual(second.undone, [fileA]);
+  assert.deepEqual(second.skipped, []);
+  assert.equal(readFileSync(fileA, "utf8"), "v0");
+
+  // Two stacked edits reverted one step at a time with count=1.
+  writeFileSync(fileA, "v3");
+  appendFileSync(logPath, `${JSON.stringify({
+    sessionId: "s1",
+    path: fileA,
+    beforeB64: Buffer.from("v0").toString("base64"),
+    afterDigest: sha256("v3"),
+    seq: 3,
+  })}\n`);
+  writeFileSync(fileA, "v4");
+  appendFileSync(logPath, `${JSON.stringify({
+    sessionId: "s1",
+    path: fileA,
+    beforeB64: Buffer.from("v3").toString("base64"),
+    afterDigest: sha256("v4"),
+    seq: 4,
+  })}\n`);
+  const step1 = revertFilesFromReceiptLog(logPath, undefined, 1);
+  assert.deepEqual(step1.undone, [fileA]);
+  assert.equal(readFileSync(fileA, "utf8"), "v3");
+  const step2 = revertFilesFromReceiptLog(logPath, undefined, 1);
+  assert.deepEqual(step2.undone, [fileA]);
+  assert.equal(readFileSync(fileA, "utf8"), "v0");
+});
+
+test("revertFilesFromReceiptLog isolates broken chains per path in multi-file sessions", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-revert-multi-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const logPath = join(dir, "session.jsonl");
+  const fileA = join(dir, "a.txt");
+  const fileB = join(dir, "b.txt");
+
+  // fileA edited twice, fileB edited once in between.
+  appendFileSync(logPath, `${JSON.stringify({
+    sessionId: "s2",
+    path: fileA,
+    beforeB64: Buffer.from("a0").toString("base64"),
+    afterDigest: sha256("a1"),
+    seq: 1,
+  })}\n`);
+  appendFileSync(logPath, `${JSON.stringify({
+    sessionId: "s2",
+    path: fileB,
+    beforeB64: Buffer.from("b0").toString("base64"),
+    afterDigest: sha256("b1"),
+    seq: 2,
+  })}\n`);
+  appendFileSync(logPath, `${JSON.stringify({
+    sessionId: "s2",
+    path: fileA,
+    beforeB64: Buffer.from("a1").toString("base64"),
+    afterDigest: sha256("a2"),
+    seq: 3,
+  })}\n`);
+
+  // User externally modified fileA, while fileB is untouched.
+  writeFileSync(fileA, "a-manual");
+  writeFileSync(fileB, "b1");
+
+  const result = revertFilesFromReceiptLog(logPath, undefined, undefined);
+  assert.deepEqual(result.undone, [fileB]);
+  assert.equal(result.skipped.length, 2);
+  assert.match(result.skipped[0], /内容已变化，未回滚/);
+  assert.match(result.skipped[1], /前置文件已变化，链条中断/);
+  assert.equal(readFileSync(fileA, "utf8"), "a-manual");
+  assert.equal(readFileSync(fileB, "utf8"), "b0");
+
+  // Only fileB's receipt was retired; fileA's unconsumed receipts remain.
+  const remaining = readFileSync(logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(remaining.length, 2);
+  assert.ok(remaining.every((r: { path: string }) => r.path === fileA));
 });

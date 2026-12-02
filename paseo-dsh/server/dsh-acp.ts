@@ -2422,16 +2422,6 @@ export function createDshConnector(
     // bridge; file revert restores byte snapshots the bridge checkpointed.
     // Both are reachable from the /rewind and /revert-files slash commands.
 
-    interface FileReceipt {
-      sessionId?: string;
-      path?: string;
-      absentBefore?: boolean;
-      beforeB64?: string;
-      afterDigest?: string;
-      seq?: number;
-      time?: number;
-    }
-
     const receiptTail = new SidecarTail(receiptFile);
     const receiptLogPath = (sessionId: string): string => join(persistentReceiptDir, `${sessionId}.jsonl`);
 
@@ -2451,91 +2441,12 @@ export function createDshConnector(
       });
     };
 
-    function loadReceipts(sessionId: string): FileReceipt[] {
-      const receipts: FileReceipt[] = [];
-      try {
-        const text = readFileSync(receiptLogPath(sessionId), "utf8");
-        for (const line of text.split("\n")) {
-          if (!line.trim()) continue;
-          try {
-            const parsed = JSON.parse(line) as FileReceipt;
-            if (parsed && typeof parsed === "object") receipts.push(parsed);
-          } catch {
-            // A partially written trailing line is ignored.
-          }
-        }
-      } catch {
-        // No receipts yet for this session.
-      }
-      return receipts;
-    }
-
-    /**
-     * Undo checkpointed write/edit calls newest-first. A digest mismatch
-     * stops the chain: reverting below an externally edited file could
-     * clobber user work, so the remaining receipts are reported skipped.
-     */
     function revertFilesFor(
       sessionId: string,
       afterSeq: number | undefined,
       count: number | undefined,
     ): { undone: string[]; skipped: string[] } {
-      const eligible = loadReceipts(sessionId).filter((receipt) =>
-        typeof receipt.path === "string" &&
-        receipt.path.startsWith("/") &&
-        (afterSeq === undefined || typeof receipt.seq !== "number" || receipt.seq > afterSeq));
-      const targets = count !== undefined ? eligible.slice(-Math.max(1, count)) : eligible;
-      const undone: string[] = [];
-      const skipped: string[] = [];
-      let chainBroken = false;
-      for (const receipt of [...targets].reverse()) {
-        const path = receipt.path as string;
-        if (chainBroken) {
-          skipped.push(`${path}（前置文件已变化，链条中断）`);
-          continue;
-        }
-        try {
-          const current = existsSync(path)
-            ? createHash("sha256").update(readFileSync(path)).digest("hex")
-            : undefined;
-          if (receipt.afterDigest !== undefined && current !== receipt.afterDigest) {
-            chainBroken = true;
-            skipped.push(`${path}（内容已变化，未回滚）`);
-            continue;
-          }
-          if (receipt.absentBefore === true) {
-            if (current === undefined) {
-              skipped.push(`${path}（已不存在）`);
-              continue;
-            }
-            const backup = `${path}.dsh-backup-${Date.now().toString(36)}`;
-            renameSync(path, backup);
-            undone.push(`${path}（移至 ${backup}）`);
-            continue;
-          }
-          if (typeof receipt.beforeB64 !== "string") {
-            skipped.push(`${path}（无快照）`);
-            continue;
-          }
-          const staged = `${path}.dsh-restore-${randomUUID()}`;
-          writeFileSync(staged, Buffer.from(receipt.beforeB64, "base64"), { mode: 0o600 });
-          let backup: string | undefined;
-          if (current !== undefined) {
-            backup = `${path}.dsh-backup-${Date.now().toString(36)}`;
-            renameSync(path, backup);
-          }
-          try {
-            renameSync(staged, path);
-          } catch (error) {
-            if (backup) renameSync(backup, path);
-            throw error;
-          }
-          undone.push(path);
-        } catch (error) {
-          skipped.push(`${path}（${error instanceof Error ? error.message : String(error)}）`);
-        }
-      }
-      return { undone, skipped };
+      return revertFilesFromReceiptLog(receiptLogPath(sessionId), afterSeq, count);
     }
 
     /** Ask the in-dsh bridge to append one rewind marker; see performRewind. */
@@ -2649,4 +2560,120 @@ export function createDshConnector(
 
     return { writable: toAgent, readable: fromAgent };
   };
+}
+
+export interface FileReceipt {
+  sessionId?: string;
+  path?: string;
+  absentBefore?: boolean;
+  beforeB64?: string;
+  afterDigest?: string;
+  seq?: number;
+  time?: number;
+}
+
+function loadReceiptsFromLog(logPath: string): FileReceipt[] {
+  const receipts: FileReceipt[] = [];
+  try {
+    const text = readFileSync(logPath, "utf8");
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as FileReceipt;
+        if (parsed && typeof parsed === "object") receipts.push(parsed);
+      } catch {
+        // A partially written trailing line is ignored.
+      }
+    }
+  } catch {
+    // No receipts yet for this session.
+  }
+  return receipts;
+}
+
+/**
+ * Undo checkpointed write/edit calls newest-first and retire consumed
+ * receipts from the log atomically. A digest mismatch or I/O failure breaks
+ * the chain for that path alone so externally edited files are never
+ * clobbered without blocking unrelated files.
+ */
+export function revertFilesFromReceiptLog(
+  logPath: string,
+  afterSeq: number | undefined,
+  count: number | undefined,
+): { undone: string[]; skipped: string[] } {
+  const allReceipts = loadReceiptsFromLog(logPath);
+  const eligible = allReceipts
+    .map((receipt, index) => ({ receipt, index }))
+    .filter(({ receipt }) =>
+      typeof receipt.path === "string" &&
+      receipt.path.startsWith("/") &&
+      (afterSeq === undefined || typeof receipt.seq !== "number" || receipt.seq > afterSeq));
+  const targets = count !== undefined ? eligible.slice(-Math.max(1, count)) : eligible;
+  const undone: string[] = [];
+  const skipped: string[] = [];
+  const brokenPaths = new Set<string>();
+  const consumed = new Set<number>();
+
+  try {
+    for (const { receipt, index } of [...targets].reverse()) {
+      const path = receipt.path as string;
+      if (brokenPaths.has(path)) {
+        skipped.push(`${path}（前置文件已变化，链条中断）`);
+        continue;
+      }
+      try {
+        const current = existsSync(path)
+          ? createHash("sha256").update(readFileSync(path)).digest("hex")
+          : undefined;
+        if (receipt.afterDigest !== undefined && current !== receipt.afterDigest) {
+          brokenPaths.add(path);
+          skipped.push(`${path}（内容已变化，未回滚）`);
+          continue;
+        }
+        if (receipt.absentBefore === true) {
+          if (current === undefined) {
+            skipped.push(`${path}（已不存在）`);
+            continue;
+          }
+          const backup = `${path}.dsh-backup-${Date.now().toString(36)}`;
+          renameSync(path, backup);
+          consumed.add(index);
+          undone.push(`${path}（移至 ${backup}）`);
+          continue;
+        }
+        if (typeof receipt.beforeB64 !== "string") {
+          skipped.push(`${path}（无快照）`);
+          continue;
+        }
+        const staged = `${path}.dsh-restore-${randomUUID()}`;
+        writeFileSync(staged, Buffer.from(receipt.beforeB64, "base64"), { mode: 0o600 });
+        let backup: string | undefined;
+        if (current !== undefined) {
+          backup = `${path}.dsh-backup-${Date.now().toString(36)}`;
+          renameSync(path, backup);
+        }
+        try {
+          renameSync(staged, path);
+        } catch (error) {
+          if (backup) renameSync(backup, path);
+          throw error;
+        }
+        consumed.add(index);
+        undone.push(path);
+      } catch (error) {
+        brokenPaths.add(path);
+        skipped.push(`${path}（${error instanceof Error ? error.message : String(error)}）`);
+      }
+    }
+  } finally {
+    if (consumed.size > 0) {
+      const remaining = allReceipts.filter((_, index) => !consumed.has(index));
+      const content = remaining.length > 0
+        ? `${remaining.map((receipt) => JSON.stringify(receipt)).join("\n")}\n`
+        : "";
+      writeFileAtomic(logPath, content, { mode: 0o600 });
+    }
+  }
+  return { undone, skipped };
 }
