@@ -3627,6 +3627,44 @@ describe("issue action buttons", () => {
     assert.match(h.replies.at(-1)?.text ?? "", /当前状态是「待验收」/u);
   });
 
+  it("refuses a click when the Base status cannot be read, without keeping the cooldown", async () => {
+    const record = issueActionRecord();
+    const { tracker } = actionTracker(record);
+    const statusFor = tracker as unknown as { statusFor: () => Promise<IssueRecord["status"] | null> };
+    statusFor.statusFor = async () => null;
+    const h = makeHarness(actionValues(), { issueTracker: tracker });
+    const payload = runPayload(record);
+    h.dispatch.handleCardAction(
+      cardAction({ operator_id: "ou_boss", action_value: payload, message_id: "om_card_1" }),
+    );
+    await flush();
+
+    assert.equal(h.created.length, 0, "an unreadable Base status must not trigger the action");
+    assert.match(h.replies.at(-1)?.text ?? "", /读取跟踪表状态失败/u);
+
+    // The refused click must not occupy the cooldown slot: a retry is checked again.
+    statusFor.statusFor = async () => "已修复";
+    h.dispatch.handleCardAction(
+      cardAction({ operator_id: "ou_boss", action_value: payload, message_id: "om_card_2" }),
+    );
+    await flush();
+    assert.equal(h.created.length, 1, "a retry once the Base is readable again must run");
+  });
+
+  it("does not re-send an action card when the Base status cannot be read", async () => {
+    const record = issueActionRecord();
+    const { tracker } = actionTracker(record);
+    (tracker as unknown as { statusFor: () => Promise<null> }).statusFor = async () => null;
+    const h = makeHarness(actionValues(), { issueTracker: tracker });
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_cmd_card", content: "@_user_1 /issue card" }),
+    );
+    await flush();
+
+    assert.equal(h.cards.length, 0);
+    assert.match(h.replies.at(-1)?.text ?? "", /读取跟踪表状态失败/u);
+  });
+
   it("swallows a second click inside the cooldown window", async () => {
     const record = issueActionRecord();
     const { tracker } = actionTracker(record);

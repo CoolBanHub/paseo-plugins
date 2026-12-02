@@ -1651,9 +1651,8 @@ export function createDispatcher(options: DispatcherOptions) {
             card: async () => {
               const current = options.issueTracker!.recordForTopic(event.chat_id, topicKey);
               if (!current) return "本话题还没有登记到问题跟踪表。";
-              const status =
-                (await options.issueTracker!.statusFor(current.recordId, values)) ??
-                current.status;
+              const status = await options.issueTracker!.statusFor(current.recordId, values);
+              if (status === null) return "读取跟踪表状态失败，请稍后重试。";
               if (!binding.issueActions.some((action) => action.from.includes(status))) {
                 return `当前状态是「${status}」，没有可用的动作按钮。`;
               }
@@ -2737,7 +2736,20 @@ export function createDispatcher(options: DispatcherOptions) {
       if (!oldest) break;
       issueActionRuns.delete(oldest);
     }
-    const status = (await tracker.statusFor(record.recordId, values)) ?? record.status;
+    // Fail closed: a configured action never runs on a possibly stale local
+    // status when the Base cannot be read.
+    const status = await tracker.statusFor(record.recordId, values);
+    if (status === null) {
+      issueActionRuns.delete(runKey);
+      await send(
+        cliPath,
+        event.message_id,
+        `读取跟踪表状态失败，暂不能执行「${configured.label}」，请稍后重试。`,
+        values,
+        "text",
+      );
+      return;
+    }
     if (!configured.from.includes(status)) {
       issueActionRuns.delete(runKey);
       await send(
