@@ -362,7 +362,7 @@ export const gitCommitCreateRpc = defineRpc({
   name: "git.commit.create",
   input: repoInput.extend({
     message: z.string().min(1).max(20000),
-    /** Checked files only (IDEA-style commit scope); empty commits the index as-is. */
+    /** Checked files only (IDEA-style commit scope); empty is only allowed with amend to reword HEAD. */
     paths: z.array(repoPathInput).max(500).default([]),
     amend: z.boolean().default(false),
   }),

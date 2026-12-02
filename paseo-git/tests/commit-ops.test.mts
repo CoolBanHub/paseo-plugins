@@ -144,6 +144,22 @@ test("gitCommitCreate 空提交信息被拒绝", async () => {
   });
 });
 
+test("gitCommitCreate 未勾选任何文件时拒绝提交，不提交暂存区", async () => {
+  await withFixtureRepo(async (repo) => {
+    const headBefore = (await git(repo.root, "rev-parse", "HEAD")).trim();
+    const result = await gitCommitCreate(testRun, repo.root, "不应提交暂存区", [], false);
+    assert.equal(result.ok, false);
+    assert.match(result.error ?? "", /勾选/);
+    const headAfter = (await git(repo.root, "rev-parse", "HEAD")).trim();
+    assert.equal(headAfter, headBefore, "HEAD 不得前进");
+    const changes = await gitChanges(testRun, repo.root);
+    assert.ok(
+      changes.entries.some((entry) => entry.path === "hello.txt" && entry.staged),
+      "原暂存区的 hello.txt 保持不变",
+    );
+  });
+});
+
 test("gitCommitCreate amend 修正上一提交", async () => {
   await withFixtureRepo(async (repo) => {
     const first = await gitCommitCreate(testRun, repo.root, "提交未跟踪", ["untracked.log"], false);
@@ -152,6 +168,8 @@ test("gitCommitCreate amend 修正上一提交", async () => {
     assert.equal(amend.ok, true, amend.error ?? "");
     const subject = await git(repo.root, "log", "-1", "--format=%s");
     assert.equal(subject.trim(), "提交未跟踪（修正）");
+    const files = (await git(repo.root, "show", "--name-only", "--format=", "HEAD")).trim().split("\n");
+    assert.deepEqual(files, ["untracked.log"], "amend 空勾选只改提交信息，不带入未勾选的暂存文件");
   });
 });
 

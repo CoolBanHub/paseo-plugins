@@ -1186,6 +1186,7 @@ export async function gitCommitCreate(
   const failed = (error: string): CommitCreateResult => ({ ok: false, error, message: null, shortHash: null });
   const note = message.trim();
   if (note.length === 0) return failed("提交信息不能为空");
+  if (!amend && paths.length === 0) return failed("请至少勾选一个要提交的文件");
   if (!validPaths(paths)) return failed("无效的文件路径");
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
@@ -1194,8 +1195,8 @@ export async function gitCommitCreate(
 
   try {
     if (paths.length === 0) {
-      // No scope given: commit the index as-is.
-      await runChecked(run, ["commit", ...(amend ? ["--amend"] : []), "-m", note.slice(0, 20000)], root, 60_000);
+      // amend with no checked files: reword HEAD without pulling unrelated staged changes.
+      await runChecked(run, commitArgs, root, 60_000);
     } else {
       try {
         await runChecked(run, ["add", "--", ...paths], root, 30_000);

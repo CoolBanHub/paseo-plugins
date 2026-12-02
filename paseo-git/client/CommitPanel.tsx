@@ -235,6 +235,10 @@ export function CommitPanel({
   const doCommit = useCallback(
     async (andPush: boolean) => {
       if (!repoPath) return;
+      if (!amend && checkedPaths.length === 0) {
+        toast.error("请至少勾选一个要提交的文件");
+        return;
+      }
       const note = message.trim() || (amend ? (recentMessages[0] ?? "") : "");
       if (note.length === 0) {
         toast.error("请填写提交信息");
@@ -626,7 +630,7 @@ export function CommitPanel({
             theme={theme}
             label={amend ? "修正提交" : "提交"}
             icon="Check"
-            disabled={busy !== null}
+            disabled={busy !== null || (!amend && checkedPaths.length === 0)}
             onPress={() => void doCommit(false)}
           />
           <CommitButton
@@ -634,7 +638,7 @@ export function CommitPanel({
             label="提交并推送"
             icon="CloudUpload"
             ghost
-            disabled={busy !== null}
+            disabled={busy !== null || (!amend && checkedPaths.length === 0)}
             onPress={() => void doCommit(true)}
           />
         </View>
