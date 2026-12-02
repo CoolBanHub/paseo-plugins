@@ -532,12 +532,22 @@ export function CommitPanel({
             accessibilityRole="button"
             accessibilityLabel="修正上一提交（amend）"
             onPress={() => {
-              setAmend((value) => {
-                if (!value && message.trim().length === 0 && recentMessages[0]) {
+              const next = !amend;
+              setAmend(next);
+              if (next && message.trim().length === 0) {
+                if (recentMessages[0]) {
                   setMessage(recentMessages[0]);
+                } else if (repoPath) {
+                  recentRpc({ repoPath })
+                    .then((result) => {
+                      if (result.ok && result.messages[0]) {
+                        setRecentMessages(result.messages);
+                        setMessage((cur) => (cur.trim().length === 0 ? result.messages[0]! : cur));
+                      }
+                    })
+                    .catch(() => undefined);
                 }
-                return !value;
-              });
+              }
             }}
             style={({ hovered }) => ({
               flexDirection: "row",
@@ -636,7 +646,7 @@ export function CommitPanel({
         title="最近提交信息"
         items={recentMessages.slice(0, 10).map((text, index) => ({
           key: `msg-${index}`,
-          label: text,
+          label: text.split("\n")[0] ?? text,
           icon: "MessageSquareText",
           onPress: () => setMessage(text),
         }))}

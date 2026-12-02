@@ -3,6 +3,7 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+  cleanCommitMessage,
   gitBranchRename,
   gitBranches,
   gitChanges,
@@ -151,6 +152,46 @@ test("gitCommitCreate amend 修正上一提交", async () => {
     assert.equal(amend.ok, true, amend.error ?? "");
     const subject = await git(repo.root, "log", "-1", "--format=%s");
     assert.equal(subject.trim(), "提交未跟踪（修正）");
+  });
+});
+
+test("cleanCommitMessage 去除尾部注释与多余换行并保留正文和 trailer", () => {
+  assert.equal(cleanCommitMessage("重命名 src/main.ts\n"), "重命名 src/main.ts");
+  assert.equal(
+    cleanCommitMessage("\r\nfeat: demo\r\n\r\n正文第一行\r\n# 正文里的标题\r\n\r\nCo-authored-by: Alice <a@example.com>\r\n# 尾部注释\r\n\r\n"),
+    "feat: demo\n\n正文第一行\n# 正文里的标题\n\nCo-authored-by: Alice <a@example.com>",
+  );
+  assert.equal(cleanCommitMessage("#123 修复问题\n\n"), "#123 修复问题");
+});
+
+test("gitRecentMessages 返回完整提交信息，amend 保留正文与 trailer", async () => {
+  await withFixtureRepo(async (repo) => {
+    const full = [
+      "feat: 增加登录校验",
+      "",
+      "补充空密码边界判断。",
+      "",
+      "Co-authored-by: Alice <alice@example.com>",
+    ].join("\n");
+    const created = await gitCommitCreate(testRun, repo.root, full, ["untracked.log"], false);
+    assert.equal(created.ok, true, created.error ?? "");
+
+    const recent = await gitRecentMessages(testRun, repo.root);
+    assert.equal(recent.ok, true);
+    assert.equal(recent.messages[0], full, "最近提交信息应保留完整正文与 trailer");
+    assert.ok(
+      recent.messages.includes("初始提交\n\n第一行的说明\n第二行"),
+      "历史多行提交的正文也被完整返回",
+    );
+
+    // 模拟用户在 amend 预填基础上仅修改首行标题，正文与 trailer 原样保留
+    const edited = recent.messages[0]!.replace("feat: 增加登录校验", "feat: 完善登录校验");
+    const amended = await gitCommitCreate(testRun, repo.root, edited, [], true);
+    assert.equal(amended.ok, true, amended.error ?? "");
+    const saved = cleanCommitMessage(await git(repo.root, "log", "-1", "--format=%B"));
+    assert.equal(saved, edited);
+    assert.match(saved, /补充空密码边界判断。/);
+    assert.match(saved, /Co-authored-by: Alice <alice@example\.com>/);
   });
 });
 

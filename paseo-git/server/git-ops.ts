@@ -1216,13 +1216,33 @@ export async function gitCommitCreate(
   }
 }
 
+/**
+ * Normalize a raw commit message (`%B`): unify line endings, drop leading
+ * blank lines, and strip trailing blank lines plus trailing `#` comment lines
+ * while keeping `#` lines inside the body (or a `#`-prefixed subject).
+ */
+export function cleanCommitMessage(raw: string): string {
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  while (lines.length > 0 && lines[0]!.trim().length === 0) lines.shift();
+  while (lines.length > 0 && lines[lines.length - 1]!.trim().length === 0) lines.pop();
+  let end = lines.length;
+  while (end > 0 && (lines[end - 1]!.trim().length === 0 || lines[end - 1]!.startsWith("#"))) {
+    end -= 1;
+  }
+  const kept = end > 0 ? lines.slice(0, end) : lines;
+  return kept.join("\n").trimEnd();
+}
+
 export async function gitRecentMessages(run: GitRun, cwd: string): Promise<RecentMessagesResult> {
   const failed = (error: string): RecentMessagesResult => ({ ok: false, error, messages: [] });
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
   try {
-    const body = await runChecked(run, ["log", "-20", "--format=%s"], rootInfo.root);
-    const messages = body.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+    const body = await runChecked(run, ["log", "-20", `--format=%B${RS}`], rootInfo.root);
+    const messages = body
+      .split(RS)
+      .map((record) => cleanCommitMessage(record))
+      .filter((msg) => msg.length > 0);
     return { ok: true, error: null, messages };
   } catch (err) {
     return failed(err instanceof Error ? err.message : String(err));
