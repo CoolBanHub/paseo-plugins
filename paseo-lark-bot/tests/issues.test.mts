@@ -291,6 +291,92 @@ describe("issue tracker", () => {
     }
   });
 
+  it("deduplicates concurrent ensureFromRootMessage registrations into one Base record", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      let createCount = 0;
+      let readRootCount = 0;
+      const calls: string[][] = [];
+      const current = values({ larkCliPath: process.execPath });
+      const tracker = createIssueTracker({
+        readValues: async () => current,
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run: async (_cliPath, args) => {
+          calls.push(args);
+          if (args.includes("+record-list")) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+          }
+          if (args.includes("+record-batch-create")) {
+            createCount += 1;
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            return { ok: true, data: { record_id_list: [`rec_${createCount}`] } };
+          }
+          return { ok: true, data: {} };
+        },
+        readRoot: async () => {
+          readRootCount += 1;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          return { text: "登录后偶发闪退", senderOpenId: USER, senderName: "测试", messageType: "text" };
+        },
+      });
+
+      const [first, second] = await Promise.all([
+        tracker.registerTopic(replyEvent({ message_id: "om_reply_a" }), binding(), current),
+        tracker.registerTopic(replyEvent({ message_id: "om_reply_b" }), binding(), current),
+      ]);
+      assert.equal(createCount, 1, "concurrent root registrations must create only one Base record");
+      assert.equal(readRootCount, 1, "in-flight merge should avoid duplicate root fetches");
+      assert.equal(first?.recordId, "rec_1");
+      assert.equal(second?.recordId, "rec_1");
+      assert.equal(calls.filter((args) => args.includes("+record-batch-create")).length, 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not create two records when a follow-up reply arrives while root registration is in flight", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      let createCount = 0;
+      const current = values({ larkCliPath: process.execPath });
+      const tracker = createIssueTracker({
+        readValues: async () => current,
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        classify: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 35));
+          return { track: true, type: "问题", reason: "线上闪退" };
+        },
+        run: async (_cliPath, args) => {
+          if (args.includes("+record-list")) {
+            return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+          }
+          if (args.includes("+record-batch-create")) {
+            createCount += 1;
+            return { ok: true, data: { record_id_list: [`rec_${createCount}`] } };
+          }
+          return { ok: true, data: {} };
+        },
+        readRoot: async () => ({
+          text: "登录后偶发闪退",
+          senderOpenId: USER,
+          senderName: "测试",
+          messageType: "text",
+        }),
+      });
+
+      tracker.observe(rootEvent(), binding(), current);
+      tracker.observe(replyEvent(), binding(), current);
+      await waitFor(() => tracker.recordForTopic(CHAT, THREAD) !== null);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(createCount, 1, "root + immediate follow-up must create only one Base record");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("accepts from the Base status even when the local mapping is stale", async () => {
     const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
     try {

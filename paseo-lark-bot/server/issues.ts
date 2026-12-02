@@ -509,7 +509,8 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
   const byThread = new Map<string, IssueRecord>();
   const byRoot = new Map<string, IssueRecord>();
   const byRecord = new Map<string, IssueRecord>();
-  const creating = new Set<string>();
+  /** In-flight topic registrations keyed by chatId:rootMessageId and chatId:threadId. */
+  const creating = new Map<string, Promise<IssueRecord | null>>();
   const lastActivityWrite = new Map<string, number>();
   const backfilledChats = new Set<string>();
   const backfillInFlight = new Set<string>();
@@ -832,66 +833,104 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     return { skip: false, type: classification.type ?? undefined };
   }
 
+  function creationKeys(chatId: string, rootMessageId: string, threadId: string | null): string[] {
+    const keys = [`${chatId}:${rootMessageId}`];
+    if (threadId && threadId !== rootMessageId) keys.push(`${chatId}:${threadId}`);
+    return keys;
+  }
+
+  function inFlightCreation(keys: string[]): Promise<IssueRecord | null> | null {
+    for (const key of keys) {
+      const pending = creating.get(key);
+      if (pending) return pending;
+    }
+    return null;
+  }
+
+  function runCreation(
+    keys: string[],
+    force: boolean,
+    task: () => Promise<IssueRecord | null>,
+  ): Promise<IssueRecord | null> {
+    const pending = inFlightCreation(keys);
+    if (pending) {
+      if (!force) return pending;
+      return pending.then((result) => {
+        if (result) return result;
+        return runCreation(keys, false, task);
+      });
+    }
+    const promise = task().finally(() => {
+      for (const key of keys) {
+        if (creating.get(key) === promise) creating.delete(key);
+      }
+    });
+    for (const key of keys) creating.set(key, promise);
+    return promise;
+  }
+
   async function ensureRecord(
     event: LarkMessageEvent,
     binding: ChatBinding,
     values: BotValues,
     mode: { force?: boolean } = {},
   ): Promise<IssueRecord | null> {
-    const existing = find(event.chat_id, event.thread_id || event.root_id || event.message_id);
-    if (existing) return existing;
     const rootMessageId = event.root_id || event.message_id;
     const threadId = event.thread_id || null;
     const key = threadId || rootMessageId;
+    const existing = find(event.chat_id, key) ?? find(event.chat_id, rootMessageId);
+    if (existing) return existing;
     if (!mode.force && isSkipped(event.chat_id, [threadId, rootMessageId, event.message_id])) {
       return null;
     }
-    const title = sanitizeTopicText(event.content, 60) || "未命名话题";
-    const gate = mode.force
-      ? { skip: false, type: undefined as IssueType | undefined }
-      : await classifyTopic(sanitizeTopicText(event.content, 1200), binding, values, key);
-    if (gate.skip) return null;
-    const config = await ensureBase(values, event.chat_id);
-    if (!config) return null;
-    if (creating.has(key)) return null;
-    creating.add(key);
-    try {
-      const found = await findBaseRecord(values, config, rootMessageId, threadId);
-      if (found) {
-        const record: IssueRecord = {
-          recordId: found.recordId,
+    const keys = creationKeys(event.chat_id, rootMessageId, threadId);
+    return runCreation(keys, Boolean(mode.force), async () => {
+      const already = find(event.chat_id, key) ?? find(event.chat_id, rootMessageId);
+      if (already) return already;
+      if (mode.force) clearSkipped(event.chat_id, [threadId, rootMessageId, event.message_id]);
+      const title = sanitizeTopicText(event.content, 60) || "未命名话题";
+      try {
+        const gate = mode.force
+          ? { skip: false, type: undefined as IssueType | undefined }
+          : await classifyTopic(sanitizeTopicText(event.content, 1200), binding, values, key);
+        if (gate.skip) return null;
+        const config = await ensureBase(values, event.chat_id);
+        if (!config) return null;
+        const found = await findBaseRecord(values, config, rootMessageId, threadId);
+        if (found) {
+          const record: IssueRecord = {
+            recordId: found.recordId,
+            chatId: event.chat_id,
+            rootMessageId,
+            threadId,
+            requesterOpenId: event.sender_id.startsWith("ou_") ? event.sender_id : null,
+            title: found.title,
+            status: found.status,
+            baseToken: config.baseToken,
+            tableId: config.tableId,
+            lastActiveAt: now(),
+            messageCount: 1,
+            mediaSynced: [],
+            updatedAt: now(),
+          };
+          register(record);
+          return record;
+        }
+        return await createRecord(values, config, {
           chatId: event.chat_id,
+          chatName: binding.chatName,
           rootMessageId,
           threadId,
-          requesterOpenId: event.sender_id.startsWith("ou_") ? event.sender_id : null,
-          title: found.title,
-          status: found.status,
-          baseToken: config.baseToken,
-          tableId: config.tableId,
-          lastActiveAt: now(),
-          messageCount: 1,
-          mediaSynced: [],
-          updatedAt: now(),
-        };
-        register(record);
-        return record;
+          title,
+          senderOpenId: event.sender_id.startsWith("ou_") ? event.sender_id : null,
+          at: now(),
+          ...(gate.type ? { type: gate.type } : {}),
+        });
+      } catch (error) {
+        log("登记话题失败", errorDetail(error));
+        return null;
       }
-      return await createRecord(values, config, {
-        chatId: event.chat_id,
-        chatName: binding.chatName,
-        rootMessageId,
-        threadId,
-        title,
-        senderOpenId: event.sender_id.startsWith("ou_") ? event.sender_id : null,
-        at: now(),
-        ...(gate.type ? { type: gate.type } : {}),
-      });
-    } catch (error) {
-      log("登记话题失败", errorDetail(error));
-      return null;
-    } finally {
-      creating.delete(key);
-    }
+    });
   }
 
   async function ensureFromRootMessage(
@@ -901,67 +940,74 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     rootMessageId: string,
     mode: { force?: boolean } = {},
   ): Promise<IssueRecord | null> {
-    const existing = find(event.chat_id, rootMessageId);
+    const threadId = event.thread_id || null;
+    const existing = find(event.chat_id, rootMessageId) ?? (threadId ? find(event.chat_id, threadId) : null);
     if (existing) return existing;
     if (
       !mode.force &&
-      isSkipped(event.chat_id, [rootMessageId, event.thread_id, event.message_id])
+      isSkipped(event.chat_id, [rootMessageId, threadId, event.message_id])
     ) {
       return null;
     }
-    try {
-      const cli = await cliPath(values);
-      const readRoot = options.readRoot ?? readMessageDetail;
-      const detail = await readRoot(cli, rootMessageId);
-      const title = sanitizeTopicText(detail?.text ?? "", 60) || "未命名话题";
-      const gate = mode.force
-        ? { skip: false, type: undefined as IssueType | undefined }
-        : await classifyTopic(
-            sanitizeTopicText(detail?.text ?? "", 1200),
-            binding,
-            values,
+    const keys = creationKeys(event.chat_id, rootMessageId, threadId);
+    return runCreation(keys, Boolean(mode.force), async () => {
+      const already = find(event.chat_id, rootMessageId) ?? (threadId ? find(event.chat_id, threadId) : null);
+      if (already) return already;
+      if (mode.force) clearSkipped(event.chat_id, [rootMessageId, threadId, event.message_id]);
+      try {
+        const cli = await cliPath(values);
+        const readRoot = options.readRoot ?? readMessageDetail;
+        const detail = await readRoot(cli, rootMessageId);
+        const title = sanitizeTopicText(detail?.text ?? "", 60) || "未命名话题";
+        const gate = mode.force
+          ? { skip: false, type: undefined as IssueType | undefined }
+          : await classifyTopic(
+              sanitizeTopicText(detail?.text ?? "", 1200),
+              binding,
+              values,
+              rootMessageId,
+            );
+        if (gate.skip) return null;
+        const config = await ensureBase(values, event.chat_id);
+        if (!config) return null;
+        const found = await findBaseRecord(values, config, rootMessageId, threadId);
+        if (found) {
+          const record: IssueRecord = {
+            recordId: found.recordId,
+            chatId: event.chat_id,
             rootMessageId,
-          );
-      if (gate.skip) return null;
-      const config = await ensureBase(values, event.chat_id);
-      if (!config) return null;
-      const found = await findBaseRecord(values, config, rootMessageId, event.thread_id ?? null);
-      if (found) {
-        const record: IssueRecord = {
-          recordId: found.recordId,
+            threadId,
+            requesterOpenId: detail?.senderOpenId ?? null,
+            title: found.title,
+            status: found.status,
+            baseToken: config.baseToken,
+            tableId: config.tableId,
+            lastActiveAt: now(),
+            messageCount: 1,
+            mediaSynced: [],
+            updatedAt: now(),
+          };
+          register(record);
+          queueMediaSync(values, record, rootMessageId, detail?.messageType);
+          return record;
+        }
+        const created = await createRecord(values, config, {
           chatId: event.chat_id,
+          chatName: binding.chatName,
           rootMessageId,
-          threadId: event.thread_id ?? null,
-          requesterOpenId: detail?.senderOpenId ?? null,
-          title: found.title,
-          status: found.status,
-          baseToken: config.baseToken,
-          tableId: config.tableId,
-          lastActiveAt: now(),
-          messageCount: 1,
-          mediaSynced: [],
-          updatedAt: now(),
-        };
-        register(record);
-        queueMediaSync(values, record, rootMessageId, detail?.messageType);
-        return record;
+          threadId,
+          title,
+          senderOpenId: detail?.senderOpenId ?? null,
+          at: now(),
+          ...(gate.type ? { type: gate.type } : {}),
+        });
+        if (created) queueMediaSync(values, created, rootMessageId, detail?.messageType);
+        return created;
+      } catch (error) {
+        log("补建话题记录失败", errorDetail(error));
+        return null;
       }
-      const created = await createRecord(values, config, {
-        chatId: event.chat_id,
-        chatName: binding.chatName,
-        rootMessageId,
-        threadId: event.thread_id ?? null,
-        title,
-        senderOpenId: detail?.senderOpenId ?? null,
-        at: now(),
-        ...(gate.type ? { type: gate.type } : {}),
-      });
-      if (created) queueMediaSync(values, created, rootMessageId, detail?.messageType);
-      return created;
-    } catch (error) {
-      log("补建话题记录失败", errorDetail(error));
-      return null;
-    }
+    });
   }
 
   async function registerTopic(
