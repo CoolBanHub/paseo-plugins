@@ -953,14 +953,66 @@ test("revertFilesFromReceiptLog keeps symlinks intact, preserves file mode, and 
 
 test("enrichPermissionToolCall surfaces an explicit notice when no snapshot is available", () => {
   const missing: { toolCallId: string; title?: unknown; rawInput?: unknown } = { toolCallId: "ptc-sub-1" };
-  enrichPermissionToolCall(missing, undefined);
+  assert.equal(enrichPermissionToolCall(missing, undefined), false);
   assert.equal(missing.title, "工具调用（预览不可用）");
   assert.deepEqual(missing.rawInput, {
     notice: "预览不可用：未捕获到该工具调用的参数快照，请谨慎审批",
   });
 
   const present: { toolCallId: string; title?: unknown; rawInput?: unknown } = { toolCallId: "call-2" };
-  enrichPermissionToolCall(present, { title: "edit", rawInput: { path: "/tmp/a.txt" } });
+  assert.equal(enrichPermissionToolCall(present, { title: "edit", rawInput: { path: "/tmp/a.txt" } }), true);
   assert.equal(present.title, "edit");
   assert.deepEqual(present.rawInput, { path: "/tmp/a.txt" });
+
+  // Arguments without a title still have a preview: the label must not claim otherwise.
+  const untitled: { toolCallId: string; title?: unknown; rawInput?: unknown } = { toolCallId: "call-3" };
+  assert.equal(enrichPermissionToolCall(untitled, { rawInput: { path: "/tmp/b.txt" } }), true);
+  assert.equal(untitled.title, undefined);
+  assert.deepEqual(untitled.rawInput, { path: "/tmp/b.txt" });
+});
+
+test("revertFilesFromReceiptLog retires receipts whose wanted state already holds", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-revert-stale-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const logPath = join(dir, "session.jsonl");
+  const created = join(dir, "created.txt");
+  // The agent created the file and it is gone since (an earlier revert whose
+  // log rewrite never landed, or the user removed it).
+  appendFileSync(logPath, `${JSON.stringify({ sessionId: "s5", path: created, absentBefore: true, seq: 1 })}\n`);
+  const result = revertFilesFromReceiptLog(logPath, undefined, undefined);
+  assert.deepEqual(result.undone, []);
+  assert.equal(result.skipped.length, 1);
+  assert.match(result.skipped[0], /已不存在/);
+  assert.equal(readFileSync(logPath, "utf8"), "", "a satisfied receipt must not linger");
+});
+
+test("revertFilesFromReceiptLog reports a failed receipt-log rewrite without hiding the restored files", (t) => {
+  // Permission checks do not apply to root (some CI containers).
+  if (typeof process.getuid === "function" && process.getuid() === 0) return;
+  const dir = mkdtempSync(join(tmpdir(), "dsh-revert-logfail-"));
+  const logDir = join(dir, "log");
+  const workDir = join(dir, "work");
+  mkdirSync(logDir);
+  mkdirSync(workDir);
+  t.after(() => {
+    chmodSync(logDir, 0o700);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const logPath = join(logDir, "session.jsonl");
+  const file = join(workDir, "a.txt");
+  writeFileSync(file, "v1");
+  appendFileSync(logPath, `${JSON.stringify({
+    sessionId: "s6",
+    path: file,
+    beforeB64: Buffer.from("v0").toString("base64"),
+    afterDigest: sha256("v1"),
+    seq: 1,
+  })}\n`);
+  // Restoring works in work/, but the receipt log cannot be rewritten.
+  chmodSync(logDir, 0o500);
+  const result = revertFilesFromReceiptLog(logPath, undefined, undefined);
+  assert.deepEqual(result.undone, [file]);
+  assert.equal(readFileSync(file, "utf8"), "v0");
+  assert.equal(result.skipped.length, 1);
+  assert.match(result.skipped[0], /收据日志更新失败/);
 });

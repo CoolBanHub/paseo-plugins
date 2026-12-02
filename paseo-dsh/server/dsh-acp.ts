@@ -1786,11 +1786,11 @@ export function createDshConnector(
       const call = params?.toolCall;
       if (!call || typeof call.toolCallId !== "string") return;
       const snapshot = toolSnapshots.get(call.toolCallId);
-      enrichPermissionToolCall(call, snapshot);
+      const previewAvailable = enrichPermissionToolCall(call, snapshot);
       log("enriched permission request", {
         toolCallId: call.toolCallId,
         title: call.title,
-        previewAvailable: snapshot?.rawInput !== undefined,
+        previewAvailable,
       });
     };
 
@@ -2571,20 +2571,23 @@ export interface ToolSnapshot {
  * Fill in title/rawInput on a minimal dsh permission request. When no
  * snapshot is available (for example a PTC sub-call whose arguments never
  * arrived as an ACP tool_call), surface an explicit "preview unavailable"
- * notice instead of an empty `{}` object.
+ * notice instead of an empty `{}` object. Returns whether an argument
+ * preview exists.
  */
 export function enrichPermissionToolCall(
   call: { toolCallId?: unknown; title?: unknown; rawInput?: unknown },
   snapshot: ToolSnapshot | undefined,
-): void {
+): boolean {
+  const previewAvailable = call.rawInput !== undefined || snapshot?.rawInput !== undefined;
   if (call.rawInput === undefined) {
     call.rawInput = snapshot?.rawInput !== undefined
       ? snapshot.rawInput
       : { notice: "预览不可用：未捕获到该工具调用的参数快照，请谨慎审批" };
   }
   if (call.title === undefined || call.title === null) {
-    call.title = snapshot?.title ?? "工具调用（预览不可用）";
+    call.title = snapshot?.title ?? (previewAvailable ? undefined : "工具调用（预览不可用）");
   }
+  return previewAvailable;
 }
 
 export interface FileReceipt {
@@ -2670,6 +2673,8 @@ export function revertFilesFromReceiptLog(
         const backupName = () => `${path}.dsh-backup-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
         if (receipt.absentBefore === true) {
           if (current === undefined) {
+            // The wanted end state (file absent) already holds.
+            consumed.add(index);
             skipped.push(`${path}（已不存在）`);
             continue;
           }
@@ -2711,7 +2716,15 @@ export function revertFilesFromReceiptLog(
       const content = remaining.length > 0
         ? `${remaining.map((receipt) => JSON.stringify(receipt)).join("\n")}\n`
         : "";
-      writeFileAtomic(logPath, content, { mode: 0o600 });
+      try {
+        writeFileAtomic(logPath, content, { mode: 0o600 });
+      } catch (error) {
+        // The files are restored already; report the stale log instead of
+        // hiding the result behind the write failure.
+        skipped.push(
+          `收据日志更新失败（${error instanceof Error ? error.message : String(error)}），再次回滚时已还原的文件会提示"内容已变化"`,
+        );
+      }
     }
   }
   return { undone, skipped };
