@@ -59,6 +59,15 @@ export interface ProbeCleanupOptions {
   minAgeMs?: number;
 }
 
+export interface ProbeSweepOptions extends ProbeCleanupOptions {
+  /**
+   * Called for every registered id whose Session carries conversation events.
+   * Such a session was used, so it is no throwaway probe: it is never removed,
+   * and the caller should stop hiding it.
+   */
+  onUsed?: (sessionId: string) => void;
+}
+
 /** Resolve the dsh home used by the ACP process this plugin spawns. */
 export function dshHomePath(): string {
   return process.env.DSH_HOME ?? join(homedir(), ".dsh");
@@ -620,7 +629,7 @@ export function removeEmptyProbeSession(
  */
 export function sweepEmptyProbeSessions(
   sessionIds: Iterable<string>,
-  options: ProbeCleanupOptions = {},
+  options: ProbeSweepOptions = {},
 ): string[] {
   const home = options.home ?? dshHomePath();
   const protectedIds = options.protectedIds ?? loadProtectedSessionIds(home);
@@ -631,12 +640,18 @@ export function sweepEmptyProbeSessions(
     if (protectedIds.has(normalizeSessionId(sessionId))) continue;
     const sessionDir = index.get(sessionId);
     if (!sessionDir) continue;
+    const log = readSessionLog(sessionDir);
+    if (log === undefined) continue;
+    // A used session is real however recently it changed, so this precedes
+    // the age guard that only protects an in-flight probe from removal.
+    if (hasConversationEvent(log)) {
+      options.onUsed?.(sessionId);
+      continue;
+    }
     if (options.minAgeMs !== undefined) {
       const mtime = sessionMtimeMs(sessionDir);
       if (mtime > 0 && Date.now() - mtime < options.minAgeMs) continue;
     }
-    const log = readSessionLog(sessionDir);
-    if (log === undefined || hasConversationEvent(log)) continue;
     try {
       rmSync(sessionDir, { recursive: true, force: true });
     } catch {

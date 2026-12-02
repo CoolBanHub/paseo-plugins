@@ -152,13 +152,16 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   Titles and last-activity times come from dsh's per-session projection
   cache, so entries no longer appear as bare session ids.
 - `ask_user_question` is answered through Paseo's native question form.
-  The bridge registers a `user-questions/request` answerer, the connector
-  forwards the question batch as a `kind: "question"` permission request,
-  and the wrapper returns the form's answers to dsh. Options, multi-select
-  and free-text "Other" work; a single-select custom answer becomes dsh's
-  `custom` field. `exit_plan_mode` uses the same channel, so plan review
-  renders the plan in the timeline and accepts approve / keep-planning /
-  feedback.
+  The bridge registers a `user-questions/request` answerer and hands the
+  question to the connector through its event sidecar; the connector forwards
+  the batch as a `kind: "question"` permission request, and the wrapper
+  returns the form's answers to dsh. Only a live session's sidecar records are
+  mirrored (see the catalog probe note below): a session mistaken for a probe
+  never sees its question, and dsh waits for an answer that cannot arrive.
+  Options, multi-select and free-text "Other" work; a single-select custom
+  answer becomes dsh's `custom` field. `exit_plan_mode` uses the same
+  channel, so plan review renders the plan in the timeline and accepts
+  approve / keep-planning / feedback.
 - Plan mode has no composer toggle — dsh itself enters it only through `/plan`
   and leaves with `/plan off`, so Paseo does not inject one (the 极简模式
   preset does not even include plan mode). Entering or leaving through dsh's
@@ -263,6 +266,15 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   untitled rows in the dsh web UI sidebar. Sessions containing user,
   assistant or tool events, archived sessions, and Workspace members are
   never removed.
+- Real session opens are told apart from discovery's throwaway `session/new`
+  by the `_meta._paseo` marker, which `dshSessionOpenTransformer` attaches.
+  `@getpaseo/plugin` 0.18.x only forwards the metadata a transformer returns,
+  so without that transformer every real session reads as a probe: hidden
+  from the session list and cut off from its mirrored sidecar events, which
+  is how `ask_user_question` reaches Paseo. The marker is only the first
+  guess — a session that is reopened or prompted is adopted as live and
+  leaves the probe registry, and the reload sweep unregisters registered
+  sessions that carry conversation events.
 - Standard (non-PTC) presets render each dsh tool call as a structured
   Paseo row — Shell, Read, Edit, Write, Search or Fetch — with its ACP
   content output, instead of the bare tool name; `todo_write` updates

@@ -112,6 +112,32 @@ test("sweeps only stale empty probes", () => {
   }
 });
 
+test("sweep reports used sessions so their caller can stop hiding them", () => {
+  const home = tempHome();
+  try {
+    const stale = writeSession(home, "stale-probe", EMPTY_PROBE);
+    // Modified just now, so the age guard alone would spare it: a session that
+    // was used is real however recent it is.
+    const used = writeSession(home, "used-session", `${EMPTY_PROBE}{"type":"user/message","seq":4}\n`);
+    const old = new Date(Date.now() - 2 * 60 * 60_000);
+    utimesSync(stale, old, old);
+    utimesSync(join(stale, "session.v4.jsonl.zstd"), old, old);
+
+    const reported: string[] = [];
+    const removed = sweepEmptyProbeSessions(["stale-probe", "used-session", "vanished-probe"], {
+      home,
+      minAgeMs: 60 * 60_000,
+      onUsed: (sessionId) => reported.push(sessionId),
+    });
+
+    assert.deepEqual(removed, ["stale-probe"]);
+    assert.deepEqual(reported, ["used-session"]);
+    assert.equal(existsSync(used), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("streamZstdTail keeps the newest window when multi-frame output exceeds the budget", async () => {
   const home = tempHome();
   try {

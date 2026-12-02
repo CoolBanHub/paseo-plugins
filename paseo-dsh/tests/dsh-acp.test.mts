@@ -7,7 +7,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ClientSideConnection } from "@agentclientprotocol/sdk";
+import {
+  PROVIDER_CAPABILITIES,
+  PROVIDER_PROTOCOL_VERSION,
+  type ProviderEvent,
+  type ProviderTimelineItem,
+} from "@getpaseo/plugin/server/provider";
 import { createDshConnector, enrichPermissionToolCall, revertFilesFromReceiptLog } from "../server/dsh-acp.ts";
+import { createDshProvider } from "../server/provider.ts";
 import {
   DEFAULT_PERMISSION_OPTIONS,
   PERMISSION_LABELS,
@@ -110,11 +117,11 @@ async function answerBridgeCommand(line: string, text: string): Promise<boolean>
   return false;
 }
 
-async function openConnection(options?: { mode?: string }) {
+async function openConnection(options?: { mode?: string; log?: (message: string, detail?: unknown) => void }) {
   const permissionRequests: Array<Record<string, unknown>> = [];
   const sessionUpdates: Array<Record<string, unknown>> = [];
   const stream = await createDshConnector(
-    noLog,
+    options?.log ?? noLog,
     options ? () => ({ cwd: "/tmp", mode: options.mode }) : undefined,
   )();
   const client = {
@@ -128,6 +135,20 @@ async function openConnection(options?: { mode?: string }) {
   };
   const connection = new ClientSideConnection(() => client as never, stream as never);
   return { stream, connection, permissionRequests, sessionUpdates };
+}
+
+type TimelineEvent = Extract<ProviderEvent, { type: "timeline.item" }>;
+type ToolCallEvent = TimelineEvent & { item: Extract<ProviderTimelineItem, { type: "tool_call" }> };
+
+/** Poll until `read()` yields a value; fails the test with `what` after 5s. */
+async function until<T>(read: () => T | undefined | null, what: string, timeoutMs = 5_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = read();
+    if (value !== undefined && value !== null) return value;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return assert.fail(`timed out waiting for ${what}`);
 }
 
 /** Per-connection sidecars created in the data directory since `before`. */
@@ -412,6 +433,171 @@ test("connector adapts dsh ACP for Paseo", async (t) => {
     assert.equal(inheritedPermission?.currentValue, "read-only", "new sessions inherit the project's permission preset");
   } finally {
     await second.stream.writable.close();
+  }
+});
+
+test("a session filed as a catalog probe is adopted once Paseo prompts it", async () => {
+  // The probe registry is shared through the test home; leave it as the other tests expect it.
+  const registryBefore = readFileSync(registryFile, "utf8");
+  const lines: string[] = [];
+  const log = (message: string, detail?: unknown) => {
+    lines.push(`[dsh] ${message} ${detail === undefined ? "" : JSON.stringify(detail)}`);
+  };
+  const { stream, connection, permissionRequests } = await openConnection({ log });
+  try {
+    await connection.initialize({
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: "test", version: "1" },
+    });
+    // Discovery opens without _meta._paseo, so the connector files it as a probe.
+    const probe = await connection.newSession({ cwd: "/tmp", mcpServers: [] });
+    assert.ok(
+      lines.some((line) => line.includes("hid catalog probe session") && line.includes(probe.sessionId)),
+      "the session starts out filed as a probe",
+    );
+    const hidden = await connection.listSessions({ cwd: "/tmp" });
+    assert.ok(!hidden.sessions.some((session) => session.sessionId === probe.sessionId));
+
+    // Discovery never gets past session/new, so a prompt settles the question.
+    const prompt = connection.prompt({
+      sessionId: probe.sessionId,
+      prompt: [{ type: "text", text: "ask question" }],
+    });
+    const question = await until(
+      () => permissionRequests.find((request) => {
+        const call = (request as { toolCall?: { toolCallId?: unknown } }).toolCall;
+        return typeof call?.toolCallId === "string" && call.toolCallId.startsWith("paseo-question-");
+      }),
+      "the mirrored question of a probe-filed session",
+    );
+    assert.ok(
+      lines.some((line) => line.includes("adopted catalog probe as live session") && line.includes(probe.sessionId)),
+      "the prompt adopts the session",
+    );
+    const listed = await connection.listSessions({ cwd: "/tmp" });
+    assert.ok(
+      listed.sessions.some((session) => session.sessionId === probe.sessionId),
+      "an adopted session is listed again",
+    );
+    assert.ok(
+      !(JSON.parse(readFileSync(registryFile, "utf8")) as { ids: string[] }).ids.includes(probe.sessionId),
+      "and leaves the persisted probe registry",
+    );
+
+    const toolCallId = (question.toolCall as { toolCallId: string }).toolCallId;
+    assert.equal(resolveDshQuestion(toolCallId, { Confirm: "Yes" }), true);
+    assert.equal((await prompt).stopReason, "end_turn", "the answer reaches dsh and the turn completes");
+  } finally {
+    await stream.writable.close();
+    writeFileSync(registryFile, registryBefore);
+  }
+});
+
+test("ask_user_question reaches Paseo through the provider the plugin registers", async (t) => {
+  // The adapter reports a vendor notification it cannot parse on stderr.
+  const reported: string[] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => {
+    reported.push(args.map(String).join(" "));
+  });
+  const lines: string[] = [];
+  const provider = createDshProvider((message, detail) => {
+    lines.push(`[dsh] ${message} ${detail === undefined ? "" : JSON.stringify(detail)}`);
+  });
+  const filedAsProbe = () => lines.filter((line) => line.includes("hid catalog probe session")).length;
+  const connection = await provider.connect({
+    versions: [PROVIDER_PROTOCOL_VERSION],
+    capabilities: PROVIDER_CAPABILITIES,
+    clientInfo: { name: "test", version: "1" },
+  });
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => {
+    events.push(event);
+  });
+  const timeline = () => events.filter((event): event is TimelineEvent => event.type === "timeline.item");
+  const toolCalls = () => timeline().filter((event): event is ToolCallEvent => event.item.type === "tool_call");
+  // The question card dsh-events renders for the mirrored `question-card` records.
+  const questionCards = () => toolCalls().filter((event) => event.item.name === "Question");
+  try {
+    const filedBeforeOpen = filedAsProbe();
+    await connection.send({
+      type: "session.open",
+      requestId: "open-question",
+      sessionId: "agent-question",
+      history: "skip",
+      config: { cwd: "/tmp", env: {}, mcpServers: {}, settings: {}, persist: false, mode: "standard" },
+    });
+    await until(
+      () => events.find((event) => event.type === "session.ready"),
+      "session.ready",
+    );
+    assert.equal(filedAsProbe(), filedBeforeOpen, "a real session open is not filed as a catalog probe");
+
+    // Not awaited: like real dsh, the mock keeps the prompt open until the question is answered.
+    void connection.send({
+      type: "session.prompt",
+      sessionId: "agent-question",
+      prompt: {
+        clientMessageId: "m-question",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "ask question" }] },
+      },
+    });
+    const permission = (await until(
+      () => events.find((event) => event.type === "session.permission" && event.request.kind === "question"),
+      "the mirrored question to become a permission request",
+    )) as Extract<ProviderEvent, { type: "session.permission" }>;
+    assert.match(permission.request.id, /^permission:paseo-question-q-mock-\d+$/);
+    assert.deepEqual(
+      permission.request.input,
+      {
+        questions: [{
+          header: "Confirm",
+          question: "Proceed?",
+          options: [{ label: "Yes" }, { label: "No" }],
+          multiSelect: false,
+          allowOther: true,
+          allowEmpty: false,
+        }],
+      },
+      "the question is shaped for Paseo's native form",
+    );
+    // dsh questions carry no `detail`; the card must survive that.
+    assert.deepEqual(
+      questionCards().map((card) => card.item.status),
+      ["running"],
+    );
+
+    await connection.send({
+      type: "session.permission",
+      sessionId: "agent-question",
+      permissionId: permission.request.id,
+      response: { behavior: "allow", updatedInput: { answers: { Confirm: "Yes" } } },
+    });
+    await until(
+      () => events.find(
+        (event) =>
+          event.type === "session.permission_resolved" && event.permissionId === permission.request.id,
+      ),
+      "the answered permission to resolve",
+    );
+    await until(
+      () => events.find((event) => event.type === "session.turn" && event.state === "completed"),
+      "the turn to complete",
+    );
+    const card = questionCards().at(-1)?.item;
+    assert.equal(card?.status, "completed", "the answered card closes");
+    assert.ok(JSON.stringify(card).includes("回答：Yes"), "showing the selected answer");
+    const settled = toolCalls().filter((event) => event.item.callId === "call-ask-1").at(-1)?.item;
+    assert.equal(settled?.status, "completed", "dsh received the answer and finished the tool call");
+    assert.ok(JSON.stringify(settled).includes("Yes"), "the answer is what dsh acted on");
+    assert.deepEqual(
+      reported.filter((line) => line.includes("Error handling ACP vendor notification")),
+      [],
+      "every vendor notification the question produced parses as JSON",
+    );
+  } finally {
+    await connection.close();
   }
 });
 

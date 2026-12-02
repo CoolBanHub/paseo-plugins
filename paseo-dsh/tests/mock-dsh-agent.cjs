@@ -2,8 +2,11 @@
 // JSON-RPC on stdio and mimics the parts of dsh's ACP surface the connector
 // compensates for: no loadSession capability, session/load rejected,
 // session/resume supported. PTC prompts also append the same JSONL mirror
-// records the connector's in-dsh bridge plugin writes for PTC sub-calls.
+// records the connector's in-dsh bridge plugin writes for PTC sub-calls, and
+// a prompt containing "ask question" blocks on ask_user_question the way real
+// dsh does.
 const fs = require("node:fs");
+const path = require("node:path");
 const readline = require("node:readline");
 
 const rl = readline.createInterface({ input: process.stdin });
@@ -51,9 +54,98 @@ function mirrorPtcDispatches(sessionId) {
   });
 }
 
+// Reproduce the bridge plugin's ask_user_question round trip: the question is
+// appended to the event sidecar (numbered like every bridge record) and the
+// prompt only settles once the connector has written the answer file. Like
+// real dsh questions, this one carries no `detail`.
+let eventSeq = 0;
+let pendingQuestion = null;
+function settlePendingQuestion(stopReason) {
+  const pending = pendingQuestion;
+  if (!pending) return;
+  pendingQuestion = null;
+  clearTimeout(pending.timer);
+  clearInterval(pending.poll);
+  const text = pending.answers ? JSON.stringify(pending.answers) : "cancelled";
+  send({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: pending.sessionId,
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-ask-1",
+        status: stopReason === "end_turn" ? "completed" : "failed",
+        content: [{ type: "content", content: { type: "text", text } }],
+      },
+    },
+  });
+  pending.respond({ stopReason });
+}
+function askQuestion(sessionId, respond) {
+  const requestId = `q-mock-${nextId++}`;
+  send({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-ask-1",
+        title: "ask_user_question",
+        kind: "other",
+        status: "in_progress",
+        rawInput: { questions: [{ id: "confirm", header: "Confirm", question: "Proceed?" }] },
+      },
+    },
+  });
+  const eventFile = process.env.DSH_EVENT_FILE;
+  if (eventFile) {
+    fs.appendFileSync(eventFile, `${JSON.stringify({
+      n: ++eventSeq,
+      kind: "question",
+      sessionId,
+      data: {
+        requestId,
+        questions: [{
+          id: "confirm",
+          header: "Confirm",
+          question: "Proceed?",
+          options: [{ label: "Yes" }, { label: "No" }],
+        }],
+      },
+    })}\n`);
+  }
+  const answerFile = path.join(process.env.DSH_BRIDGE_RESPONSE_DIR ?? ".", `${requestId}.json`);
+  const pending = { sessionId, respond, answers: null, timer: null, poll: null };
+  pendingQuestion = pending;
+  // Never leave a test process waiting on an answer that never comes.
+  pending.timer = setTimeout(() => settlePendingQuestion("cancelled"), 20_000);
+  pending.poll = setInterval(() => {
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(answerFile, "utf8"));
+    } catch {
+      return;
+    }
+    clearInterval(pending.poll);
+    fs.rmSync(answerFile, { force: true });
+    pending.answers = parsed.answers;
+    settlePendingQuestion("end_turn");
+  }, 25);
+}
+
+// The connector closing stdin ends this agent; never linger on a question's timers.
+rl.on("close", () => process.exit(0));
+
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const message = JSON.parse(line);
+  // A prompt blocked on a question ends as cancelled, like real dsh.
+  if (message.method === "session/cancel") {
+    settlePendingQuestion("cancelled");
+    return;
+  }
   if (message.id === undefined || message.id === null) return;
   const respond = (result) => send({ jsonrpc: "2.0", id: message.id, result });
   const fail = (message_text) =>
@@ -157,6 +249,10 @@ rl.on("line", (line) => {
       const prompt = Array.isArray(message.params?.prompt)
         ? message.params.prompt.map((part) => part.text ?? "").join("\n")
         : "";
+      if (prompt.includes("ask question")) {
+        askQuestion(message.params?.sessionId, respond);
+        break;
+      }
       const dispatchesTools = !prompt.includes("no dispatch");
       const standardTools = prompt.includes("standard tools");
       if (dispatchesTools && !standardTools) mirrorPtcDispatches(message.params?.sessionId);

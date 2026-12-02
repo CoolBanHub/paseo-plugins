@@ -1096,9 +1096,11 @@ function compareVersions(left: number[], right: number[]): number {
  * Session ids created by Paseo's catalog probes. dsh persists every
  * ACP-created session, so each probe would otherwise linger in the
  * session list (and the dsh web UI). Probes are identified on the wire:
- * Paseo's adapter only sends `_meta._paseo` on real session opens, never
- * on discovery's throwaway `session/new`. The registry is persisted so
- * filters survive plugin reloads.
+ * real session opens carry `_meta._paseo` (attached by
+ * `dshSessionOpenTransformer`), discovery's throwaway `session/new` never
+ * does. The marker is only the first guess: a session that is later
+ * reopened or prompted is adopted as live and leaves the registry. The
+ * registry is persisted so filters survive plugin reloads.
  */
 class ProbeRegistry {
   private readonly ids = new Set<string>();
@@ -1129,6 +1131,17 @@ class ProbeRegistry {
   add(id: string): void {
     if (this.ids.has(id)) return;
     this.ids.add(id);
+    this.persist();
+  }
+
+  /** Forget a session that turned out to be real; true when it was listed. */
+  delete(id: string): boolean {
+    if (!this.ids.delete(id)) return false;
+    this.persist();
+    return true;
+  }
+
+  private persist(): void {
     try {
       mkdirSync(dirname(this.file), { recursive: true });
       writeFileSync(this.file, `${JSON.stringify({ ids: [...this.ids] }, null, 2)}\n`);
@@ -1357,13 +1370,20 @@ export function createDshConnector(
 
   // Recover probes left behind by a crash or plugin reload. A minute is
   // enough for an in-flight catalog probe to finish; archived Sessions and
-  // Workspace members are protected by the cleanup helper.
+  // Workspace members are protected by the cleanup helper. A registered id
+  // whose Session was actually used is no probe: it stays listed for good
+  // unless it leaves the registry here.
   try {
+    const adopted: string[] = [];
     const removed = sweepEmptyProbeSessions(probes.sessionIds(), {
       protectedIds: loadProtectedSessionIds(),
       minAgeMs: 60_000,
+      onUsed: (sessionId) => {
+        if (probes.delete(sessionId)) adopted.push(sessionId);
+      },
     });
     for (const sessionId of removed) log("removed stale catalog probe session", { sessionId });
+    for (const sessionId of adopted) log("unregistered a used session from catalog probes", { sessionId });
   } catch (error) {
     log("catalog probe sweep failed", { error: String(error) });
   }
@@ -1556,12 +1576,32 @@ export function createDshConnector(
     // session/request_permission requests (see enrichPermissionRequest).
     const toolSnapshots = new Map<string, { title?: unknown; kind?: unknown; rawInput?: unknown }>();
     const isProbeNewSession = (params: unknown): boolean => {
+      // The marker is attached by dshSessionOpenTransformer, so a
+      // `session/new` without it is catalog discovery's throwaway session.
       const meta = (params as { _meta?: { _paseo?: unknown } } | undefined)?._meta;
       return !(meta && "_paseo" in meta);
     };
     // ACP sessions opened through this connection that are not catalog
-    // probes; only their PTC mirror records become timeline rows.
+    // probes; only their mirrored sidecar records reach Paseo.
     const liveSessions = new Set<string>();
+    // The probe marker is a guess made at session/new. A session that is
+    // reopened or prompted is real whatever that request looked like: it
+    // must neither stay hidden from the session list nor be swept as an
+    // empty probe, and its sidecar records have to reach Paseo.
+    const adoptSession = (sessionId: string): void => {
+      if (!liveSessions.has(sessionId)) {
+        liveSessions.add(sessionId);
+        // Commands may already be in the bridge's catalog by the time the
+        // ACP session/new or resume response arrives. Send once now and once
+        // after Paseo has emitted session.ready.
+        setTimeout(() => refreshCommandCatalog(sessionId), 0);
+        setTimeout(() => refreshCommandCatalog(sessionId), 750);
+      }
+      probeCleanupIds.delete(sessionId);
+      if (probes.delete(sessionId)) {
+        log("adopted catalog probe as live session", { sessionId });
+      }
+    };
     // PTC aggregates by toolCallId. The aggregate `run_code` rows are dropped
     // from the wire (their mirrored sub-call rows already cover the program),
     // but a dispatch-free program still needs one fallback row.
@@ -1601,6 +1641,9 @@ export function createDshConnector(
         if ("method" in message && message.method && "id" in message && message.id !== null) {
           if (message.method === "session/prompt") {
             const params = message.params as { sessionId?: unknown; prompt?: Array<{ text?: unknown }> } | undefined;
+            // Discovery never gets past session/new, so a prompt is proof the
+            // session is real even when its session/new looked like a probe.
+            if (typeof params?.sessionId === "string") adoptSession(params.sessionId);
             const promptText = Array.isArray(params?.prompt)
               ? params.prompt.map((part) => typeof part?.text === "string" ? part.text : "").join("")
               : "";
@@ -1975,14 +2018,8 @@ export function createDshConnector(
                 const sessionId = typeof result.sessionId === "string"
                   ? result.sessionId
                   : request.sessionId;
-                if (sessionId && !request.probe) {
-                  liveSessions.add(sessionId);
-                  // Commands may already be in the bridge's catalog by the
-                  // time the ACP session/new or resume response arrives. Send
-                  // once now and once after Paseo has emitted session.ready.
-                  setTimeout(() => refreshCommandCatalog(sessionId), 0);
-                  setTimeout(() => refreshCommandCatalog(sessionId), 750);
-                }
+                // Also drops a resumed session that an earlier run filed as a probe.
+                if (sessionId && !request.probe) adoptSession(sessionId);
                 if (sessionId) {
                   const cwd = request.cwd ?? launchContext?.cwd;
                   if (cwd) sessionCwds.set(sessionId, cwd);
@@ -2227,8 +2264,19 @@ export function createDshConnector(
     const commandPoll = setInterval(refreshCommandCatalog, 1000);
     commandPoll.unref?.();
 
+    /**
+     * Mirror one question card. The adapter parses a vendor notification as
+     * JSON and rejects the whole record when a field is `undefined` (the row
+     * is lost and a ZodError is logged), so absent fields are left out rather
+     * than passed as `undefined`. `detail` is the usual case: dsh questions
+     * carry it only sometimes.
+     */
     function emitQuestionCard(sessionId: string, data: Record<string, unknown>): void {
-      emitDshEvent(sessionId, "question-card", data);
+      emitDshEvent(
+        sessionId,
+        "question-card",
+        Object.fromEntries(Object.entries(data).filter(([, value]) => value !== undefined)),
+      );
     }
 
     /** One question becomes one native Paseo permission card. */
