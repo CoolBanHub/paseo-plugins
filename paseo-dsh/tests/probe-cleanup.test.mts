@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import {
   removeEmptyProbeSession,
+  streamZstdTail,
   sweepEmptyProbeSessions,
 } from "../server/probe-cleanup.ts";
 
@@ -105,6 +106,25 @@ test("sweeps only stale empty probes", () => {
     assert.deepEqual(removed, ["stale-probe"]);
     assert.equal(existsSync(stale), false);
     assert.equal(existsSync(recent), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("streamZstdTail keeps the newest window when multi-frame output exceeds the budget", async () => {
+  const home = tempHome();
+  try {
+    const file = join(home, "session.v4.jsonl.zstd");
+    // Write 4 separate zstd frames, each ~120 bytes decompressed (total ~480 bytes),
+    // and read with a 260-byte tail budget. Previously this returned empty.
+    const frames = [1, 2, 3, 4].map((n) =>
+      zstdCompressSync(Buffer.from(`${JSON.stringify({ type: "user/message", seq: n, pad: "x".repeat(80) })}\n`, "utf8")));
+    writeFileSync(file, Buffer.concat(frames));
+
+    const tail = await streamZstdTail(file, 260);
+    assert.ok(tail && tail.length > 0, "expected newest window instead of empty output");
+    assert.ok(!tail.includes('"seq":1'), "oldest frame should be dropped");
+    assert.ok(tail.includes('"seq":4'), "newest frame should be preserved");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

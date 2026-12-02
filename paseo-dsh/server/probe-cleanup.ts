@@ -248,45 +248,95 @@ const ZSTD_TAIL_BUDGET_BYTES = 96 * 1024 * 1024;
 const ZSTD_MAX_FILE_BYTES = 128 * 1024 * 1024;
 
 /**
+ * Async frame-by-frame zstd decoder that retains the newest `maxTailBytes`
+ * window instead of discarding the whole log when total decompressed output
+ * exceeds the budget. Runs decompression on libuv's worker pool so large logs
+ * do not block the event loop.
+ */
+async function decodeZstdFramesTailAsync(
+  data: Buffer,
+  maxTailBytes: number,
+  deadlineMs: number,
+): Promise<string | undefined> {
+  const decompressAsync = (zlib as typeof zlib & {
+    zstdDecompress?: (
+      buffer: Buffer,
+      options: { maxOutputLength?: number },
+      callback: (err: Error | null, result: Buffer) => void,
+    ) => void;
+  }).zstdDecompress;
+  if (typeof decompressAsync !== "function") {
+    return decodeZstdFrames(data, maxTailBytes);
+  }
+  const parts: Buffer[] = [];
+  let total = 0;
+  for (let offset = 0; offset + 4 <= data.length; offset += 1) {
+    if (data[offset] !== 0x28 || data[offset + 1] !== 0xb5 || data[offset + 2] !== 0x2f || data[offset + 3] !== 0xfd) {
+      continue;
+    }
+    if (Date.now() >= deadlineMs) return undefined;
+    try {
+      const out = await new Promise<Buffer>((resolve, reject) => {
+        decompressAsync(data.subarray(offset), { maxOutputLength: maxTailBytes }, (err, result) => {
+          if (err) reject(err);
+          else resolve(result);
+        });
+      });
+      parts.push(out);
+      total += out.length;
+      while (total > maxTailBytes && parts.length > 1) {
+        const dropped = parts.shift();
+        if (!dropped) break;
+        total -= dropped.length;
+      }
+      if (parts.length === 1 && total > maxTailBytes) {
+        parts[0] = parts[0].subarray(parts[0].length - maxTailBytes);
+        total = parts[0].length;
+      }
+    } catch {
+      // Not a real frame start; keep scanning.
+    }
+  }
+  return parts.length ? Buffer.concat(parts).toString("utf8") : undefined;
+}
+
+/**
  * Tail of a (multi-frame) zstd log, decoded frame by frame with a bounded
  * ring buffer over complete lines.
  */
-function streamZstdTail(path: string): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    let data: Buffer;
-    try {
-      if (statSync(path).size > ZSTD_MAX_FILE_BYTES) {
-        resolve(undefined);
-        return;
-      }
-      data = readFileSync(path);
-    } catch {
-      resolve(undefined);
-      return;
+export async function streamZstdTail(
+  path: string,
+  maxTailBytes = ZSTD_TAIL_BUDGET_BYTES,
+): Promise<string | undefined> {
+  let data: Buffer;
+  try {
+    if (statSync(path).size > ZSTD_MAX_FILE_BYTES) {
+      return undefined;
     }
-    const timer = setTimeout(() => resolve(undefined), ZSTD_STREAM_TIMEOUT_MS);
-    timer.unref();
-    try {
-      const text = decodeZstdFrames(data, ZSTD_TAIL_BUDGET_BYTES) ?? "";
-      const lines: string[] = [];
-      let total = 0;
-      for (const line of text.split("\n")) {
-        lines.push(line);
-        total += line.length + 1;
-        while (total > ZSTD_TAIL_BUDGET_BYTES || lines.length > MAX_HISTORY_EVENTS) {
-          const dropped = lines.shift();
-          if (dropped === undefined) break;
-          total -= dropped.length + 1;
-        }
+    data = readFileSync(path);
+  } catch {
+    return undefined;
+  }
+  const deadlineMs = Date.now() + ZSTD_STREAM_TIMEOUT_MS;
+  try {
+    const text = await decodeZstdFramesTailAsync(data, maxTailBytes, deadlineMs);
+    if (text === undefined) return undefined;
+    const lines: string[] = [];
+    let total = 0;
+    for (const line of text.split("\n")) {
+      lines.push(line);
+      total += line.length + 1;
+      while (total > maxTailBytes || lines.length > MAX_HISTORY_EVENTS) {
+        const dropped = lines.shift();
+        if (dropped === undefined) break;
+        total -= dropped.length + 1;
       }
-      while (lines.length && !lines[0].trim()) lines.shift();
-      clearTimeout(timer);
-      resolve(lines.join("\n"));
-    } catch {
-      clearTimeout(timer);
-      resolve(undefined);
     }
-  });
+    while (lines.length && !lines[0].trim()) lines.shift();
+    return lines.join("\n");
+  } catch {
+    return undefined;
+  }
 }
 
 /** Path of a session's durable log, so callers can cheaply watch it for growth. */
