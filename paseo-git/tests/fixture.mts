@@ -7,6 +7,27 @@ import type { GitRun } from "../server/git-ops.ts";
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * Hermetic git environment shared by all test runners: provides deterministic
+ * author/committer identity so tests pass on Linux CI without global git
+ * config (e.g. cloned repos without local user.name/user.email), and ignores
+ * host global/system gitconfig (such as commit.gpgsign).
+ */
+const TEST_GIT_ENV = {
+  LC_ALL: "C",
+  GIT_OPTIONAL_LOCKS: "0",
+  // Sequence continues must not launch an interactive editor when the
+  // suite runs without a TTY (git defaults to vi).
+  GIT_EDITOR: "true",
+  GIT_SEQUENCE_EDITOR: "true",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_AUTHOR_NAME: "李四",
+  GIT_AUTHOR_EMAIL: "li@example.com",
+  GIT_COMMITTER_NAME: "李四",
+  GIT_COMMITTER_EMAIL: "li@example.com",
+} as const;
+
 /** Test runner against the real git binary, mirroring server/git-runner.ts. */
 export const testRun: GitRun = async (args, cwd, timeoutMs = 15_000) => {
   const { stdout } = await execFileAsync("git", [...args], {
@@ -15,12 +36,7 @@ export const testRun: GitRun = async (args, cwd, timeoutMs = 15_000) => {
     maxBuffer: 64 * 1024 * 1024,
     env: {
       ...process.env,
-      LC_ALL: "C",
-      GIT_OPTIONAL_LOCKS: "0",
-      // Sequence continues must not launch an interactive editor when the
-      // suite runs without a TTY (git defaults to vi).
-      GIT_EDITOR: "true",
-      GIT_SEQUENCE_EDITOR: "true",
+      ...TEST_GIT_ENV,
     },
   });
   return stdout;
@@ -38,6 +54,7 @@ export interface FixtureRepo {
 function commitEnv(date: string) {
   return {
     ...process.env,
+    ...TEST_GIT_ENV,
     GIT_AUTHOR_NAME: "张三",
     GIT_AUTHOR_EMAIL: "zhang@example.com",
     GIT_COMMITTER_NAME: "李四",
