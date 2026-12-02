@@ -217,6 +217,7 @@ export interface DispatcherOptions {
   /** Injectable media pipeline for tests. */
   readRaw?: (cliPath: string, messageId: string) => Promise<Record<string, unknown> | null>;
   download?: (options: { cliPath: string; messageId: string; fileKey: string; type: "image" | "file"; maxBytes?: number }) => Promise<{ bytes: Buffer; extension: string }>;
+  resolveFfmpeg?: () => string | null;
   extractFrames?: (videoPath: string, ffmpeg: string, maxFrames?: number) => Promise<Buffer[]>;
   /** Interactive-card patcher for the progress card (injectable in tests). */
   updateCard?: (options: { cliPath: string; messageId: string; card: Record<string, unknown> }) => Promise<void>;
@@ -383,6 +384,7 @@ export function createDispatcher(options: DispatcherOptions) {
   const readThreadRootDetail = options.readThreadRootDetail || readMessageDetail;
   const readRaw = options.readRaw || readRawContent;
   const download = options.download || downloadMessageResource;
+  const findFfmpeg = options.resolveFfmpeg || resolveFfmpeg;
   const extractFrames = options.extractFrames || extractVideoFrames;
   const log =
     options.log ||
@@ -1110,7 +1112,7 @@ export function createDispatcher(options: DispatcherOptions) {
           type: "file",
           maxBytes: 50 * 1024 * 1024,
         });
-        const ffmpeg = resolveFfmpeg();
+        const ffmpeg = findFfmpeg();
         if (!ffmpeg) return;
         const dir = mkdtempSync(join(tmpdir(), "lark-bot-video-"));
         try {

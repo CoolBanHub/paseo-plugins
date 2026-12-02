@@ -995,6 +995,7 @@ console.log(JSON.stringify({ ok: false, error: { message: "unexpected argv" } })
       readRaw: async (_cli, id) =>
         id === "om_vid" ? { file_key: "file_v3_def" } : null,
       download: async () => ({ bytes: Buffer.from("fake-mp4"), extension: ".mp4" }),
+      resolveFfmpeg: () => "/fake/ffmpeg",
       extractFrames: async () => [Buffer.from("f1"), Buffer.from("f2")],
       reply: async () => null,
     });

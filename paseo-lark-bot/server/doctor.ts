@@ -1,4 +1,4 @@
-import { accessSync, constants, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { formatCronTime } from "./cron.ts";
 
@@ -32,7 +32,18 @@ export function renderDoctorReport(checks: DoctorCheck[]): string {
 
 export function checkDataDir(dir: string): DoctorCheck {
   try {
-    mkdirSync(dir, { recursive: true });
+    const stats = statSync(dir);
+    if (!stats.isDirectory()) {
+      return { level: "fail", label: "数据目录", detail: `${dir} 不是目录` };
+    }
+  } catch (error) {
+    return {
+      level: "fail",
+      label: "数据目录",
+      detail: `不存在或无法访问：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  try {
     const probe = join(dir, `.doctor-${process.pid}`);
     writeFileSync(probe, "ok");
     rmSync(probe, { force: true });

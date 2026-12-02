@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { accessSync, constants, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -9,9 +9,14 @@ const execFileAsync = promisify(execFile);
 const DOWNLOAD_TIMEOUT_MS = 60_000;
 const FRAME_TIMEOUT_MS = 60_000;
 
-/** ffmpeg candidates the daemon can reach regardless of its PATH. */
-export function resolveFfmpeg(): string | null {
-  for (const candidate of ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]) {
+/** ffmpeg candidates the daemon can reach: PATH first, then Homebrew prefixes. */
+export function resolveFfmpeg(env: NodeJS.ProcessEnv = process.env): string | null {
+  const candidates: string[] = [];
+  for (const dir of (env.PATH || "").split(delimiter)) {
+    if (dir) candidates.push(join(dir, "ffmpeg"));
+  }
+  candidates.push("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg");
+  for (const candidate of candidates) {
     try {
       accessSync(candidate, constants.X_OK);
       return candidate;

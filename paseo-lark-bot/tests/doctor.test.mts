@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkDataDir, renderDoctorReport, runDoctorChecks, type DoctorDeps } from "../server/doctor.ts";
+import { resolveFfmpeg } from "../server/media.ts";
 
 function deps(overrides: Partial<DoctorDeps> = {}): DoctorDeps {
   return {
@@ -17,7 +18,7 @@ function deps(overrides: Partial<DoctorDeps> = {}): DoctorDeps {
     cardConsumerError: null,
     bindingCount: 1,
     providerCount: 2,
-    ffmpegPath: "/opt/homebrew/bin/ffmpeg",
+    ffmpegPath: process.execPath,
     pluginDataDir: "/tmp/lark-bot-data",
     cronJobs: [],
     pendingQuestions: 0,
@@ -27,9 +28,14 @@ function deps(overrides: Partial<DoctorDeps> = {}): DoctorDeps {
 
 describe("doctor", () => {
   it("passes a healthy setup", () => {
-    const checks = runDoctorChecks(deps());
-    assert.equal(checks.every((check) => check.level === "pass"), true, JSON.stringify(checks));
-    assert.match(renderDoctorReport(checks), /全部检查通过/);
+    const dir = mkdtempSync(join(tmpdir(), "lark-bot-doctor-healthy-"));
+    try {
+      const checks = runDoctorChecks(deps({ pluginDataDir: dir }));
+      assert.equal(checks.every((check) => check.level === "pass"), true, JSON.stringify(checks));
+      assert.match(renderDoctorReport(checks), /全部检查通过/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("reports failures and warnings with actionable details", () => {
@@ -53,14 +59,29 @@ describe("doctor", () => {
     assert.match(report, /ffmpeg/);
   });
 
-  it("detects an unwritable data directory", () => {
+  it("detects an unwritable or missing data directory", () => {
     const root = mkdtempSync(join(tmpdir(), "lark-bot-doctor-"));
     try {
-      const check = checkDataDir(join(root, "nested"));
+      const nested = join(root, "nested");
+      assert.equal(checkDataDir(nested).level, "fail");
+      mkdirSync(nested, { recursive: true });
+      const check = checkDataDir(nested);
       assert.equal(check.level, "pass");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
     assert.equal(checkDataDir("/proc/nope").level, "fail");
+  });
+
+  it("resolves ffmpeg from PATH before Homebrew fallbacks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-bot-ffmpeg-"));
+    try {
+      const bin = join(dir, "ffmpeg");
+      writeFileSync(bin, "#!/bin/sh\nexit 0\n");
+      chmodSync(bin, 0o755);
+      assert.equal(resolveFfmpeg({ PATH: dir }), bin);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
