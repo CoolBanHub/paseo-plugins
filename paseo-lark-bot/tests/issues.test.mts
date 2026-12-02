@@ -730,6 +730,53 @@ describe("issue tracker", () => {
     }
   });
 
+  it("statusFor fails closed with null when Base read throws or returns empty", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      let mode: "throw" | "empty" | "closed" = "throw";
+      const logs: string[] = [];
+      const fake = fakeRun((args) => {
+        if (args.includes("+record-list")) {
+          return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+        }
+        if (args.includes("+record-batch-create")) {
+          return { ok: true, data: { record_id_list: ["rec_1"] } };
+        }
+        if (args.includes("+record-get")) {
+          if (mode === "throw") throw new Error("base unreachable");
+          if (mode === "empty") {
+            return { ok: true, data: { fields: ["状态"], data: [], record_id_list: [] } };
+          }
+          return { ok: true, data: { fields: ["状态"], data: [["已关闭"]], record_id_list: ["rec_1"] } };
+        }
+        return { ok: true, data: {} };
+      });
+      const current = values({ larkCliPath: process.execPath });
+      const tracker = createIssueTracker({
+        readValues: async () => current,
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run: fake.run,
+        log: (message) => logs.push(message),
+      });
+      tracker.observe(rootEvent(), binding(), current);
+      await waitFor(() => tracker.recordForTopic(CHAT, THREAD) !== null);
+      assert.equal(tracker.recordFor("rec_1")?.status, "待处理");
+
+      assert.equal(await tracker.statusFor("rec_1", current), null);
+      assert.ok(logs.some((entry) => entry.includes("读取 Base 状态失败")));
+
+      mode = "empty";
+      assert.equal(await tracker.statusFor("rec_1", current), null);
+
+      mode = "closed";
+      assert.equal(await tracker.statusFor("rec_1", current), "已关闭");
+      assert.equal(tracker.recordFor("rec_1")?.status, "已关闭");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("parses a record list for /issues and builds a record URL", async () => {
     const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
     try {

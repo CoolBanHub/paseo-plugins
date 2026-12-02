@@ -325,8 +325,8 @@ export interface IssueTracker {
   release(recordId: string, operatorOpenId: string, values?: BotValues): Promise<IssueRecord | null>;
   /**
    * Re-read the authoritative Base status before a card action runs. Returns
-   * the local mapping when the read fails, so a transient Base error does not
-   * block an otherwise valid click.
+   * null when the record is unknown or the Base cannot be read (fail closed),
+   * so callers do not act on a potentially stale local mapping.
    */
   statusFor(recordId: string, values?: BotValues): Promise<IssueStatus | null>;
   close(recordId: string, operatorOpenId: string, reason: string | null, values?: BotValues): Promise<IssueRecord | null>;
@@ -1756,10 +1756,20 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     const record = byRecord.get(recordId);
     if (!record) return null;
     try {
-      return (await readRecordStatus(current, record)) ?? record.status;
+      const status = await readRecordStatus(current, record);
+      if (!status) {
+        log("未能从 Base 读到问题状态，不回退本地缓存", recordId);
+        return null;
+      }
+      if (record.status !== status) {
+        record.status = status;
+        record.updatedAt = now();
+        scheduleSave();
+      }
+      return status;
     } catch (error) {
-      log("读取 Base 状态失败，按本地状态继续", errorDetail(error));
-      return record.status;
+      log("读取 Base 状态失败，不回退本地缓存", errorDetail(error));
+      return null;
     }
   }
 
