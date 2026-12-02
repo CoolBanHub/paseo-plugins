@@ -6,7 +6,7 @@
 
 - **配置与密钥**：全部存在 `$PASEO_HOME/plugin-data/claude-models/`——`providers.json`（0600）与 `keys/<id>.secret`（0600）。API Key 不进 Paseo 配置、不回传渲染端（界面只显示末四位提示）。
 - **模型注入**：通过 `paseo.config.patch` 写入 Claude provider 的 `additionalModels`。菜单 ID 带 `cm:` 前缀和 Provider 作用域（如 `cm:glm/glm-4.6`，网关模型如 `cm:gw/openai/gpt-4o`），description 带「自定义模型 · 」标记用于幂等同步；用户自己在设置里加的条目永远保留。
-- **请求路由**：`agent.create` 标记选中的模型，`agent.session_open` 钩子把会话 env 的 `ANTHROPIC_BASE_URL` 指向插件内置的 127.0.0.1 代理桥，并注入每会话随机的 capability 作为 `ANTHROPIC_AUTH_TOKEN`（桥只存其 SHA-256）。桥按每个请求 body 里的 `model` 字段找到所属 Provider（`cm:` 后第一段是 Provider 作用域；无作用域的历史 ID 与裸模型 ID 解析到第一个列出它的 Provider，其所属 Provider 被禁用 / 删除后自动落到下一个），带用户自己的 Key 直连厂商。
+- **请求路由**：`agent.create.before` 标记选中的模型，`agent.open.before` 钩子把会话 env 的 `ANTHROPIC_BASE_URL` 指向插件内置的 127.0.0.1 代理桥，并注入每会话随机的 capability 作为 `ANTHROPIC_AUTH_TOKEN`（桥只存其 SHA-256）。桥按每个请求 body 里的 `model` 字段找到所属 Provider（`cm:` 后第一段是 Provider 作用域；无作用域的历史 ID 与裸模型 ID 解析到第一个列出它的 Provider，其所属 Provider 被禁用 / 删除后自动落到下一个），带用户自己的 Key 直连厂商。
 - **协议**：Anthropic 兼容端点（DeepSeek/GLM/Kimi/百炼等）原样直通；OpenAI Chat 兼容端点经 Anthropic↔Chat 协议转换（转换器与 SSE 工具移植自 cc-switch / paseo-team-work 的同源实现，MIT 许可）。
 - **会话环境**：同时设置 `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL`、`CLAUDE_CODE_SUBAGENT_MODEL`（强/快模型按 `-pro/-max` 与 `-air/-flash/-mini` 等后缀识别，可在设置里显式指定）、按真实上下文窗口设置 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` / `CLAUDE_CODE_MAX_CONTEXT_TOKENS`，并清空继承的 `ANTHROPIC_*` / `AWS_*` / `DEEPSEEK_*` / `Z_AI_*` 等凭据，避免串线。
 - **1M 长上下文**：模型 ID 末尾加 `[1m]`（如 `glm-5.3[1m]`）即 Claude Code 的 1M 窗口开关——菜单里是独立条目，转发时桥自动剥掉该标识，厂商看到的仍是原始 ID；配合该条目的上下文窗口（如 1000000）设置自动压缩阈值。
@@ -15,7 +15,7 @@
 
 ## 前置条件
 
-- Paseo ≥ 0.15.3，且 Claude provider 可用（已安装 Claude Code）；
+- Paseo ≥ 0.18.2，且 Claude provider 可用（已安装 Claude Code）；
 - 至少一个厂商的 API Key，或一个自建的兼容端点（本地 http 端点仅允许回环地址）。
 
 ## 使用

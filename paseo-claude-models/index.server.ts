@@ -118,7 +118,7 @@ export default function contribute(server: PluginServerContext) {
 
   // A new Claude session on one of our models: tell the session-open hook,
   // which has no model of its own, to put it on the bridge.
-  const removeCreate = server.before("agent.create", ({ request }) => {
+  const removeCreate = server.addHook("agent.create.before", async ({ request }) => {
     if (request.config.internal) return;
     if (request.config.provider !== "claude") return;
     const model = request.config.model;
@@ -127,7 +127,7 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  const removeSessionOpen = server.before("agent.session_open", async ({ request }, context) => {
+  const removeSessionOpen = server.addHook("agent.open.before", async ({ request }, context) => {
     if (request.provider !== "claude") return;
     // Any Claude session activity is a chance to heal the menu.
     void ensureSynced(context.paseo);
@@ -161,10 +161,14 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  const removeClosed = server.on("agent.closed", (event) => bridge.release(event.agent.id));
-  const removeArchived = server.on("agent.archived", (event) => bridge.release(event.agent.id));
+  const removeClosed = server.addHook("agent.close.after", async (event) => {
+    bridge.release(event.agent.id);
+  });
+  const removeArchived = server.addHook("agent.archive.after", async (event) => {
+    bridge.release(event.agent.id);
+  });
   // Any agent activity is a chance to heal the menu after a restart.
-  const removeTurnStarted = server.on("agent.turn_started", (event, context) => {
+  const removeTurnStarted = server.addHook("agent.turn.before", async (event, context) => {
     if (event.agent.provider === "claude") void ensureSynced(context.paseo);
   });
 
