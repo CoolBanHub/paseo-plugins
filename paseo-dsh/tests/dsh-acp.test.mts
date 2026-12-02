@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -897,4 +897,56 @@ test("revertFilesFromReceiptLog isolates broken chains per path in multi-file se
   const remaining = readFileSync(logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   assert.equal(remaining.length, 2);
   assert.ok(remaining.every((r: { path: string }) => r.path === fileA));
+});
+
+test("revertFilesFromReceiptLog keeps symlinks intact, preserves file mode, and uses unique backup names", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-revert-fs-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const logPath = join(dir, "session.jsonl");
+
+  // 1. Symlink: must not follow or replace it.
+  const target = join(dir, "target.txt");
+  const link = join(dir, "link.txt");
+  writeFileSync(target, "after");
+  symlinkSync(target, link);
+  appendFileSync(logPath, `${JSON.stringify({
+    sessionId: "s3",
+    path: link,
+    beforeB64: Buffer.from("before").toString("base64"),
+    afterDigest: sha256("after"),
+    seq: 1,
+  })}\n`);
+  const symRes = revertFilesFromReceiptLog(logPath, undefined, undefined);
+  assert.deepEqual(symRes.undone, []);
+  assert.equal(symRes.skipped.length, 1);
+  assert.match(symRes.skipped[0], /符号链接/);
+  assert.ok(lstatSync(link).isSymbolicLink());
+  assert.equal(readFileSync(target, "utf8"), "after");
+
+  // 2. Mode preservation + unique backup names for two rapid reverts.
+  const script = join(dir, "run.sh");
+  writeFileSync(script, "v2");
+  chmodSync(script, 0o755);
+  const log2 = join(dir, "session2.jsonl");
+  appendFileSync(log2, `${JSON.stringify({
+    sessionId: "s4",
+    path: script,
+    beforeB64: Buffer.from("v0").toString("base64"),
+    afterDigest: sha256("v1"),
+    seq: 1,
+  })}\n`);
+  appendFileSync(log2, `${JSON.stringify({
+    sessionId: "s4",
+    path: script,
+    beforeB64: Buffer.from("v1").toString("base64"),
+    afterDigest: sha256("v2"),
+    seq: 2,
+  })}\n`);
+  const res = revertFilesFromReceiptLog(log2, undefined, undefined);
+  assert.deepEqual(res.undone, [script, script]);
+  assert.deepEqual(res.skipped, []);
+  assert.equal(readFileSync(script, "utf8"), "v0");
+  assert.equal(statSync(script).mode & 0o777, 0o755);
+  const backups = readdirSync(dir).filter((name) => name.startsWith("run.sh.dsh-backup-"));
+  assert.equal(backups.length, 2, `expected 2 distinct backups, got: ${backups.join(", ")}`);
 });

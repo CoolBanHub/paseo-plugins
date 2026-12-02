@@ -1,7 +1,9 @@
 import { spawn, spawnSync } from "node:child_process";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -2623,7 +2625,18 @@ export function revertFilesFromReceiptLog(
         continue;
       }
       try {
-        const current = existsSync(path)
+        let stat: ReturnType<typeof lstatSync> | undefined;
+        try {
+          stat = lstatSync(path);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        if (stat?.isSymbolicLink()) {
+          brokenPaths.add(path);
+          skipped.push(`${path}（符号链接，未回滚）`);
+          continue;
+        }
+        const current = stat
           ? createHash("sha256").update(readFileSync(path)).digest("hex")
           : undefined;
         if (receipt.afterDigest !== undefined && current !== receipt.afterDigest) {
@@ -2631,12 +2644,13 @@ export function revertFilesFromReceiptLog(
           skipped.push(`${path}（内容已变化，未回滚）`);
           continue;
         }
+        const backupName = () => `${path}.dsh-backup-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
         if (receipt.absentBefore === true) {
           if (current === undefined) {
             skipped.push(`${path}（已不存在）`);
             continue;
           }
-          const backup = `${path}.dsh-backup-${Date.now().toString(36)}`;
+          const backup = backupName();
           renameSync(path, backup);
           consumed.add(index);
           undone.push(`${path}（移至 ${backup}）`);
@@ -2646,11 +2660,13 @@ export function revertFilesFromReceiptLog(
           skipped.push(`${path}（无快照）`);
           continue;
         }
+        const mode = stat ? Number(stat.mode) & 0o777 : 0o600;
         const staged = `${path}.dsh-restore-${randomUUID()}`;
-        writeFileSync(staged, Buffer.from(receipt.beforeB64, "base64"), { mode: 0o600 });
+        writeFileSync(staged, Buffer.from(receipt.beforeB64, "base64"), { mode });
+        chmodSync(staged, mode);
         let backup: string | undefined;
         if (current !== undefined) {
-          backup = `${path}.dsh-backup-${Date.now().toString(36)}`;
+          backup = backupName();
           renameSync(path, backup);
         }
         try {
