@@ -151,8 +151,8 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
         if (nextStatus.ok) {
           const nextLog = await logRpc({ repoPath, ref: scope, limit: PAGE_SIZE, skip: 0, path: pathFilter });
           setLog(nextLog);
+          setCommitRefreshKey((key) => key + 1);
         }
-        setCommitRefreshKey((key) => key + 1);
         if (!options.quiet && (!nextStatus.ok || !nextBranches.ok)) {
           const message = nextStatus.error ?? nextBranches.error ?? "读取仓库状态失败";
           if (/not a git repository/i.test(message)) {
@@ -199,12 +199,15 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scope, pathFilter]);
 
+  const notARepo = status !== null && !status.ok && /not a git repository/i.test(status.error ?? "");
+
   useEffect(() => {
+    if (!directory || notARepo) return;
     const timer = setInterval(() => {
       void refresh({ quiet: true });
     }, AUTO_REFRESH_MS);
     return () => clearInterval(timer);
-  }, [refresh]);
+  }, [directory, notARepo, refresh]);
 
   useEffect(() => {
     if (!selectedHash) {
@@ -553,7 +556,6 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
   /** Identity key → label, so rows disambiguate the same way the filter options do. */
   const authorLabels = useMemo(() => new Map(authors.map((author) => [author.key, author.label])), [authors]);
 
-  const notARepo = status !== null && !status.ok && /not a git repository/i.test(status.error ?? "");
   const loading = status === null && directory !== null;
   const dirtyCount = status?.ok ? status.staged + status.unstaged + status.untracked : 0;
   const sequenceActive = sequence?.ok === true && sequence.kind !== "none" ? sequence : null;
@@ -644,7 +646,9 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
         )}
 
         <View style={{ flex: 1, flexDirection: "column", minWidth: 0 }}>
-          {mainTab === "changes" ? (
+          {notARepo ? (
+            <EmptyState theme={theme} directory={directory ?? ""} />
+          ) : mainTab === "changes" ? (
             <CommitPanel
               theme={theme}
               repoPath={directory}
@@ -654,8 +658,6 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
               onMutated={() => void refresh({ quiet: true })}
               onCommitAndPush={() => void onPush(false)}
             />
-          ) : notARepo ? (
-            <EmptyState theme={theme} directory={directory ?? ""} />
           ) : (
             <>
               {/* Toolbar — filters sit inline, like IDEA's Git Log filter bar.

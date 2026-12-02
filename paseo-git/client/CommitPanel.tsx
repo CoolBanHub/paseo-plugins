@@ -142,7 +142,7 @@ export function CommitPanel({
         ]);
         setChanges(nextChanges);
         setStashes(nextStashes);
-        if (!nextChanges.ok && !quiet) {
+        if (!nextChanges.ok && !quiet && !/not a git repository/i.test(nextChanges.error ?? "")) {
           toast.error(nextChanges.error?.split("\n")[0] ?? "读取改动失败");
         }
       } catch (err) {
@@ -155,8 +155,12 @@ export function CommitPanel({
     [repoPath],
   );
 
+  const loadedRepoRef = useRef<string | null>(null);
+
   useEffect(() => {
-    void load();
+    const quiet = loadedRepoRef.current === repoPath;
+    loadedRepoRef.current = repoPath;
+    void load(quiet);
     if (repoPath) {
       recentRpc({ repoPath })
         .then((result) => setRecentMessages(result.ok ? result.messages : []))
