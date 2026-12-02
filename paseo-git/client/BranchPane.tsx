@@ -230,7 +230,7 @@ export function BranchPane({
         ) : null}
 
         <SectionRow theme={theme} title="本地" count={filteredLocals.length} expanded={localsExpanded} onToggle={() => setLocalsExpanded((v) => !v)}>
-          <IconButton icon="Plus" label="新建分支" theme={theme} size={13} disabled={busy !== null} onPress={() => setCreateBranchFrom(null)} />
+          <IconButton icon="Plus" label="新建分支" theme={theme} size={13} disabled={busy !== null} onPress={() => setShowCreateBranch(true)} />
         </SectionRow>
         {localsExpanded ? (
           <>
@@ -277,7 +277,7 @@ export function BranchPane({
 
         <View style={{ height: 4 }} />
         <SectionRow theme={theme} title="标签" count={filteredTags.length} expanded={tagsExpanded} onToggle={() => setTagsExpanded((v) => !v)}>
-          <IconButton icon="Plus" label="新建标签" theme={theme} size={13} disabled={busy !== null} onPress={() => setTagFromCommit(null)} />
+          <IconButton icon="Plus" label="新建标签" theme={theme} size={13} disabled={busy !== null} onPress={() => setShowCreateTag(true)} />
         </SectionRow>
         {tagsExpanded
           ? filteredTags.map((tag) => (
