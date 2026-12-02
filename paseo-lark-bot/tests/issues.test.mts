@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -953,6 +953,287 @@ describe("issue tracker", () => {
       assert.ok(update);
       assert.ok(update.includes("bascnTest"));
       assert.ok(!update.includes("bascnOther"));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("issue store persistence", () => {
+  it("keeps valid records and skipped entries when some entries are malformed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-store-"));
+    try {
+      const storePath = join(dir, "records.json");
+      const baseStorePath = join(dir, "bases.json");
+      await writeFile(
+        storePath,
+        JSON.stringify({
+          version: 1,
+          records: [
+            {
+              recordId: "rec_ok_1",
+              chatId: CHAT,
+              rootMessageId: "om_ok_1",
+              threadId: "omt_ok_1",
+              requesterOpenId: USER,
+              title: "合法问题一",
+              status: "处理中",
+              baseToken: "bascnTest",
+              tableId: "tblTest",
+              lastActiveAt: 100,
+              messageCount: 2,
+              mediaSynced: [],
+              updatedAt: 100,
+            },
+            {
+              recordId: "",
+              chatId: CHAT,
+              rootMessageId: "om_bad_1",
+              status: "非法状态",
+            },
+            {
+              recordId: "rec_ok_2",
+              chatId: CHAT,
+              rootMessageId: "om_ok_2",
+              threadId: "omt_ok_2",
+              requesterOpenId: USER,
+              title: "合法问题二",
+              status: "待验收",
+              baseToken: "bascnTest",
+              tableId: "tblTest",
+              lastActiveAt: 200,
+              messageCount: 1,
+              mediaSynced: [],
+              updatedAt: 200,
+            },
+          ],
+          skipped: [
+            { chatId: CHAT, topicKey: "omt_skip_ok", reason: "闲聊", at: 100 },
+            { chatId: "", topicKey: "" },
+          ],
+        }),
+      );
+      const logs: string[] = [];
+      const fake = fakeRun((args) => {
+        if (args.includes("+record-list")) {
+          return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+        }
+        if (args.includes("+record-batch-create")) {
+          return { ok: true, data: { record_id_list: ["rec_new"] } };
+        }
+        return { ok: true, data: {} };
+      });
+      const current = values({ larkCliPath: process.execPath });
+      const tracker = createIssueTracker({
+        readValues: async () => current,
+        storePath,
+        baseStorePath,
+        run: fake.run,
+        log: (message) => logs.push(message),
+      });
+
+      assert.equal(tracker.recordFor("rec_ok_1")?.title, "合法问题一");
+      assert.equal(tracker.recordFor("rec_ok_2")?.status, "待验收");
+      assert.ok(logs.some((entry) => entry.includes("无效条目")));
+
+      // Skipped topic remains skipped and does not create a Base record.
+      tracker.observe(
+        rootEvent({ message_id: "om_skip_ok", thread_id: "omt_skip_ok" }),
+        binding(),
+        current,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(fake.calls.some((args) => args.includes("+record-batch-create")), false);
+
+      // Saving a new record keeps the previously valid records intact on disk.
+      tracker.observe(rootEvent(), binding(), current);
+      await waitFor(() => tracker.recordFor("rec_new") !== null);
+      tracker.flush();
+
+      const saved = JSON.parse(await readFile(storePath, "utf8")) as {
+        records: Array<{ recordId: string }>;
+        skipped: Array<{ topicKey: string }>;
+      };
+      assert.deepEqual(
+        saved.records.map((entry) => entry.recordId),
+        ["rec_ok_1", "rec_ok_2", "rec_new"],
+      );
+      assert.deepEqual(
+        saved.skipped.map((entry) => entry.topicKey),
+        ["omt_skip_ok"],
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("backs up a corrupt non-JSON record store instead of silently overwriting it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-store-"));
+    try {
+      const storePath = join(dir, "records.json");
+      const baseStorePath = join(dir, "bases.json");
+      const corruptContent = "{not valid json at all";
+      await writeFile(storePath, corruptContent);
+      const logs: string[] = [];
+      const fake = fakeRun((args) => {
+        if (args.includes("+record-list")) {
+          return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+        }
+        if (args.includes("+record-batch-create")) {
+          return { ok: true, data: { record_id_list: ["rec_fresh"] } };
+        }
+        return { ok: true, data: {} };
+      });
+      const current = values({ larkCliPath: process.execPath });
+      const tracker = createIssueTracker({
+        readValues: async () => current,
+        storePath,
+        baseStorePath,
+        now: () => 1_700_000_000_000,
+        run: fake.run,
+        log: (message) => logs.push(message),
+      });
+
+      tracker.observe(rootEvent(), binding(), current);
+      await waitFor(() => tracker.recordFor("rec_fresh") !== null);
+      tracker.flush();
+
+      const files = await readdir(dir);
+      const backupName = files.find((name) => name.startsWith("records.json.corrupt-"));
+      assert.ok(backupName, "corrupt file must be backed up rather than overwritten");
+      assert.equal(await readFile(join(dir, backupName), "utf8"), corruptContent);
+      assert.ok(logs.some((entry) => entry.includes("损坏")));
+
+      // New records can still persist cleanly to the active store path.
+      const reloaded = createIssueTracker({
+        readValues: async () => current,
+        storePath,
+        baseStorePath,
+        run: fake.run,
+      });
+      assert.equal(reloaded.recordFor("rec_fresh")?.rootMessageId, ROOT);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("backs up a record store with an invalid envelope instead of overwriting it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-store-"));
+    try {
+      const storePath = join(dir, "records.json");
+      const corruptContent = JSON.stringify({ version: 99, records: [] });
+      await writeFile(storePath, corruptContent);
+      const fake = fakeRun();
+      const current = values({ larkCliPath: process.execPath });
+      const tracker = createIssueTracker({
+        readValues: async () => current,
+        storePath,
+        baseStorePath: join(dir, "bases.json"),
+        now: () => 1_700_000_000_123,
+        run: fake.run,
+      });
+      tracker.flush();
+
+      const files = await readdir(dir);
+      const backupName = files.find((name) => name.startsWith("records.json.corrupt-"));
+      assert.ok(backupName);
+      assert.equal(await readFile(join(dir, backupName), "utf8"), corruptContent);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves valid base configs and backs up a corrupt base store file", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-store-"));
+    try {
+      const baseStorePath = join(dir, "bases.json");
+      await writeFile(
+        baseStorePath,
+        JSON.stringify({
+          version: 1,
+          bases: {
+            oc_valid: {
+              version: 1,
+              baseToken: "bascnGood",
+              tableId: "tblGood",
+              baseUrl: "https://example.feishu.cn/base/bascnGood",
+              name: "问题跟踪",
+              createdAt: 100,
+            },
+            oc_broken: { version: 1, baseToken: "", tableId: "" },
+          },
+        }),
+      );
+      const emptyValues = values({
+        larkCliPath: process.execPath,
+        chats: [binding({ chatId: "oc_valid", issueBaseToken: "", issueTableId: "", issueBaseUrl: "" })],
+      });
+      const fake = fakeRun();
+      const tracker = createIssueTracker({
+        readValues: async () => emptyValues,
+        storePath: join(dir, "records.json"),
+        baseStorePath,
+        now: () => 1_700_000_000_456,
+        run: fake.run,
+      });
+      const good = await tracker.config("oc_valid", emptyValues);
+      assert.equal(good?.baseToken, "bascnGood");
+
+      // Now overwrite with invalid JSON and verify it gets backed up instead of wiped.
+      const corruptBase = "{corrupt base store";
+      await writeFile(baseStorePath, corruptBase);
+      assert.equal(await tracker.config("oc_valid", emptyValues), null);
+      const files = await readdir(dir);
+      const backupName = files.find((name) => name.startsWith("bases.json.corrupt-"));
+      assert.ok(backupName);
+      assert.equal(await readFile(join(dir, backupName), "utf8"), corruptBase);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to overwrite a corrupt record store when backup cannot be created", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-store-"));
+    try {
+      const storePath = join(dir, "records.json");
+      const timestamp = 1_700_000_000_999;
+      const corruptContent = "{still broken";
+      await writeFile(storePath, corruptContent);
+      // Pre-occupy every backup candidate so renameSync cannot succeed.
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        const suffix = attempt === 0 ? String(timestamp) : `${timestamp}-${attempt}`;
+        await writeFile(`${storePath}.corrupt-${suffix}`, "existing-backup");
+      }
+      const logs: string[] = [];
+      const fake = fakeRun((args) => {
+        if (args.includes("+record-list")) {
+          return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+        }
+        if (args.includes("+record-batch-create")) {
+          return { ok: true, data: { record_id_list: ["rec_blocked"] } };
+        }
+        return { ok: true, data: {} };
+      });
+      const current = values({ larkCliPath: process.execPath });
+      const tracker = createIssueTracker({
+        readValues: async () => current,
+        storePath,
+        baseStorePath: join(dir, "bases.json"),
+        now: () => timestamp,
+        run: fake.run,
+        log: (message) => logs.push(message),
+      });
+
+      tracker.observe(rootEvent(), binding(), current);
+      await waitFor(() => tracker.recordFor("rec_blocked") !== null);
+      tracker.flush();
+
+      assert.equal(
+        await readFile(storePath, "utf8"),
+        corruptContent,
+        "corrupt store must remain untouched when backup fails",
+      );
+      assert.ok(logs.some((entry) => entry.includes("禁止覆盖")));
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

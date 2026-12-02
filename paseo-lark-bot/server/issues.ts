@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -204,9 +204,9 @@ export const issueBaseConfigSchema = z.object({
 export type IssueBaseConfig = z.output<typeof issueBaseConfigSchema>;
 
 /** Per-chat auto-created Base coordinates; explicit binding fields win. */
-const baseStoreSchema = z.object({
+const baseStoreEnvelopeSchema = z.object({
   version: z.number().default(1),
-  bases: z.record(z.string(), issueBaseConfigSchema).default({}),
+  bases: z.record(z.string(), z.unknown()).default({}),
 });
 
 const issueRecordSchema = z.object({
@@ -235,10 +235,10 @@ const skippedTopicSchema = z.object({
   at: z.number().default(0),
 });
 
-const recordStoreSchema = z.object({
+const recordStoreEnvelopeSchema = z.object({
   version: z.number().default(RECORD_STORE_VERSION),
-  records: z.array(issueRecordSchema).default([]),
-  skipped: z.array(skippedTopicSchema).default([]),
+  records: z.array(z.unknown()).default([]),
+  skipped: z.array(z.unknown()).default([]),
 });
 
 export interface IssueQueryItem {
@@ -381,15 +381,51 @@ export function formatIssueDateTime(ms: number, timeZone = ISSUE_TIME_ZONE): str
   return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}`;
 }
 
-function readJson<T>(path: string | undefined, schema: z.ZodType<T>): T | null {
-  if (!path) return null;
+type JsonFileResult =
+  | { status: "missing" }
+  | { status: "ok"; data: unknown }
+  | { status: "corrupt"; reason: string }
+  | { status: "io-error"; reason: string };
+
+function isNotFoundError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "ENOENT"
+  );
+}
+
+function readJsonFile(path: string | undefined): JsonFileResult {
+  if (!path) return { status: "missing" };
+  let text: string;
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8"));
-    const result = schema.safeParse(parsed);
-    return result.success ? result.data : null;
-  } catch {
-    return null;
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    if (isNotFoundError(error)) return { status: "missing" };
+    return { status: "io-error", reason: errorDetail(error) };
   }
+  try {
+    return { status: "ok", data: JSON.parse(text) as unknown };
+  } catch (error) {
+    return { status: "corrupt", reason: errorDetail(error) };
+  }
+}
+
+/** Rename a corrupt store file aside so a subsequent save never overwrites it. */
+function backupCorruptFile(path: string, timestamp: number): string | null {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const suffix = attempt === 0 ? String(timestamp) : `${timestamp}-${attempt}`;
+    const target = `${path}.corrupt-${suffix}`;
+    if (existsSync(target)) continue;
+    try {
+      renameSync(path, target);
+      return target;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 function writeJsonAtomic(path: string | undefined, value: unknown): void {
@@ -520,19 +556,76 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
   /** recordId:messageId pairs currently uploading, to keep sync single-shot. */
   const mediaInFlight = new Set<string>();
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  let storeWriteBlocked = false;
   let warnedMissingBase = false;
   const readRaw = options.readRaw ?? readRawContent;
   const download = options.download ?? downloadMessageResource;
 
-  const stored = readJson(options.storePath, recordStoreSchema);
-  if (stored) {
-    for (const record of stored.records.slice(-MAX_RECORDS)) {
+  function quarantineCorruptStore(path: string, label: string, reason: string): boolean {
+    const backup = backupCorruptFile(path, now());
+    if (backup) {
+      log(`${label}损坏，已备份后重置`, { path, backup, reason });
+      return true;
+    }
+    log(`${label}损坏且备份失败，已禁止覆盖原文件`, { path, reason });
+    return false;
+  }
+
+  function loadRecordStore(): void {
+    const path = options.storePath;
+    const raw = readJsonFile(path);
+    if (raw.status === "missing") return;
+    if (raw.status === "io-error") {
+      storeWriteBlocked = true;
+      log("读取问题记录文件失败，已禁止覆盖保存", { path, reason: raw.reason });
+      return;
+    }
+    if (raw.status === "corrupt") {
+      if (path && !quarantineCorruptStore(path, "问题记录文件", raw.reason)) {
+        storeWriteBlocked = true;
+      }
+      return;
+    }
+    const envelope = recordStoreEnvelopeSchema.safeParse(raw.data);
+    if (!envelope.success || envelope.data.version !== RECORD_STORE_VERSION) {
+      const reason = envelope.success
+        ? `不支持的存储版本：${envelope.data.version}`
+        : envelope.error.issues[0]?.message ?? "顶层结构无效";
+      if (path && !quarantineCorruptStore(path, "问题记录文件", reason)) {
+        storeWriteBlocked = true;
+      }
+      return;
+    }
+    let droppedRecords = 0;
+    const validRecords: IssueRecord[] = [];
+    for (const item of envelope.data.records) {
+      const parsed = issueRecordSchema.safeParse(item);
+      if (parsed.success) validRecords.push(parsed.data);
+      else droppedRecords += 1;
+    }
+    let droppedSkipped = 0;
+    const validSkipped: Array<z.output<typeof skippedTopicSchema>> = [];
+    for (const item of envelope.data.skipped) {
+      const parsed = skippedTopicSchema.safeParse(item);
+      if (parsed.success) validSkipped.push(parsed.data);
+      else droppedSkipped += 1;
+    }
+    if (droppedRecords > 0 || droppedSkipped > 0) {
+      log("问题记录文件包含无效条目，已跳过损坏项并保留其余记录", {
+        path,
+        droppedRecords,
+        droppedSkipped,
+      });
+    }
+    for (const record of validRecords.slice(-MAX_RECORDS)) {
       register(record, false);
     }
-    for (const entry of stored.skipped.slice(-MAX_RECORDS)) {
+    for (const entry of validSkipped.slice(-MAX_RECORDS)) {
       skipped.set(`${entry.chatId}:${entry.topicKey}`, entry);
     }
   }
+
+  loadRecordStore();
 
   function register(record: IssueRecord, persist = true): void {
     records.set(record.recordId, record);
@@ -555,7 +648,7 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
   }
 
   function scheduleSave(): void {
-    if (!options.storePath || saveTimer) return;
+    if (!options.storePath || storeWriteBlocked || saveTimer) return;
     saveTimer = setTimeout(() => {
       saveTimer = null;
       flush();
@@ -568,7 +661,7 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
-    if (!options.storePath) return;
+    if (!options.storePath || storeWriteBlocked) return;
     writeJsonAtomic(options.storePath, {
       version: RECORD_STORE_VERSION,
       records: [...records.values()].slice(-MAX_RECORDS),
@@ -637,8 +730,41 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     };
   }
 
-  function baseStore(): { version: number; bases: Record<string, IssueBaseConfig> } {
-    return readJson(options.baseStorePath, baseStoreSchema) ?? { version: 1, bases: {} };
+  function readBaseStore(): {
+    store: { version: number; bases: Record<string, IssueBaseConfig> };
+    writable: boolean;
+  } {
+    const empty = { version: 1, bases: {} as Record<string, IssueBaseConfig> };
+    const path = options.baseStorePath;
+    const raw = readJsonFile(path);
+    if (raw.status === "missing") return { store: empty, writable: true };
+    if (raw.status === "io-error") {
+      log("读取问题跟踪表配置文件失败，已禁止覆盖保存", { path, reason: raw.reason });
+      return { store: empty, writable: false };
+    }
+    if (raw.status === "corrupt") {
+      const backedUp = path ? quarantineCorruptStore(path, "问题跟踪表配置文件", raw.reason) : true;
+      return { store: empty, writable: backedUp };
+    }
+    const envelope = baseStoreEnvelopeSchema.safeParse(raw.data);
+    if (!envelope.success || envelope.data.version !== 1) {
+      const reason = envelope.success
+        ? `不支持的存储版本：${envelope.data.version}`
+        : envelope.error.issues[0]?.message ?? "顶层结构无效";
+      const backedUp = path ? quarantineCorruptStore(path, "问题跟踪表配置文件", reason) : true;
+      return { store: empty, writable: backedUp };
+    }
+    const bases: Record<string, IssueBaseConfig> = {};
+    let dropped = 0;
+    for (const [chatId, entry] of Object.entries(envelope.data.bases)) {
+      const parsed = issueBaseConfigSchema.safeParse(entry);
+      if (parsed.success) bases[chatId] = parsed.data;
+      else dropped += 1;
+    }
+    if (dropped > 0) {
+      log("问题跟踪表配置文件包含无效条目，已跳过损坏项并保留其余配置", { path, dropped });
+    }
+    return { store: { version: 1, bases }, writable: true };
   }
 
   async function loadConfig(values?: BotValues, chatId = ""): Promise<IssueBaseConfig | null> {
@@ -646,17 +772,19 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     const binding = current.chats.find((chat) => chat.chatId === chatId);
     const fromBinding = binding ? configFromBinding(binding) : null;
     if (fromBinding) return fromBinding;
-    return baseStore().bases[chatId] ?? null;
+    return readBaseStore().store.bases[chatId] ?? null;
   }
 
   function saveLocalConfig(config: IssueBaseConfig, chatId: string): void {
-    const store = baseStore();
+    const { store, writable } = readBaseStore();
+    if (!writable) return;
     store.bases[chatId] = config;
     writeJsonAtomic(options.baseStorePath, store);
   }
 
   function forgetBase(chatId: string): void {
-    const store = baseStore();
+    const { store, writable } = readBaseStore();
+    if (!writable) return;
     if (!(chatId in store.bases)) return;
     delete store.bases[chatId];
     writeJsonAtomic(options.baseStorePath, store);
