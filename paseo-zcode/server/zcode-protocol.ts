@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 /**
  * Client for the ZCode Protocol ("zcode app-server --stdio").
@@ -102,6 +103,7 @@ export class ZcodeProtocolClient {
   private stateListeners = new Set<(update: ZcodeStateUpdate) => void>();
   private serverRequestListeners = new Set<(request: ZcodeServerRequest) => boolean>();
   private buffer = "";
+  private stdoutDecoder = new StringDecoder("utf8");
   private closed = false;
   readonly exitPromise: Promise<void>;
   private exitResolve: () => void = () => {};
@@ -172,6 +174,8 @@ export class ZcodeProtocolClient {
     this.pending.clear();
     if (!this.closed) {
       this.child = undefined;
+      this.buffer = "";
+      this.stdoutDecoder = new StringDecoder("utf8");
       for (const listener of this.exitListeners) {
         try {
           listener({ code, signal, ...(spawnError ? { spawnError } : {}) });
@@ -184,20 +188,24 @@ export class ZcodeProtocolClient {
   }
 
   private handleStdout(chunk: Buffer) {
-    this.buffer += chunk.toString();
+    this.buffer += this.stdoutDecoder.write(chunk);
     let index: number;
     while ((index = this.buffer.indexOf("\n")) >= 0) {
       const line = this.buffer.slice(0, index).trim();
       this.buffer = this.buffer.slice(index + 1);
       if (!line) continue;
-      let message: Record<string, unknown>;
+      let parsed: unknown;
       try {
-        message = JSON.parse(line);
+        parsed = JSON.parse(line);
       } catch {
         this.log("[zcode] unparseable line: " + line.slice(0, 200));
         continue;
       }
-      this.handleMessage(message);
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        this.log("[zcode] unparseable line: " + line.slice(0, 200));
+        continue;
+      }
+      this.handleMessage(parsed as Record<string, unknown>);
     }
   }
 
