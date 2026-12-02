@@ -4,22 +4,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { GitRun } from "../server/git-ops.ts";
+import { DEFAULT_GIT_ENV } from "../server/git-runner.ts";
 
 const execFileAsync = promisify(execFile);
 
 /**
- * Hermetic git environment shared by all test runners: provides deterministic
- * author/committer identity so tests pass on Linux CI without global git
- * config (e.g. cloned repos without local user.name/user.email), and ignores
- * host global/system gitconfig (such as commit.gpgsign).
+ * Hermetic git environment shared by all test runners: mirrors production
+ * `DEFAULT_GIT_ENV` (non-interactive editors, LC_ALL=C, optional locks off),
+ * provides deterministic author/committer identity so tests pass on Linux CI
+ * without global git config, and ignores host global/system gitconfig.
  */
 const TEST_GIT_ENV = {
-  LC_ALL: "C",
-  GIT_OPTIONAL_LOCKS: "0",
-  // Sequence continues must not launch an interactive editor when the
-  // suite runs without a TTY (git defaults to vi).
-  GIT_EDITOR: "true",
-  GIT_SEQUENCE_EDITOR: "true",
+  ...DEFAULT_GIT_ENV,
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_AUTHOR_NAME: "李四",

@@ -77,7 +77,8 @@ merge/rebase/cherry-pick banners.
   `directory` via `useWorkspace` and calls the daemon over typed zod RPC
   contracts (`shared/contracts.ts`).
 - Server: handlers run `git` through the SDK's `execCommand`
-  (`server/git-runner.ts`) with `LC_ALL=C` and `GIT_OPTIONAL_LOCKS=0`;
+  (`server/git-runner.ts`) with `LC_ALL=C`, `GIT_OPTIONAL_LOCKS=0`,
+  `GIT_EDITOR=true`, and `GIT_SEQUENCE_EDITOR=true`;
   every invocation also carries `-c core.quotepath=false` so non-ASCII
   paths print verbatim. Parsing lives in `server/git-ops.ts` with runner
   injection so tests exercise the real git binary. Working-tree changes
