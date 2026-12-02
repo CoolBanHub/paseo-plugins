@@ -1591,6 +1591,40 @@ export async function gitCherryPick(
   );
 }
 
+const CONFLICT_MARKER = /^(?:<{7}(?: |$)|={7}$|>{7}(?: |$))/m;
+
+async function unmergedPaths(run: GitRun, root: string): Promise<string[]> {
+  try {
+    const body = await runChecked(run, ["diff", "--name-only", "-z", "--diff-filter=U"], root);
+    return body.split("\0").filter((path) => path.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Stage only unmerged conflict paths whose conflict markers have been cleared.
+ * Avoids `git add -u` so unrelated working-tree WIP is never pulled into the
+ * sequencer commit, and refuses to auto-stage files that still have conflict
+ * markers (or unmerged binary files that were not explicitly resolved/staged).
+ */
+async function stageResolvedConflicts(run: GitRun, root: string): Promise<string | null> {
+  const paths = await unmergedPaths(run, root);
+  if (paths.length === 0) return null;
+  const unresolved: string[] = [];
+  for (const rel of paths) {
+    const text = await readTextSafe(pathJoin(root, rel));
+    if (text !== null && (text.includes("\0") || CONFLICT_MARKER.test(text))) {
+      unresolved.push(rel);
+    }
+  }
+  if (unresolved.length > 0) {
+    return `仍有未解决的冲突：${unresolved.join("、")}`;
+  }
+  await runChecked(run, ["add", "-A", "--", ...paths], root, 30_000);
+  return null;
+}
+
 export async function gitSequenceAction(
   run: GitRun,
   cwd: string,
@@ -1614,14 +1648,10 @@ export async function gitSequenceAction(
       await runChecked(run, [verb, "--skip"], root, 60_000);
       return { ok: true, error: null, message: "已跳过该步骤" };
     }
-    // continue: resolved conflicts must be staged first (git refuses otherwise)
-    if (sequence !== "merge") {
-      try {
-        await runChecked(run, ["add", "-u"], root, 30_000);
-      } catch {
-        // nothing to stage; the sequencer itself will complain if it disagrees
-      }
-    }
+    // continue: only stage unmerged paths whose conflicts are actually resolved;
+    // never run `git add -u`, which would sweep unrelated WIP into the commit.
+    const unresolvedError = await stageResolvedConflicts(run, root);
+    if (unresolvedError !== null) return failed(unresolvedError);
     const verb = sequence === "merge" ? "merge" : sequence === "rebase" ? "rebase" : "cherry-pick";
     await runChecked(run, [verb, "--continue"], root, 60_000);
     const label = sequence === "merge" ? "合并" : sequence === "rebase" ? "变基" : "拣选";

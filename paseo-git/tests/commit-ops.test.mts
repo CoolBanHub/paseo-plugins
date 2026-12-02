@@ -421,6 +421,103 @@ test("cherry-pick 冲突进入拣选状态", async () => {
   });
 });
 
+test("cherry-pick 继续只暂存已解决的冲突路径，不带入工作区无关 WIP", async () => {
+  await withFixtureRepo(async (repo) => {
+    await cleanTree(repo.root);
+    await git(repo.root, "checkout", "-b", "cp-wip-src", repo.hashes.c1!);
+    await writeFile(join(repo.root, "hello.txt"), "picked-version\n", "utf8");
+    await git(repo.root, "add", "hello.txt");
+    await git(repo.root, "commit", "-m", "拣选来源修改");
+    const pickHash = (await git(repo.root, "rev-parse", "HEAD")).trim();
+
+    await git(repo.root, "checkout", "main");
+    await writeFile(join(repo.root, "hello.txt"), "main-version\n", "utf8");
+    await git(repo.root, "add", "hello.txt");
+    await git(repo.root, "commit", "-m", "main 修改");
+
+    // 1) Resolved via gitConflictResolve + unrelated tracked WIP in feature.txt
+    const cp1 = await gitCherryPick(testRun, repo.root, [pickHash]);
+    assert.equal(cp1.ok, true, cp1.error ?? "");
+    assert.equal(cp1.conflicts, true);
+
+    await writeFile(join(repo.root, "feature.txt"), "unrelated-wip\n", "utf8");
+
+    // Unresolved conflict markers must be rejected instead of auto-staged.
+    const premature = await gitSequenceAction(testRun, repo.root, "cherryPick", "continue");
+    assert.equal(premature.ok, false, "未解决冲突标记时不能继续提交");
+
+    const resolved = await gitConflictResolve(testRun, repo.root, "hello.txt", "theirs");
+    assert.equal(resolved.ok, true, resolved.error ?? "");
+
+    const cont1 = await gitSequenceAction(testRun, repo.root, "cherryPick", "continue");
+    assert.equal(cont1.ok, true, cont1.error ?? "");
+
+    const files1 = (await git(repo.root, "show", "--name-only", "--format=", "HEAD")).trim().split("\n");
+    assert.deepEqual(files1, ["hello.txt"], "拣选提交不得包含无关 WIP 文件");
+    const changes1 = await gitChanges(testRun, repo.root);
+    assert.deepEqual(
+      changes1.entries.map((entry) => [entry.path, entry.staged]),
+      [["feature.txt", false]],
+      "无关 WIP 仍保留在工作区且未被暂存",
+    );
+
+    // 2) Manually edited conflict file (no markers, not yet staged) + unrelated WIP
+    await git(repo.root, "reset", "--hard", "HEAD~1");
+    await writeFile(join(repo.root, "feature.txt"), "unrelated-wip-2\n", "utf8");
+    const cp2 = await gitCherryPick(testRun, repo.root, [pickHash]);
+    assert.equal(cp2.ok, true, cp2.error ?? "");
+    assert.equal(cp2.conflicts, true);
+
+    await writeFile(join(repo.root, "hello.txt"), "manually-merged\n", "utf8");
+    const cont2 = await gitSequenceAction(testRun, repo.root, "cherryPick", "continue");
+    assert.equal(cont2.ok, true, cont2.error ?? "");
+
+    const files2 = (await git(repo.root, "show", "--name-only", "--format=", "HEAD")).trim().split("\n");
+    assert.deepEqual(files2, ["hello.txt"], "手工解决后继续只暂存冲突路径");
+    assert.equal(await readFile(join(repo.root, "hello.txt"), "utf8"), "manually-merged\n");
+    const changes2 = await gitChanges(testRun, repo.root);
+    assert.deepEqual(
+      changes2.entries.map((entry) => [entry.path, entry.staged]),
+      [["feature.txt", false]],
+      "无关 WIP 不被手工解决后的继续吞入",
+    );
+  });
+});
+
+test("rebase 继续不会用 add -u 把无关 WIP 吞入重放提交", async () => {
+  await withFixtureRepo(async (repo) => {
+    await cleanTree(repo.root);
+    await git(repo.root, "checkout", "-b", "rb-wip-target", repo.hashes.c1!);
+    await writeFile(join(repo.root, "hello.txt"), "target\n", "utf8");
+    await writeFile(join(repo.root, "unrelated.txt"), "base-unrelated\n", "utf8");
+    await git(repo.root, "add", "hello.txt", "unrelated.txt");
+    await git(repo.root, "commit", "-m", "目标修改");
+
+    await git(repo.root, "checkout", "-b", "rb-wip-mine", repo.hashes.c1!);
+    await writeFile(join(repo.root, "hello.txt"), "mine\n", "utf8");
+    await git(repo.root, "add", "hello.txt");
+    await git(repo.root, "commit", "-m", "我的修改");
+
+    const rb = await gitRebase(testRun, repo.root, "rb-wip-target");
+    assert.equal(rb.ok, true, rb.error ?? "");
+    assert.equal(rb.conflicts, true);
+
+    const resolved = await gitConflictResolve(testRun, repo.root, "hello.txt", "ours");
+    assert.equal(resolved.ok, true, resolved.error ?? "");
+
+    // Introduce unrelated unstaged WIP on a tracked file while rebase is paused.
+    await writeFile(join(repo.root, "unrelated.txt"), "unrelated-rebase-wip\n", "utf8");
+    const cont = await gitSequenceAction(testRun, repo.root, "rebase", "continue");
+    assert.equal(cont.ok, false, "存在未暂存无关 WIP 时 rebase --continue 应拒绝而非静默吞入");
+    const changes = await gitChanges(testRun, repo.root);
+    const wip = changes.entries.find((entry) => entry.path === "unrelated.txt");
+    assert.ok(wip && !wip.staged, "无关 WIP 未被自动暂存");
+
+    await git(repo.root, "checkout", "--", "unrelated.txt");
+    await gitSequenceAction(testRun, repo.root, "rebase", "abort");
+  });
+});
+
 test("gitReset 三种模式", async () => {
   await withFixtureRepo(async (repo) => {
     const soft = await gitReset(testRun, repo.root, repo.hashes.c2!, "soft");
