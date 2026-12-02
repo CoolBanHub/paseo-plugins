@@ -119,13 +119,33 @@ export async function reviewIssueStatusWithModel(options: {
         autoArchive: true,
       },
     });
-    if (!handle) return null;
-    const result = await handle.run(prompt, {
-      timeoutMs: options.timeoutMs ?? REVIEW_TIMEOUT_MS,
-    });
+    if (!handle) {
+      options.log?.("workspace 不可用，跳过问题状态判断");
+      return null;
+    }
+    const timeoutMs = options.timeoutMs ?? REVIEW_TIMEOUT_MS;
+    const result = await handle.run(prompt, { timeoutMs });
+    if (result.status === "timeout") {
+      options.log?.(
+        `问题状态模型判断超时（超过 ${Math.round(timeoutMs / 1000)}s）`,
+        result.error ?? undefined,
+      );
+      return null;
+    }
+    if (result.status === "error") {
+      options.log?.("问题状态模型调用失败", result.error ?? "智能体执行出错");
+      return null;
+    }
+    if (result.status === "permission") {
+      options.log?.("问题状态模型调用失败", "等待权限确认");
+      return null;
+    }
     const parsed = parseIssueStatusReview(result.lastMessage);
     if (!parsed) {
-      options.log?.("问题状态模型返回无法解析", result.lastMessage?.slice(0, 120));
+      options.log?.(
+        "问题状态模型返回无法解析",
+        result.lastMessage ? result.lastMessage.slice(0, 120) : "空响应",
+      );
     }
     return parsed;
   } catch (error) {
