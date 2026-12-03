@@ -233,7 +233,13 @@ const skippedTopicSchema = z.object({
   topicKey: z.string().min(1),
   reason: z.string().default(""),
   at: z.number().default(0),
+  /**
+   * Set aside as a pure consultation rather than rejected: no record until
+   * the discussion turns into a problem or a change request.
+   */
+  consultation: z.boolean().default(false),
 });
+type SkippedTopic = z.output<typeof skippedTopicSchema>;
 
 const recordStoreEnvelopeSchema = z.object({
   version: z.number().default(RECORD_STORE_VERSION),
@@ -297,8 +303,13 @@ export interface IssueTracker {
   observe(event: LarkMessageEvent, binding: ChatBinding, values?: BotValues): void;
   /** First @ in a topic: 待处理 → 处理中 (never reopens a closed item). */
   markWorking(event: LarkMessageEvent, binding: ChatBinding, values?: BotValues): void;
-  /** Force-register the current topic, bypassing the AI gate. */
-  registerTopic(event: LarkMessageEvent, binding: ChatBinding, values?: BotValues): Promise<IssueRecord | null>;
+  /** Force-register the current topic, bypassing the AI gate; `type` skips the keyword classifier too. */
+  registerTopic(
+    event: LarkMessageEvent,
+    binding: ChatBinding,
+    values?: BotValues,
+    options?: { type?: IssueType },
+  ): Promise<IssueRecord | null>;
   /** A turn finished: update the progress column, leave the status alone. */
   updateProgress(input: {
     chatId: string;
@@ -338,6 +349,12 @@ export interface IssueTracker {
   ): Promise<IssueQueryResult>;
   recordFor(recordId: string): IssueRecord | null;
   recordForTopic(chatId: string, topicKey: string): IssueRecord | null;
+  /**
+   * True when the topic was classified as a consultation and therefore has
+   * no record. Such a topic stays out of the ledger until it is registered
+   * with a 问题/需求 type (see `registerTopic`).
+   */
+  isConsultation(chatId: string, topicKey: string): boolean;
   /** The one ledger for this chat (binding config first, auto-created next). */
   config(chatId: string, values?: BotValues): Promise<IssueBaseConfig | null>;
   /** Create the fixed ledger with the bot identity and grant chat access. */
@@ -550,7 +567,7 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
   const lastActivityWrite = new Map<string, number>();
   const backfilledChats = new Set<string>();
   const backfillInFlight = new Set<string>();
-  const skipped = new Map<string, { chatId: string; topicKey: string; reason: string; at: number }>();
+  const skipped = new Map<string, SkippedTopic>();
   /** Tables whose 附件 column was checked (and created when missing). */
   const attachmentFieldChecked = new Set<string>();
   /** recordId:messageId pairs currently uploading, to keep sync single-shot. */
@@ -680,14 +697,26 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     return keys.some((key) => key && skipped.has(`${chatId}:${key}`));
   }
 
-  function markSkipped(chatId: string, topicKey: string, reason: string): void {
-    skipped.set(`${chatId}:${topicKey}`, { chatId, topicKey, reason, at: now() });
+  function markSkipped(
+    chatId: string,
+    keys: Array<string | null | undefined>,
+    reason: string,
+    consultation = false,
+  ): void {
+    const at = now();
+    for (const key of keys) {
+      if (key) skipped.set(`${chatId}:${key}`, { chatId, topicKey: key, reason, at, consultation });
+    }
     while (skipped.size > MAX_RECORDS) {
       const oldest = skipped.keys().next().value;
       if (!oldest) break;
       skipped.delete(oldest);
     }
     scheduleSave();
+  }
+
+  function isConsultation(chatId: string, topicKey: string): boolean {
+    return skipped.get(`${chatId}:${topicKey}`)?.consultation === true;
   }
 
   function clearSkipped(chatId: string, keys: Array<string | null | undefined>): void {
@@ -939,26 +968,48 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     return record;
   }
 
-  async function classifyTopic(
-    text: string,
-    binding: ChatBinding,
-    values: BotValues,
-    topicKey: string,
-  ): Promise<{ skip: boolean; type?: IssueType }> {
-    if (!binding.issueAiClassify || !options.classify) return { skip: false };
-    const classification = await options.classify({
-      text,
-      binding,
-      values,
-      topicKey,
-    });
-    if (!classification) return { skip: false };
-    if (!classification.track) {
-      markSkipped(binding.chatId, topicKey, classification.reason);
-      log(`AI 判断不纳入问题跟踪：${clip(text, 60)}`);
+  /**
+   * Decide whether a new topic belongs in the ledger and with which type.
+   * A pure consultation is not a ledger item, so it is set aside (under both
+   * topic ids, so a later event carrying either one finds it) instead of
+   * rejected: a change request later in the same topic can still register it.
+   * The keyword classifier only fills an empty type (AI off, or the model
+   * unsure) and reads the short title, like the `类型` backfill.
+   */
+  async function gateTopic(input: {
+    text: string;
+    title: string;
+    binding: ChatBinding;
+    values: BotValues;
+    topicKey: string;
+    /** Raw root/thread ids a set-aside marker should answer to. */
+    skipKeys: Array<string | null | undefined>;
+  }): Promise<{ skip: boolean; type?: IssueType }> {
+    const { binding } = input;
+    let type: IssueType | undefined;
+    let reason = "咨询类话题";
+    if (binding.issueAiClassify && options.classify) {
+      const classification = await options.classify({
+        text: input.text,
+        binding,
+        values: input.values,
+        topicKey: input.topicKey,
+      });
+      if (classification && !classification.track) {
+        markSkipped(binding.chatId, [input.topicKey], classification.reason);
+        log(`AI 判断不纳入问题跟踪：${clip(input.text, 60)}`);
+        return { skip: true };
+      }
+      type = classification?.type ?? undefined;
+      if (classification?.reason) reason = classification.reason;
+    }
+    type ??= classifyIssueType(input.title);
+    if (type === "咨询") {
+      markSkipped(binding.chatId, input.skipKeys, reason, true);
+      log(`咨询类话题不登记到问题跟踪：${clip(input.text, 60)}`);
       return { skip: true };
     }
-    return { skip: false, type: classification.type ?? undefined };
+    return { skip: false, type };
   }
 
   function creationKeys(chatId: string, rootMessageId: string, threadId: string | null): string[] {
@@ -1001,7 +1052,7 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     event: LarkMessageEvent,
     binding: ChatBinding,
     values: BotValues,
-    mode: { force?: boolean } = {},
+    mode: { force?: boolean; type?: IssueType } = {},
   ): Promise<IssueRecord | null> {
     const rootMessageId = event.root_id || event.message_id;
     const threadId = event.thread_id || null;
@@ -1019,8 +1070,15 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
       const title = sanitizeTopicText(event.content, 60) || "未命名话题";
       try {
         const gate = mode.force
-          ? { skip: false, type: undefined as IssueType | undefined }
-          : await classifyTopic(sanitizeTopicText(event.content, 1200), binding, values, key);
+          ? { skip: false, type: mode.type }
+          : await gateTopic({
+              text: sanitizeTopicText(event.content, 1200),
+              title,
+              binding,
+              values,
+              topicKey: key,
+              skipKeys: [rootMessageId, threadId],
+            });
         if (gate.skip) return null;
         const config = await ensureBase(values, event.chat_id);
         if (!config) return null;
@@ -1066,7 +1124,7 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     binding: ChatBinding,
     values: BotValues,
     rootMessageId: string,
-    mode: { force?: boolean } = {},
+    mode: { force?: boolean; type?: IssueType } = {},
   ): Promise<IssueRecord | null> {
     const threadId = event.thread_id || null;
     const existing = find(event.chat_id, rootMessageId) ?? (threadId ? find(event.chat_id, threadId) : null);
@@ -1088,13 +1146,15 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
         const detail = await readRoot(cli, rootMessageId);
         const title = sanitizeTopicText(detail?.text ?? "", 60) || "未命名话题";
         const gate = mode.force
-          ? { skip: false, type: undefined as IssueType | undefined }
-          : await classifyTopic(
-              sanitizeTopicText(detail?.text ?? "", 1200),
+          ? { skip: false, type: mode.type }
+          : await gateTopic({
+              text: sanitizeTopicText(detail?.text ?? "", 1200),
+              title,
               binding,
               values,
-              rootMessageId,
-            );
+              topicKey: rootMessageId,
+              skipKeys: [rootMessageId, threadId],
+            });
         if (gate.skip) return null;
         const config = await ensureBase(values, event.chat_id);
         if (!config) return null;
@@ -1142,15 +1202,17 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     event: LarkMessageEvent,
     binding: ChatBinding,
     values?: BotValues,
+    options: { type?: IssueType } = {},
   ): Promise<IssueRecord | null> {
     const current = await valuesFor(values);
     const rootMessageId = event.root_id || event.message_id;
     const threadId = event.thread_id || null;
     clearSkipped(event.chat_id, [threadId, rootMessageId, event.message_id]);
+    const mode = { force: true, ...options };
     if (event.root_id) {
-      return ensureFromRootMessage(event, binding, current, event.root_id, { force: true });
+      return ensureFromRootMessage(event, binding, current, event.root_id, mode);
     }
-    return ensureRecord(event, binding, current, { force: true });
+    return ensureRecord(event, binding, current, mode);
   }
 
   async function noteActivity(
@@ -2004,6 +2066,7 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     query,
     recordFor,
     recordForTopic,
+    isConsultation,
     config: (chatId: string, values?: BotValues) => loadConfig(values, chatId),
     createBase,
     verifyBase,

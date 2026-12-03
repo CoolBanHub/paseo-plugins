@@ -191,6 +191,8 @@ describe("issue classification gate", () => {
       await new Promise((resolve) => setTimeout(resolve, 30));
       assert.equal(tracker.recordForTopic(CHAT, THREAD), null);
       assert.equal(fake.calls.some((args) => args.includes("+record-batch-create")), false);
+      // Rejected by the gate is not the same as set aside as a consultation.
+      assert.equal(tracker.isConsultation(CHAT, THREAD), false);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -221,6 +223,197 @@ describe("issue classification gate", () => {
       tracker.observe(rootEvent(), binding(), values());
       await waitFor(() => tracker.recordForTopic(CHAT, THREAD) !== null);
       assert.deepEqual(created?.["类型"], ["需求"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("consultation topics", () => {
+  const CONSULTATION = "现在生产环境1生成的邀请码会被人破解拿去用吗";
+  const pause = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+  const wrote = (calls: string[][], command: string) => calls.some((args) => args.includes(command));
+
+  /** Ledger fake with no existing rows; every create becomes rec_1. */
+  function ledgerFake(onCreate?: (fields: Record<string, unknown>) => void): ReturnType<typeof fakeRun> {
+    return fakeRun((args) => {
+      if (args.includes("+record-list")) {
+        return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+      }
+      if (args.includes("+record-batch-create")) {
+        const raw = args[args.indexOf("--json") + 1] ?? "{}";
+        onCreate?.((JSON.parse(raw) as { create_records: Record<string, unknown>[] }).create_records[0]!);
+        return { ok: true, data: { record_id_list: ["rec_1"] } };
+      }
+      return { ok: true, data: {} };
+    });
+  }
+
+  it("sets a consultation aside instead of recording it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const fake = ledgerFake();
+      const tracker = createIssueTracker({
+        readValues: async () => values(),
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run: fake.run,
+        classify: async () => ({ track: true, type: "咨询", reason: "只询问是否有风险" }),
+      });
+      tracker.observe(rootEvent({ content: CONSULTATION }), binding(), values());
+      await waitFor(() => tracker.isConsultation(CHAT, THREAD));
+      assert.equal(tracker.recordForTopic(CHAT, THREAD), null);
+      assert.equal(wrote(fake.calls, "+record-batch-create"), false);
+      // A later event may carry either topic id; both find the marker.
+      assert.equal(tracker.isConsultation(CHAT, ROOT), true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("sets aside a keyword consultation when the AI gate is off", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const fake = ledgerFake();
+      const current = values({ chats: [binding({ issueAiClassify: false })] });
+      const tracker = createIssueTracker({
+        readValues: async () => current,
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run: fake.run,
+      });
+      tracker.observe(rootEvent({ content: "这个功能怎么用？" }), current.chats[0]!, current);
+      await waitFor(() => tracker.isConsultation(CHAT, THREAD));
+      assert.equal(tracker.recordForTopic(CHAT, THREAD), null);
+      assert.equal(wrote(fake.calls, "+record-batch-create"), false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("sets aside a keyword consultation when the model is unsure of the type", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const fake = ledgerFake();
+      const tracker = createIssueTracker({
+        readValues: async () => values(),
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run: fake.run,
+        classify: async () => ({ track: true, type: null, reason: "" }),
+      });
+      tracker.observe(rootEvent({ content: "这个功能怎么用？" }), binding(), values());
+      await waitFor(() => tracker.isConsultation(CHAT, THREAD));
+      assert.equal(wrote(fake.calls, "+record-batch-create"), false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a consultation unregistered for later replies and @-mentions", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const fake = ledgerFake();
+      const tracker = createIssueTracker({
+        readValues: async () => values(),
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run: fake.run,
+        classify: async () => ({ track: true, type: "咨询", reason: "只询问是否有风险" }),
+      });
+      tracker.observe(rootEvent({ content: CONSULTATION }), binding(), values());
+      await waitFor(() => tracker.isConsultation(CHAT, THREAD));
+      tracker.observe(replyEvent({ content: "那测试环境的呢？" }), binding(), values());
+      tracker.markWorking(replyEvent({ message_id: "om_reply_2" }), binding(), values());
+      await pause();
+      assert.equal(tracker.recordForTopic(CHAT, THREAD), null);
+      assert.equal(wrote(fake.calls, "+record-batch-create"), false);
+      assert.equal(wrote(fake.calls, "+record-batch-update"), false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("registers a consultation on demand with the given type", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      let created: Record<string, unknown> | null = null;
+      const fake = ledgerFake((fields) => {
+        created = fields;
+      });
+      let classified = 0;
+      const tracker = createIssueTracker({
+        readValues: async () => values(),
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run: fake.run,
+        classify: async () => {
+          classified += 1;
+          return { track: true, type: "咨询", reason: "只询问是否有风险" };
+        },
+        readRoot: async () => ({
+          text: CONSULTATION,
+          senderOpenId: USER,
+          senderName: "测试",
+          messageType: "text",
+        }),
+      });
+      tracker.observe(rootEvent({ content: CONSULTATION }), binding(), values());
+      await waitFor(() => tracker.isConsultation(CHAT, THREAD));
+
+      const record = await tracker.registerTopic(replyEvent(), binding(), values(), { type: "需求" });
+      assert.equal(record?.recordId, "rec_1");
+      assert.match(String(created?.["标题"]), /邀请码/);
+      assert.deepEqual(created?.["类型"], ["需求"]);
+      assert.equal(tracker.recordForTopic(CHAT, THREAD)?.recordId, "rec_1");
+      assert.equal(tracker.isConsultation(CHAT, THREAD), false);
+      assert.equal(tracker.isConsultation(CHAT, ROOT), false);
+      // A forced registration bypasses the gate: only the root was classified.
+      assert.equal(classified, 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("remembers set-aside consultations across restarts", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const storePath = join(dir, "records.json");
+      const baseStorePath = join(dir, "base.json");
+      const first = ledgerFake();
+      const before = createIssueTracker({
+        readValues: async () => values(),
+        storePath,
+        baseStorePath,
+        run: first.run,
+        classify: async () => ({ track: true, type: "咨询", reason: "只询问是否有风险" }),
+      });
+      before.observe(rootEvent({ content: CONSULTATION }), binding(), values());
+      await waitFor(() => before.isConsultation(CHAT, THREAD));
+      before.flush();
+      const saved = JSON.parse(await readFile(storePath, "utf8")) as {
+        skipped: Array<{ topicKey: string; consultation: boolean }>;
+      };
+      assert.deepEqual(
+        saved.skipped.map((entry) => [entry.topicKey, entry.consultation]),
+        [
+          [ROOT, true],
+          [THREAD, true],
+        ],
+      );
+
+      const after = ledgerFake();
+      const reopened = createIssueTracker({
+        readValues: async () => values(),
+        storePath,
+        baseStorePath,
+        run: after.run,
+      });
+      assert.equal(reopened.isConsultation(CHAT, THREAD), true);
+      assert.equal(reopened.isConsultation(CHAT, ROOT), true);
+      reopened.observe(rootEvent({ content: CONSULTATION }), binding(), values());
+      await pause();
+      assert.equal(wrote(after.calls, "+record-batch-create"), false);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -1035,6 +1228,8 @@ describe("issue store persistence", () => {
       assert.equal(tracker.recordFor("rec_ok_1")?.title, "合法问题一");
       assert.equal(tracker.recordFor("rec_ok_2")?.status, "待验收");
       assert.ok(logs.some((entry) => entry.includes("无效条目")));
+      // Entries saved before consultations were told apart are plain rejections.
+      assert.equal(tracker.isConsultation(CHAT, "omt_skip_ok"), false);
 
       // Skipped topic remains skipped and does not create a Base record.
       tracker.observe(

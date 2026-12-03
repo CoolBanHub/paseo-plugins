@@ -1147,7 +1147,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                   </View>
                   <ToggleRow
                     label="采集此群话题"
-                    hint="新话题根消息（未 @ 也写）登记到本会话的 Base，@ 时推进状态。仅话题群有意义；普通群会把每条消息都当新话题"
+                    hint="新话题根消息（未 @ 也写）登记到本会话的 Base（咨询类话题除外），@ 时推进状态。仅话题群有意义；普通群会把每条消息都当新话题"
                     value={chat.issueTracking === "auto"}
                     onChange={(value) => {
                       patchBinding(chat.chatId, { issueTracking: value ? "auto" : "off" });
@@ -1166,7 +1166,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                       ) : null}
                       <ToggleRow
                         label="AI 判断是否纳入并分类"
-                        hint="新话题先用「跟踪 AI 模型」（未单独配置时用绑定主模型）判断是否属于问题/需求并给出类型；模型失败时回退关键词。每个新话题多一次小模型调用"
+                        hint="新话题先用「跟踪 AI 模型」（未单独配置时用绑定主模型）判断是否属于问题/需求并给出类型；咨询类话题不进表，之后讨论里提出修改才补登记（多一次复核调用）；模型失败时回退关键词"
                         value={chat.issueAiClassify}
                         onChange={(value) =>
                           patchBinding(chat.chatId, { issueAiClassify: value })

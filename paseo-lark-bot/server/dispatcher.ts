@@ -1,6 +1,7 @@
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import type { LarkCardActionEvent, LarkMessageEvent, LarkReactionEvent } from "./lark-events.ts";
 import { normalizeReactionEvent, type NormalizedReactionEvent } from "./lark-events.ts";
+import { reviewConsultationWithModel } from "./issue-classifier.ts";
 import { reviewIssueStatusWithModel } from "./issue-status-reviewer.ts";
 import {
   addReaction,
@@ -124,6 +125,7 @@ import {
   type IssueCardStatusAction,
 } from "./issue-card.ts";
 import {
+  classifyIssueType,
   createIssueOutboxWatcher,
   formatIssueList,
   issueAiModelChoice,
@@ -132,6 +134,7 @@ import {
   type IssueRecord,
   type IssueStatus,
   type IssueTracker,
+  type IssueType,
 } from "./issues.ts";
 
 export type TurnEndedEvent = PluginHookEvents["agent.turn.after"] & {
@@ -327,6 +330,15 @@ const ISSUE_STATUS_HINT =
  * later statuses (待验收/已修复/已发布/已关闭) must not be moved backwards.
  */
 const ISSUE_STATUS_REVIEWABLE = new Set(["待处理", "处理中"]);
+
+/**
+ * Cheap local prefilter before spending a model call on an ambient comment
+ * in a topic that was set aside as a consultation: only wording that could
+ * ask for a change or report a bug re-judges the topic. A follow-up @ skips
+ * it — the turn it starts costs far more than the check.
+ */
+const ISSUE_PROMOTION_HINT =
+  /改|加上|加个|加一|加下|增加|新增|添加|修复|修一下|修掉|修好|修了|帮修|去修|要修|得修|调整|优化|完善|升级|更新|替换|换成|去掉|删掉|删除|移除|关掉|开启|实现|开发|部署|上线|发版|解决|处理|搞定|支持|做成|做一下|弄一下|麻烦|帮忙|帮我|能不能|可不可以|能否|可否|建议|需求|最好|希望|bug|漏洞|风险|隐患|有问题|不对|不行|有误|不正确|报错|异常|失败|崩溃|闪退|无法|不能|没生效|不生效|复现|fix|implement|deploy|update/iu;
 
 /**
  * A completed turn is not always a completed fix. For multi-step work the
@@ -590,6 +602,8 @@ export function createDispatcher(options: DispatcherOptions) {
   const issueActionRuns = new Map<string, number>();
   /** Avoid concurrent model reviews for the same record. */
   const issueStatusReviewing = new Set<string>();
+  /** In-flight consultation reviews per topic; turn-end waits for them. */
+  const consultationReviews = new Map<string, Promise<IssueRecord | null>>();
 
   const sessions = createSessionRegistry({
     paseo: options.paseo,
@@ -1237,6 +1251,106 @@ export function createDispatcher(options: DispatcherOptions) {
     }
   }
 
+  /** Last few thread messages, speaker-labeled, for the issue AI passes. */
+  function recentIssueComments(
+    topicKey: string,
+    requesterOpenId: string | null,
+  ): Array<{ sender: string; text: string }> {
+    return (topicHistory.get(topicKey) ?? [])
+      .slice(-10)
+      .filter((entry) => entry.text.trim() && !entry.text.trim().startsWith("/"))
+      .map((entry) => ({
+        sender:
+          entry.senderType === "机器人"
+            ? "机器人"
+            : entry.senderId === requesterOpenId
+              ? "提出人"
+              : "成员",
+        text: entry.text,
+      }));
+  }
+
+  /**
+   * A consultation is not a ledger item until the discussion turns into
+   * work: someone asks for a change, or the thread confirms a bug that has
+   * to be handled. Re-judge the topic with the new message and the recent
+   * discussion; only an explicit 问题/需求 registers it. Anything unclear
+   * stays unregistered — the fallback is a manual `/issue type`, not a wrong
+   * record in the ledger.
+   */
+  function maybePromoteConsultation(
+    cliPath: string,
+    values: BotValues,
+    binding: ChatBinding,
+    event: LarkMessageEvent,
+    triggered: boolean,
+  ): Promise<IssueRecord | null> {
+    const tracker = options.issueTracker;
+    if (!tracker || binding.issueTracking !== "auto") return Promise.resolve(null);
+    if (event.chat_type !== "group" || event.sender_type === "bot") return Promise.resolve(null);
+    // A topic root cannot be a follow-up to itself; its own gate may still run.
+    if (event.message_type === "system" || !event.root_id) return Promise.resolve(null);
+    const rootId = event.root_id;
+    const text = extractPrompt(event).trim();
+    if (!text || text.startsWith("/")) return Promise.resolve(null);
+    if (!triggered && !ISSUE_PROMOTION_HINT.test(text)) return Promise.resolve(null);
+    const topicKey = topicKeyFor(event);
+    if (tracker.recordForTopic(event.chat_id, topicKey)) return Promise.resolve(null);
+    if (!tracker.isConsultation(event.chat_id, topicKey)) return Promise.resolve(null);
+    const pending = consultationReviews.get(topicKey);
+    if (pending) return pending;
+    const review = (async (): Promise<IssueRecord | null> => {
+      const rootDetail = await readThreadRootDetail(cliPath, rootId).catch(() => null);
+      const rootText = rootDetail?.text ?? "";
+      const comments = recentIssueComments(topicKey, rootDetail?.senderOpenId ?? null);
+      let type: IssueType;
+      if (binding.issueAiClassify) {
+        const cwd = resolveCwd(binding.cwd);
+        const issueAi = issueAiModelChoice(binding);
+        const provider = options.resolveProvider
+          ? await options.resolveProvider(issueAi.provider, issueAi.model)
+          : issueAi.provider;
+        const workspace = await helperWorkspace(binding.chatId, binding.chatName, cwd, "咨询话题复核");
+        const result = await reviewConsultationWithModel({
+          paseo: options.paseo,
+          workspace,
+          provider,
+          cwd,
+          chatId: binding.chatId,
+          topicKey,
+          rootText,
+          comments,
+          log,
+        });
+        if (!result || !result.track || !result.type || result.type === "咨询") {
+          log(`咨询话题复核后保持不登记：${result?.reason || "模型未给出明确类型"}`);
+          return null;
+        }
+        type = result.type;
+      } else {
+        // Without the AI pass the keyword classifier is the only judge,
+        // the same one that set the topic aside.
+        const keyword = classifyIssueType(
+          [rootText, ...comments.map((entry) => entry.text)].join(" "),
+        );
+        if (keyword === "咨询") return null;
+        type = keyword;
+      }
+      const record = await tracker.registerTopic(event, binding, values, { type });
+      if (record) log(`咨询话题已变为「${type}」，补登记到问题跟踪：${record.title}`);
+      return record;
+    })()
+      .catch((error) => {
+        log("复核咨询话题失败", error instanceof Error ? error.message : String(error));
+        return null;
+      })
+      .finally(() => {
+        if (consultationReviews.get(topicKey) === review) consultationReviews.delete(topicKey);
+      });
+    consultationReviews.set(topicKey, review);
+    return review;
+  }
+
   /** Run a chat command under the same allowlist as a normal turn. */
   /**
    * Ambient (non-@) comments can indicate that an external fix is finished.
@@ -1279,18 +1393,7 @@ export function createDispatcher(options: DispatcherOptions) {
       const rootDetail = await readThreadRootDetail(cliPath, record.rootMessageId).catch(
         () => null,
       );
-      const history = (topicHistory.get(topicKey) ?? []).slice(-10);
-      const comments = history
-        .filter((entry) => entry.text.trim() && !entry.text.trim().startsWith("/"))
-        .map((entry) => ({
-          sender:
-            entry.senderType === "机器人"
-              ? "机器人"
-              : entry.senderId === record.requesterOpenId
-                ? "提出人"
-                : "成员",
-          text: entry.text,
-        }));
+      const comments = recentIssueComments(topicKey, record.requesterOpenId);
       if (comments.length === 0) return;
       const review = await reviewIssueStatusWithModel({
         paseo: options.paseo,
@@ -1426,6 +1529,9 @@ export function createDispatcher(options: DispatcherOptions) {
   ): Promise<void> {
     if (outcome.outcome !== "completed") return;
     const tracker = options.issueTracker;
+    // A follow-up @ in a consultation topic may still be under review; the
+    // ledger decision has to land before the turn result is applied to it.
+    await (consultationReviews.get(topicKey) ?? null);
     const current = tracker?.recordForTopic(chatId, topicKey) ?? null;
     if (!tracker || !current) return;
     const agentId = sessions.agentIdForTopic(topicKey);
@@ -1532,9 +1638,15 @@ export function createDispatcher(options: DispatcherOptions) {
     }
   }
 
-  async function issueStatusText(record: IssueRecord | null, values: BotValues): Promise<string> {
+  async function issueStatusText(
+    record: IssueRecord | null,
+    values: BotValues,
+    consultation = false,
+  ): Promise<string> {
     if (!record) {
-      return "本话题还没有登记到问题跟踪表。确认是问题或需求后，管理员可在设置里开启采集，或直接到跟踪表补录。";
+      return consultation
+        ? "本话题是咨询类，没有登记到问题跟踪表。后续如果需要修改，在话题里发 `/issue type 需求` 或 `/issue type 问题` 即可登记。"
+        : "本话题还没有登记到问题跟踪表。确认是问题或需求后，管理员可在设置里开启采集，或直接到跟踪表补录。";
     }
     const config = await options.issueTracker?.config(record.chatId, values);
     const link = config ? issueRecordUrl(config, record.recordId) : "";
@@ -1611,7 +1723,11 @@ export function createDispatcher(options: DispatcherOptions) {
                 filter,
               ),
             status: async () =>
-              issueStatusText(options.issueTracker!.recordForTopic(event.chat_id, topicKey), values),
+              issueStatusText(
+                options.issueTracker!.recordForTopic(event.chat_id, topicKey),
+                values,
+                options.issueTracker!.isConsultation(event.chat_id, topicKey),
+              ),
             done: async (summary) => {
               const current = options.issueTracker!.recordForTopic(event.chat_id, topicKey);
               if (!current) return "本话题还没有登记到问题跟踪表，无法标记待验收。";
@@ -1678,10 +1794,31 @@ export function createDispatcher(options: DispatcherOptions) {
             },
             type: async (type) => {
               const current = options.issueTracker!.recordForTopic(event.chat_id, topicKey);
-              if (!current) return "本话题还没有登记到问题跟踪表。";
+              const normalized = type.trim();
+              if (!current) {
+                // Nothing to correct: inside a topic, naming a 问题/需求 type
+                // registers it — the manual way for a consultation that
+                // turned into work. A rootless command must not become a record.
+                if (!normalized) return "用法：`/issue type 问题|需求|咨询`。";
+                if (normalized === "咨询") {
+                  return "本话题还没有登记到问题跟踪表，无需改为咨询；需要跟进时发 `/issue type 问题` 或 `/issue type 需求`。";
+                }
+                if (normalized !== "问题" && normalized !== "需求") {
+                  return "类型只能是「问题」「需求」或「咨询」。";
+                }
+                if (!event.root_id && !event.thread_id) {
+                  return "请在本话题内发送；这个话题还没有登记到问题跟踪表。";
+                }
+                const registered = await options.issueTracker!.registerTopic(event, binding, values, {
+                  type: normalized,
+                });
+                return registered
+                  ? `已按「${normalized}」登记到问题跟踪表。`
+                  : "登记失败：无法创建/访问跟踪表，请检查 Base 配置。";
+              }
               const updated = await options.issueTracker!.setType(current.recordId, type, values);
               return updated
-                ? `类型已改为「${type.trim()}」。`
+                ? `类型已改为「${normalized}」。`
                 : "类型只能是「问题」「需求」或「咨询」。";
             },
             track: async () => {
@@ -1912,7 +2049,13 @@ export function createDispatcher(options: DispatcherOptions) {
 
       recordHistory(event);
       if (!triggered && allowed) {
-        void maybeReviewIssueStatus(cliPath, values, binding, event);
+        // Register a consultation that turned into work before the status
+        // review, so a completion report in the same comment can advance it.
+        void maybePromoteConsultation(cliPath, values, binding, event, false)
+          .then(() => maybeReviewIssueStatus(cliPath, values, binding, event))
+          .catch((error) =>
+            log("复核话题评论失败", error instanceof Error ? error.message : String(error)),
+          );
       }
       if (blocked && event.sender_type !== "bot") {
         // Reply first so a slow media download never delays the rejection.
@@ -2037,7 +2180,15 @@ export function createDispatcher(options: DispatcherOptions) {
           guestTurn,
         )
       ) {
-        if (triggered && !guestInfo) options.issueTracker?.markWorking(event, binding, values);
+        if (triggered && !guestInfo) {
+          // A consultation may have turned into a change request with this @;
+          // the ledger decision lands before the record is marked 处理中.
+          void maybePromoteConsultation(cliPath, values, binding, event, true)
+            .then(() => options.issueTracker?.markWorking(event, binding, values))
+            .catch((error) =>
+              log("更新问题状态为处理中失败", error instanceof Error ? error.message : String(error)),
+            );
+        }
         lastTriggerMessage.set(sessionKey, event.message_id);
         pruneMap(lastTriggerMessage, MAX_TOPIC_HISTORY, sessionKey);
         triggerSenders.set(event.message_id, {

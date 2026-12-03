@@ -2723,6 +2723,7 @@ describe("ambient issue status review", () => {
     const tracker = {
       observe: () => {},
       recordForTopic: () => record,
+      isConsultation: () => false,
       markDone: async () => {
         markDoneCalls += 1;
         return { ...record, status: "待验收" as const };
@@ -2817,6 +2818,349 @@ describe("ambient issue status review", () => {
     await flush();
     assert.equal(prompts.length, 0);
     assert.equal(markDoneCalls(), 0);
+  });
+});
+
+describe("consultation promotion", () => {
+  const ROOT_TEXT = "现在生产环境1生成的邀请码会被人破解拿去用吗";
+
+  function consultationValues(overrides: Partial<ChatBinding> = {}): BotValues {
+    const values = baseValues();
+    values.chats[0] = {
+      ...values.chats[0]!,
+      issueTracking: "auto",
+      issueAiClassify: true,
+      issueAiStatusReview: true,
+      issueBaseToken: "bascnTest",
+      issueTableId: "tblTest",
+      ...overrides,
+    };
+    return values;
+  }
+
+  function followUp(messageId: string, content: string, mentions: boolean = true): LarkMessageEvent {
+    return groupEvent({
+      message_id: messageId,
+      root_id: "om_root",
+      thread_id: "omt_1",
+      content: mentions ? `@_user_1 ${content}` : content,
+      mentions: mentions ? [{ id: BOT, key: "@_user_1", name: "测试机器人" }] : [],
+    });
+  }
+
+  function promotionHarness(options: {
+    lastMessage: string | null;
+    consultation?: boolean;
+    binding?: Partial<ChatBinding>;
+    /** Held promise: the review's model call only returns once it resolves. */
+    holdRun?: Promise<void>;
+  }) {
+    const record: IssueRecord = {
+      recordId: "rec_promoted",
+      chatId: "oc_group",
+      rootMessageId: "om_root",
+      threadId: "omt_1",
+      requesterOpenId: "ou_user",
+      title: ROOT_TEXT,
+      status: "待处理",
+      baseToken: "bascnTest",
+      tableId: "tblTest",
+      lastActiveAt: 1,
+      messageCount: 1,
+      mediaSynced: [],
+      updatedAt: 1,
+    };
+    const order: string[] = [];
+    const prompts: string[] = [];
+    const registrations: Array<string | undefined> = [];
+    let registered: IssueRecord | null = null;
+    let mainAgent: SessionAgentHandle | null = null;
+    const paseo = {
+      agents: {
+        create: async (request: { title?: string | null }) => {
+          if (request.title === "咨询话题复核") {
+            return {
+              id: "helper-consultation",
+              send: async () => {},
+              run: async (text: string) => {
+                prompts.push(text);
+                if (options.holdRun) await options.holdRun;
+                return { status: "idle" as const, error: null, lastMessage: options.lastMessage };
+              },
+            };
+          }
+          mainAgent = {
+            id: "agent-1",
+            send: async () => {},
+            run: async () => ({ status: "idle" as const, error: null, lastMessage: "ok" }),
+          };
+          return mainAgent;
+        },
+        ref: (id: string) => {
+          if (!mainAgent || mainAgent.id !== id) throw new Error("unexpected agent ref");
+          return mainAgent;
+        },
+      },
+    } as unknown as SessionPaseoApi;
+    const tracker = {
+      observe: () => {},
+      recordForTopic: () => registered,
+      isConsultation: () => options.consultation ?? true,
+      registerTopic: async (_event: unknown, _binding: unknown, _values: unknown, extra?: { type?: string }) => {
+        order.push("register");
+        registrations.push(extra?.type);
+        registered = record;
+        return record;
+      },
+      markWorking: () => {
+        order.push("markWorking");
+      },
+      updateProgress: () => {
+        order.push("progress");
+      },
+      markDone: async () => {
+        order.push("markDone");
+        return { ...record, status: "待验收" as const };
+      },
+    } as unknown as IssueTracker;
+    const h = makeHarness(consultationValues(options.binding), {
+      paseo,
+      issueTracker: tracker,
+      readThreadRootDetail: async () => ({
+        text: ROOT_TEXT,
+        senderOpenId: "ou_user",
+        senderName: "赖大昌",
+      }),
+    });
+    return { h, order, prompts, registrations };
+  }
+
+  it("registers a consultation when a follow-up @ asks for a change", async () => {
+    const { h, order, prompts, registrations } = promotionHarness({
+      lastMessage: '{"track":true,"type":"需求","reason":"提出人要求改成一次性"}',
+    });
+    await h.dispatch.handleMessageEvent(followUp("om_follow", "那改成一次性的"));
+    await flush();
+    assert.equal(prompts.length, 1);
+    const prompt = prompts[0] ?? "";
+    assert.match(prompt, /邀请码会被人破解拿去用吗/u, "the root reaches the review");
+    assert.match(prompt, /- 提出人: 那改成一次性的/u, "the new message reaches the review");
+    assert.deepEqual(registrations, ["需求"]);
+    // The record exists before the turn marks it 处理中.
+    assert.deepEqual(order, ["register", "markWorking"]);
+  });
+
+  it("keeps the consultation unregistered while the follow-up is still a question", async () => {
+    const { h, order, prompts, registrations } = promotionHarness({
+      lastMessage: '{"track":false,"type":null,"reason":"只是追问过期时间"}',
+    });
+    await h.dispatch.handleMessageEvent(followUp("om_follow", "那过期时间是多久？"));
+    await flush();
+    assert.equal(prompts.length, 1, "every follow-up @ is reviewed");
+    assert.deepEqual(registrations, []);
+    assert.deepEqual(order, ["markWorking"]);
+  });
+
+  it("does not promote on a failed review or without a concrete type", async () => {
+    for (const lastMessage of [null, "not json", '{"track":true,"type":null}', '{"track":true,"type":"咨询"}']) {
+      const { h, registrations } = promotionHarness({ lastMessage });
+      await h.dispatch.handleMessageEvent(followUp("om_follow", "那改成一次性的"));
+      await flush();
+      assert.deepEqual(registrations, [], `no promotion for ${String(lastMessage)}`);
+    }
+  });
+
+  it("reviews an ambient comment only when it sounds like work", async () => {
+    const change = promotionHarness({
+      lastMessage: '{"track":true,"type":"问题","reason":"确认存在风险且要求处理"}',
+    });
+    // Another member reports the risk without @-ing the bot.
+    await change.h.dispatch.handleMessageEvent(
+      groupEvent({
+        message_id: "om_change",
+        root_id: "om_root",
+        thread_id: "omt_1",
+        sender_id: "ou_dev",
+        content: "这个有安全风险，得处理一下",
+        mentions: [],
+      }),
+    );
+    await flush();
+    assert.equal(change.prompts.length, 1);
+    assert.match(change.prompts[0]!, /- 成员: 这个有安全风险，得处理一下/u);
+    assert.deepEqual(change.registrations, ["问题"]);
+    assert.deepEqual(change.order, ["register"], "no turn started, so nothing to mark 处理中");
+
+    const thanks = promotionHarness({ lastMessage: '{"track":true,"type":"需求"}' });
+    await thanks.h.dispatch.handleMessageEvent(followUp("om_thanks", "了解了，谢谢", false));
+    await flush();
+    assert.equal(thanks.prompts.length, 0);
+    assert.deepEqual(thanks.registrations, []);
+  });
+
+  it("does not call the model for topics that are not consultations", async () => {
+    const { h, order, prompts, registrations } = promotionHarness({
+      lastMessage: '{"track":true,"type":"需求"}',
+      consultation: false,
+    });
+    await h.dispatch.handleMessageEvent(followUp("om_follow", "那改成一次性的"));
+    await flush();
+    assert.equal(prompts.length, 0);
+    assert.deepEqual(registrations, []);
+    assert.deepEqual(order, ["markWorking"]);
+  });
+
+  it("falls back to the keyword classifier when the AI gate is off", async () => {
+    const change = promotionHarness({
+      lastMessage: '{"track":true,"type":"需求"}',
+      binding: { issueAiClassify: false },
+    });
+    await change.h.dispatch.handleMessageEvent(followUp("om_follow", "还是不会用，加个说明吧"));
+    await flush();
+    assert.equal(change.prompts.length, 0);
+    assert.deepEqual(change.registrations, ["需求"]);
+
+    const question = promotionHarness({
+      lastMessage: '{"track":true,"type":"需求"}',
+      binding: { issueAiClassify: false },
+    });
+    await question.h.dispatch.handleMessageEvent(followUp("om_follow", "那测试环境呢？怎么配置？"));
+    await flush();
+    assert.equal(question.prompts.length, 0);
+    assert.deepEqual(question.registrations, []);
+  });
+
+  it("waits for an in-flight review before applying the turn result to the ledger", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { h, order } = promotionHarness({
+      lastMessage: '{"track":true,"type":"需求","reason":"提出人要求改成一次性"}',
+      binding: { issueAiStatusReview: false },
+      holdRun: gate,
+    });
+    await h.dispatch.handleMessageEvent(followUp("om_follow", "那改成一次性的"));
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded("agent-1", "已改成一次性邀请码并部署到 TEST。"));
+    await flush();
+    // The turn is done but the ledger decision is not: nothing is written yet.
+    assert.deepEqual(order, []);
+
+    release();
+    await flush();
+    assert.deepEqual(order, ["register", "markWorking", "markDone"]);
+  });
+
+  describe("/issue commands on an unregistered topic", () => {
+    function commandHarness() {
+      const registrations: Array<string | undefined> = [];
+      const tracker = {
+        observe: () => {},
+        recordForTopic: () => null,
+        isConsultation: () => true,
+        registerTopic: async (
+          _event: unknown,
+          _binding: unknown,
+          _values: unknown,
+          extra?: { type?: string },
+        ) => {
+          registrations.push(extra?.type);
+          return {
+            recordId: "rec_cmd",
+            chatId: "oc_group",
+            rootMessageId: "om_root",
+            threadId: "omt_1",
+            requesterOpenId: "ou_user",
+            title: ROOT_TEXT,
+            status: "待处理" as const,
+            baseToken: "bascnTest",
+            tableId: "tblTest",
+            lastActiveAt: 1,
+            messageCount: 1,
+            mediaSynced: [],
+            updatedAt: 1,
+          };
+        },
+      } as unknown as IssueTracker;
+      const h = makeHarness(consultationValues(), { issueTracker: tracker });
+      const reply = async (args: string, inTopic = true): Promise<string> => {
+        await h.dispatch.handleMessageEvent(
+          groupEvent(
+            inTopic
+              ? { message_id: `om_cmd_${h.replies.length}`, root_id: "om_root", content: `@_user_1 /issue ${args}` }
+              : { message_id: `om_cmd_${h.replies.length}`, content: `@_user_1 /issue ${args}` },
+          ),
+        );
+        await flush();
+        return h.replies.at(-1)?.text ?? "";
+      };
+      return { registrations, reply };
+    }
+
+    it("/issue type 需求 registers the topic with that type", async () => {
+      const { registrations, reply } = commandHarness();
+      const text = await reply("type 需求");
+      assert.deepEqual(registrations, ["需求"]);
+      assert.match(text, /已按「需求」登记/u);
+    });
+
+    it("/issue explains that a consultation is deliberately unregistered", async () => {
+      const { registrations, reply } = commandHarness();
+      const text = await reply("");
+      assert.deepEqual(registrations, []);
+      assert.match(text, /咨询类，没有登记/u);
+      assert.match(text, /\/issue type 需求/u);
+    });
+
+    it("/issue type 咨询 does not register anything", async () => {
+      const { registrations, reply } = commandHarness();
+      const text = await reply("type 咨询");
+      assert.deepEqual(registrations, []);
+      assert.match(text, /无需改为咨询/u);
+    });
+
+    it("a rootless /issue type never becomes a record", async () => {
+      const { registrations, reply } = commandHarness();
+      const text = await reply("type 问题", false);
+      assert.deepEqual(registrations, []);
+      assert.match(text, /请在本话题内发送/u);
+    });
+
+    it("/issue type on a registered record still corrects its type", async () => {
+      const record: IssueRecord = {
+        recordId: "rec_typed",
+        chatId: "oc_group",
+        rootMessageId: "om_root",
+        threadId: "omt_1",
+        requesterOpenId: "ou_user",
+        title: ROOT_TEXT,
+        status: "处理中",
+        baseToken: "bascnTest",
+        tableId: "tblTest",
+        lastActiveAt: 1,
+        messageCount: 1,
+        mediaSynced: [],
+        updatedAt: 1,
+      };
+      const typed: string[] = [];
+      const tracker = {
+        observe: () => {},
+        recordForTopic: () => record,
+        isConsultation: () => false,
+        setType: async (_recordId: string, type: string) => {
+          typed.push(type);
+          return record;
+        },
+      } as unknown as IssueTracker;
+      const h = makeHarness(consultationValues(), { issueTracker: tracker });
+      await h.dispatch.handleMessageEvent(
+        groupEvent({ message_id: "om_cmd", root_id: "om_root", content: "@_user_1 /issue type 问题" }),
+      );
+      await flush();
+      assert.deepEqual(typed, ["问题"]);
+      assert.match(h.replies.at(-1)?.text ?? "", /类型已改为「问题」/u);
+    });
   });
 });
 

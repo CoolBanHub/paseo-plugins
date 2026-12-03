@@ -99,7 +99,7 @@ export function commandHelp(): string {
     "`/issue done [说明]` 把当前话题标记为待验收；`/issue release` 标记已发布",
     "`/issue card` 重发当前记录的动作按钮卡片（卡住了/旧卡片没有按钮时用）",
     "`/issue close [原因]` 关闭当前话题的问题记录",
-    "`/issue type 问题|需求|咨询` 修正当前话题的类型",
+    "`/issue type 问题|需求|咨询` 修正当前话题的类型；咨询类话题指定「问题/需求」即补登记",
     "`/issue track` 强制把当前话题登记到跟踪表（跳过 AI 判断）",
     "`/remember <规则>` 记住一条纠正，后续消息自动遵守；`/memory` 查看，`/forget <编号>` 删除",
     "`/collab` 查看本话题协作状态；`/collab open @成员 [24h] [范围]` 开启限时只读协作；`/collab close` 关闭",
@@ -130,7 +130,7 @@ export interface CommandIssueActions {
   /** Re-send the current record's action card without changing status. */
   card: () => Promise<string>;
   close: (reason: string) => Promise<string>;
-  /** Human correction for the current record's type. */
+  /** Human correction for the current record's type; on an unrecorded topic, 问题/需求 registers it. */
   type: (type: string) => Promise<string>;
   /** Force-register the current topic, bypassing the AI gate. */
   track: () => Promise<string>;
@@ -450,7 +450,7 @@ export async function runCommand(context: CommandContext): Promise<void> {
         await reply(await context.issue.track());
         return;
       }
-      await reply("用法：`/issue` 查看状态，`/issue done [说明]` 待验收，`/issue release` 已发布，`/issue card` 重发动作卡片，`/issue close [原因]` 关闭，`/issue type 问题|需求|咨询` 修正类型，`/issue track` 强制登记。");
+      await reply("用法：`/issue` 查看状态，`/issue done [说明]` 待验收，`/issue release` 已发布，`/issue card` 重发动作卡片，`/issue close [原因]` 关闭，`/issue type 问题|需求|咨询` 修正类型（未登记的话题指定问题/需求即登记），`/issue track` 强制登记。");
       return;
     }
     case "cron":
