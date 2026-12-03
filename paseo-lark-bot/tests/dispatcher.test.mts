@@ -55,6 +55,7 @@ function baseValues(overrides: Partial<BotValues> = {}): BotValues {
         issueTracking: "off",
         issueAiClassify: true,
     issueAiStatusReview: true,
+    issueRequireRelease: true,
     issueAiProvider: "",
     issueAiModel: "",
         issueBaseToken: "",
@@ -1673,6 +1674,7 @@ describe("p2p and delivery hygiene", () => {
         issueTracking: "off",
         issueAiClassify: true,
     issueAiStatusReview: true,
+    issueRequireRelease: true,
     issueAiProvider: "",
     issueAiModel: "",
         issueBaseToken: "",
@@ -2488,7 +2490,11 @@ describe("issue acceptance card ordering", () => {
 
   function turnReviewHarness(
     lastMessage: string | null,
-    options: { throwOnRun?: boolean } = {},
+    options: {
+      throwOnRun?: boolean;
+      requireRelease?: boolean;
+      aiReview?: boolean;
+    } = {},
   ): { h: Harness; order: string[]; prompts: string[] } {
     const order: string[] = [];
     const prompts: string[] = [];
@@ -2546,7 +2552,15 @@ describe("issue acceptance card ordering", () => {
         order.push("progress");
       },
     } as unknown as IssueTracker;
-    const h = makeHarness(baseValues(), {
+    const values = baseValues();
+    values.chats[0] = {
+      ...values.chats[0]!,
+      // The model-review path is exercised on its own here; the release gate
+      // has its own cases below.
+      issueRequireRelease: options.requireRelease ?? false,
+      ...(options.aiReview === undefined ? {} : { issueAiStatusReview: options.aiReview }),
+    };
+    const h = makeHarness(values, {
       paseo,
       issueTracker: tracker,
       reply: async () => {
@@ -2614,6 +2628,64 @@ describe("issue acceptance card ordering", () => {
     assert.deepEqual(order, ["reply", "progress"]);
   });
 
+  it("does not ask the model when the turn only finished the code (release required)", async () => {
+    const { h, order, prompts } = turnReviewHarness(
+      '{"done":true,"summary":"x","reason":"y"}',
+      { requireRelease: true },
+    );
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(
+      turnEnded("agent-1", "代码已改完，单测全部通过，已合并到 main。"),
+    );
+    await flush();
+    assert.equal(prompts.length, 0, "finished-but-unreleased work must not reach the model");
+    assert.deepEqual(order, ["reply", "progress"]);
+  });
+
+  it("reviews a reported release against the release criteria", async () => {
+    const { h, order, prompts } = turnReviewHarness(
+      '{"done":true,"summary":"已上测试环境","reason":"回答说明已发布"}',
+      { requireRelease: true },
+    );
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded("agent-1", "修复已上测试环境，可以验证了。"));
+    await flush();
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0]!, /已经发布到测试环境或生产环境/u);
+    assert.match(prompts[0]!, /没发布就不能验收/u);
+    assert.deepEqual(order, ["reply", "markDone", "card"]);
+  });
+
+  it("does not treat a plan that mentions deploying as a release", async () => {
+    const { h, order, prompts } = turnReviewHarness(
+      '{"done":true,"summary":"x","reason":"y"}',
+      { requireRelease: true },
+    );
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(
+      turnEnded("agent-1", "方案已完成：代码已提交，待发布到生产；确认后再发布到测试环境。"),
+    );
+    await flush();
+    assert.equal(prompts.length, 0);
+    assert.deepEqual(order, ["reply", "progress"]);
+  });
+
+  it("keeps 处理中 without the model when no release was reported", async () => {
+    const { h, order, prompts } = turnReviewHarness(null, {
+      requireRelease: true,
+      aiReview: false,
+    });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded("agent-1", "已修复，测试通过。"));
+    await flush();
+    assert.equal(prompts.length, 0);
+    assert.deepEqual(order, ["reply", "progress"]);
+  });
+
   it("keeps 处理中 when the turn only asks the user to confirm the start", async () => {
     const record: IssueRecord = {
       recordId: "rec_confirm",
@@ -2668,11 +2740,14 @@ describe("issue acceptance card ordering", () => {
 });
 
 describe("ambient issue status review", () => {
-  function ambientValues(): BotValues {
+  // A "已新增…" comment still counts when the chat does not require a
+  // release; the release gate has its own cases below.
+  function ambientValues(requireRelease = false): BotValues {
     const values = baseValues();
     values.chats[0] = {
       ...values.chats[0]!,
       issueTracking: "auto",
+      issueRequireRelease: requireRelease,
       issueAiStatusReview: true,
       issueBaseToken: "bascnTest",
       issueTableId: "tblTest",
@@ -2701,6 +2776,7 @@ describe("ambient issue status review", () => {
   function statusReviewHarness(options: {
     status?: IssueRecord["status"];
     lastMessage: string;
+    requireRelease?: boolean;
   }) {
     const record = issueRecord(options.status ?? "待处理");
     const prompts: string[] = [];
@@ -2729,7 +2805,7 @@ describe("ambient issue status review", () => {
         return { ...record, status: "待验收" as const };
       },
     } as unknown as IssueTracker;
-    const h = makeHarness(ambientValues(), {
+    const h = makeHarness(ambientValues(options.requireRelease), {
       paseo,
       issueTracker: tracker,
       readThreadRootDetail: async () => ({
@@ -2818,6 +2894,48 @@ describe("ambient issue status review", () => {
     await flush();
     assert.equal(prompts.length, 0);
     assert.equal(markDoneCalls(), 0);
+  });
+
+  it("ignores a 已新增 comment while no release is reported (release required)", async () => {
+    const { h, prompts, markDoneCalls } = statusReviewHarness({
+      requireRelease: true,
+      lastMessage: '{"done":true,"summary":"x","reason":"y"}',
+    });
+    await h.dispatch.handleMessageEvent(
+      groupEvent({
+        message_id: "om_added",
+        root_id: "om_root",
+        sender_id: "ou_dev",
+        content: "已新增 1. 订单头部 显示已打赏金额",
+        mentions: [],
+      }),
+    );
+    await flush();
+    assert.equal(prompts.length, 0, "finished-but-unreleased work must not reach the model");
+    assert.equal(markDoneCalls(), 0);
+    assert.equal(h.cards.length, 0);
+  });
+
+  it("moves a 待处理 record to 待验收 when a comment reports a release", async () => {
+    const { h, prompts, markDoneCalls } = statusReviewHarness({
+      requireRelease: true,
+      lastMessage: '{"done":true,"summary":"提示已上测试环境","reason":"成员回复已上测试"}',
+    });
+    await h.dispatch.handleMessageEvent(
+      groupEvent({
+        message_id: "om_released",
+        root_id: "om_root",
+        sender_id: "ou_dev",
+        content: "订单头部的提示已上测试环境，麻烦验证",
+        mentions: [],
+      }),
+    );
+    await flush();
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0]!, /已经发布到测试环境或生产环境/u);
+    assert.equal(markDoneCalls(), 1);
+    assert.equal(h.cards.length, 1);
+    assert.match(JSON.stringify(h.cards[0]?.card), /待验收/u);
   });
 });
 
@@ -3599,6 +3717,7 @@ describe("completion mentions", () => {
       issueTracking: "off",
       issueAiClassify: true,
     issueAiStatusReview: true,
+    issueRequireRelease: true,
     issueAiProvider: "",
     issueAiModel: "",
       issueBaseToken: "",
@@ -4079,5 +4198,183 @@ describe("issue action buttons", () => {
     assert.match(card, /"action":"run"/u);
     assert.match(card, /"actionId":"release"/u);
     assert.match(h.replies.at(-1)?.text ?? "", /卡片上可以直接执行已配置的动作/u);
+  });
+
+  function releaseBeforeAcceptValues(): BotValues {
+    return actionValues({
+      issueActions: [
+        {
+          id: "release",
+          label: "发布到生产",
+          prompt: "发布到生产",
+          from: ["待验收", "已修复"],
+          confirm: "",
+          allowed: [{ openId: "ou_boss", name: "老板" }],
+          type: "primary",
+        },
+      ],
+    });
+  }
+
+  it("runs an action from the acceptance card and asks again after the turn", async () => {
+    const record = issueActionRecord({ status: "待验收" });
+    const { tracker, progress } = actionTracker(record, "待验收");
+    const h = makeHarness(releaseBeforeAcceptValues(), { issueTracker: tracker });
+    h.dispatch.handleCardAction(
+      cardAction({ operator_id: "ou_boss", action_value: runPayload(record) }),
+    );
+    await flush();
+
+    assert.equal(h.created.length, 1, "the action must run before acceptance");
+    assert.equal(h.cards.length, 0, "the new card waits for the turn's answer");
+    assert.match(h.replies.at(-1)?.text ?? "", /本轮回复后会重新发出验收卡片/u);
+
+    h.dispatch.handleTurnEnded(
+      turnEnded("agent-1", "修复已在两套生产环境发布完成，检查全部通过。"),
+    );
+    await flush();
+
+    assert.equal(h.cards.length, 1, "the acceptance card is sent again");
+    const card = JSON.stringify(h.cards[0]?.card);
+    assert.match(card, /"action":"accept"/u);
+    assert.match(card, /发布到生产/u);
+    assert.match(card, /发布完成/u);
+    assert.ok(
+      progress.some((entry) => entry?.includes("发布完成")),
+      "the release answer is kept as the latest progress",
+    );
+  });
+
+  it("does not ask again when the record left 待验收 during the action turn", async () => {
+    const record = issueActionRecord({ status: "待验收" });
+    const { tracker } = actionTracker(record, "待验收");
+    (tracker as unknown as { recordForTopic: () => IssueRecord }).recordForTopic = () => ({
+      ...record,
+      status: "处理中",
+    });
+    const h = makeHarness(releaseBeforeAcceptValues(), { issueTracker: tracker });
+    h.dispatch.handleCardAction(
+      cardAction({ operator_id: "ou_boss", action_value: runPayload(record) }),
+    );
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded("agent-1", "还在处理，稍后再发。"));
+    await flush();
+
+    assert.equal(h.cards.length, 0);
+  });
+
+  it("re-sends the acceptance card for a record waiting for acceptance", async () => {
+    const record = issueActionRecord({ status: "待验收" });
+    const { tracker } = actionTracker(record, "待验收");
+    const h = makeHarness(releaseBeforeAcceptValues(), { issueTracker: tracker });
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_cmd_card", content: "@_user_1 /issue card" }),
+    );
+    await flush();
+
+    assert.equal(h.cards.length, 1);
+    const card = JSON.stringify(h.cards[0]?.card);
+    assert.match(card, /"action":"accept"/u);
+    assert.match(card, /发布到生产/u);
+    assert.match(h.replies.at(-1)?.text ?? "", /已重发验收卡片/u);
+
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_cmd_card_2", content: "@_user_1 /issue card" }),
+    );
+    await flush();
+    assert.equal(h.cards.length, 2, "an explicit re-send is never deduped");
+    assert.notEqual(
+      h.cards[0]?.idempotencyKey,
+      h.cards[1]?.idempotencyKey,
+      "each card needs its own key, or Feishu drops it as a duplicate",
+    );
+  });
+});
+
+describe("issue helper release gate", () => {
+  function helperHarness(summary: string | null, requireRelease: boolean) {
+    const dir = mkdtempSync(join(tmpdir(), "lark-bot-issue-outbox-"));
+    const record: IssueRecord = {
+      recordId: "rec_helper",
+      chatId: "oc_group",
+      rootMessageId: "om_1",
+      threadId: "omt_1",
+      requesterOpenId: "ou_user",
+      title: "客服提示",
+      status: "处理中",
+      baseToken: "bascnTest",
+      tableId: "tblTest",
+      lastActiveAt: 1,
+      messageCount: 1,
+      mediaSynced: [],
+      updatedAt: 1,
+    };
+    let markDoneCalls = 0;
+    const progress: (string | null)[] = [];
+    const tracker = {
+      observe: () => {},
+      recordForTopic: () => record,
+      markDone: async () => {
+        markDoneCalls += 1;
+        return { ...record, status: "待验收" as const };
+      },
+      updateProgress: (input: { summary: string | null }) => {
+        progress.push(input.summary);
+      },
+    } as unknown as IssueTracker;
+    const values = baseValues();
+    values.chats[0] = {
+      ...values.chats[0]!,
+      issueTracking: "auto",
+      issueRequireRelease: requireRelease,
+    };
+    const h = makeHarness(values, { issueTracker: tracker, issueOutboxDir: dir });
+    // The watcher's startup tick is still in flight here; queue only after it
+    // settles so the request is drained on demand, not by the interval timer.
+    const queue = async (): Promise<void> => {
+      await flush();
+      writeFileSync(
+        join(dir, "req-1.json"),
+        JSON.stringify({ version: 1, action: "done", chatId: "oc_group", topicKey: "omt_1", summary }),
+      );
+    };
+    return { h, dir, queue, markDoneCalls: () => markDoneCalls, progress };
+  }
+
+  it("keeps 处理中 when the helper summary reports no release", async () => {
+    const { h, dir, queue, markDoneCalls, progress } = helperHarness("代码改完了，单测通过", true);
+    try {
+      await queue();
+      await h.dispatch.drainIssueOutbox();
+      assert.equal(markDoneCalls(), 0, "finished code is not a release");
+      assert.equal(h.cards.length, 0);
+      assert.deepEqual(progress, ["代码改完了，单测通过"], "the summary is still kept as progress");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("moves to 待验收 when the helper summary reports a release", async () => {
+    const { h, dir, queue, markDoneCalls } = helperHarness("已上测试环境：修复客服提示", true);
+    try {
+      await queue();
+      await h.dispatch.drainIssueOutbox();
+      assert.equal(markDoneCalls(), 1);
+      assert.equal(h.cards.length, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not gate the helper when the release requirement is off", async () => {
+    const { h, dir, queue, markDoneCalls } = helperHarness("代码改完了，单测通过", false);
+    try {
+      await queue();
+      await h.dispatch.drainIssueOutbox();
+      assert.equal(markDoneCalls(), 1);
+      assert.equal(h.cards.length, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

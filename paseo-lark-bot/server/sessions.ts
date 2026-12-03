@@ -136,15 +136,24 @@ function defaultSystemPrompt(
   larkCliPath: string | null | undefined,
   issueHelperPath: string | null | undefined,
   issueTracking: boolean,
+  issueRequireRelease = true,
 ): string {
   const parts = [DEFAULT_TOPIC_SYSTEM_PROMPT];
   if (issueHelperPath && issueTracking) {
+    // Mirrors the plugin-side gate: with a release required, a `done` whose
+    // summary does not say the change reached test/production is ignored.
     parts.push(
       "\n\n### 问题跟踪\n" +
-        "本会话已开启问题跟踪。**只有在你确认代码/配置已改完，并完成必要的验证之后**，才运行：\n" +
-        `  ${issueHelperPath} done --summary "一句话说明改了什么"\n` +
+        "本会话已开启问题跟踪。" +
+        (issueRequireRelease
+          ? "**只有在你确认修改已经发布到测试环境或生产环境之后**"
+          : "**只有在你确认代码/配置已改完，并完成必要的验证之后**") +
+        "，才运行：\n" +
+        `  ${issueHelperPath} done --summary "一句话说明改了什么${issueRequireRelease ? "、发布到了哪个环境" : ""}"\n` +
         "这只会把记录推进到「待验收」，不会标记「已修复」；提出人会在卡片上确认。\n" +
-        "只是回答问题、给建议或还没有实际修改时，不要调用。",
+        (issueRequireRelease
+          ? "只是回答问题、给建议，或代码写完但还没发布时，不要调用。"
+          : "只是回答问题、给建议或还没有实际修改时，不要调用。"),
     );
   }
   if (helperPath) {
@@ -238,6 +247,7 @@ function providerCreateConfig(
       larkCliPath,
       issueHelperPath,
       binding.issueTracking === "auto",
+      binding.issueRequireRelease,
     );
   const promptParts = [basePrompt];
   const replyInstruction = binding.replyInstruction.trim();

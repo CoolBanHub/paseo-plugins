@@ -83,10 +83,36 @@ function actionButtons(options: {
     );
 }
 
+/** Two buttons side by side, e.g. 验收通过 next to a release action. */
+function buttonRow(
+  left: Record<string, unknown>,
+  right: Record<string, unknown>,
+): Record<string, unknown> {
+  const column = (element: Record<string, unknown>) => ({
+    tag: "column",
+    width: "weighted",
+    weight: 1,
+    vertical_align: "center",
+    elements: [element],
+  });
+  return {
+    tag: "column_set",
+    flex_mode: "none",
+    horizontal_spacing: "small",
+    columns: [column(left), column(right)],
+  };
+}
+
+/**
+ * `actions` whose `from` covers 待验收 are offered beside 验收通过: a
+ * release may run before acceptance (e.g. to verify in production), and the
+ * dispatcher sends this card again once that turn has answered.
+ */
 export function buildIssueCard(options: {
   record: IssueRecord;
   summary?: string | null;
   topicKey: string;
+  actions?: IssueAction[];
 }): Record<string, unknown> {
   const { record } = options;
   const topicKey = options.topicKey || record.threadId || record.rootMessageId;
@@ -104,6 +130,28 @@ export function buildIssueCard(options: {
   ];
   if (summary) lines.push(`最近进展：${summary}`);
   lines.push("", `${mention(record.requesterOpenId)}请确认这个问题是否已经修好。`);
+  const [leadAction, ...restActions] = actionButtons({
+    record,
+    topicKey,
+    status: "待验收",
+    actions: options.actions ?? [],
+  });
+  const elements: Record<string, unknown>[] = [
+    { tag: "markdown", content: lines.join("\n") },
+  ];
+  elements.push(
+    leadAction
+      ? buttonRow(button("验收通过", "primary", payload("accept")), leadAction)
+      : button("验收通过", "primary", payload("accept")),
+    button("还没修好", "danger", payload("reject")),
+    ...restActions,
+    {
+      tag: "markdown",
+      content: leadAction
+        ? "也可以先执行动作（例如发布）再验收：点击后以操作人身份触发一轮处理，本轮回复后会重新发出本卡片。验收通过后状态变为「已修复」。"
+        : "验收通过后状态变为「已修复」；发布上线后在话题里发送 `/issue release` 标记为「已发布」。",
+    },
+  );
   return {
     schema: "2.0",
     config: { update_multi: true, width_mode: "default" },
@@ -114,15 +162,7 @@ export function buildIssueCard(options: {
     body: {
       direction: "vertical",
       padding: "12px 12px 20px 12px",
-      elements: [
-        { tag: "markdown", content: lines.join("\n") },
-        button("验收通过", "primary", payload("accept")),
-        button("还没修好", "danger", payload("reject")),
-        {
-          tag: "markdown",
-          content: "验收通过后状态变为「已修复」；发布上线后在话题里发送 `/issue release` 标记为「已发布」。",
-        },
-      ],
+      elements,
     },
   };
 }

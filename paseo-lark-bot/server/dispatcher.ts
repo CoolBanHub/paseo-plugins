@@ -2,7 +2,7 @@ import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import type { LarkCardActionEvent, LarkMessageEvent, LarkReactionEvent } from "./lark-events.ts";
 import { normalizeReactionEvent, type NormalizedReactionEvent } from "./lark-events.ts";
 import { reviewConsultationWithModel } from "./issue-classifier.ts";
-import { reviewIssueStatusWithModel } from "./issue-status-reviewer.ts";
+import { mentionsRelease, reviewIssueStatusWithModel } from "./issue-status-reviewer.ts";
 import {
   addReaction,
   listChatBots,
@@ -319,7 +319,11 @@ const ACK_TEXT = "✅ 收到，正在处理，完成后在本话题回复。";
 const EMPTY_PROMPT_HINT = "收到，但没有读到文字内容。";
 const QUESTION_DONE_NOTE = "✅ 已提交选择：";
 const QUESTION_UNAUTHORIZED_NOTE = "只有该会话白名单内的成员可以回答这个问题。";
-/** Cheap local prefilter before spending a model call on a comment. */
+/**
+ * Cheap local prefilter before spending a model call on a comment. Only used
+ * when the binding does not require a release; then `mentionsRelease` is the
+ * stronger signal.
+ */
 const ISSUE_STATUS_HINT =
   /((?:已|已经)(?:修复|修好|改好|解决|完成|上线|发布|部署|合并|推送|新增|添加|加上|实现|补充|完善|调整|修改|更新|处理|搞定|弄好|做完)|(?:修复|修好|改好|解决|完成|上线|发布|部署|合并|推送|新增|添加|加上|实现|补充|完善|调整|修改|更新|处理|搞定|弄好|做完)了|可以了|没问题|验证通过|验收通过|构建成功|构建通过|测试通过|fixed|resolved|deployed|released|implemented|completed)/iu;
 
@@ -596,8 +600,18 @@ export function createDispatcher(options: DispatcherOptions) {
   /** Live progress card per topic (at most one). */
   const progressByTopic = new Map<string, ProgressTracker>();
   const filesByMessage = new Map<string, TopicFile[]>();
-  /** Dedupe acceptance cards when helper and auto-review race. */
-  const issueReviewSent = new Set<string>();
+  /**
+   * Acceptance cards claimed per record + trigger message. The value is the
+   * highest re-send sequence: 0 is the card for the 待验收 transition itself
+   * (dedupes the helper/auto-review race), n>0 a forced re-send.
+   */
+  const issueReviewCards = new Map<string, number>();
+  /**
+   * Topics where a configured action ran from the acceptance card. The next
+   * completed turn there sends the acceptance card again, so the requester
+   * can verify in the environment that action reached.
+   */
+  const issueReaskAfterRun = new Map<string, string>();
   /** Last trigger time per record+action, to swallow double/replayed clicks. */
   const issueActionRuns = new Map<string, number>();
   /** Avoid concurrent model reviews for the same record. */
@@ -1368,7 +1382,12 @@ export function createDispatcher(options: DispatcherOptions) {
     if (event.chat_type !== "group" || event.sender_type === "bot") return;
     if (event.message_type === "system" || !event.root_id) return;
     const text = extractPrompt(event).trim();
-    if (!text || text.startsWith("/") || !ISSUE_STATUS_HINT.test(text)) return;
+    if (!text || text.startsWith("/")) return;
+    // Under the release gate "改完了" is not a signal: only a reported
+    // release to test/production may move the record.
+    if (binding.issueRequireRelease ? !mentionsRelease(text) : !ISSUE_STATUS_HINT.test(text)) {
+      return;
+    }
     const topicKey = topicKeyFor(event);
     const record = tracker.recordForTopic(event.chat_id, topicKey);
     if (
@@ -1405,6 +1424,7 @@ export function createDispatcher(options: DispatcherOptions) {
         rootText: rootDetail?.text ?? record.title,
         currentStatus: record.status,
         comments,
+        requireRelease: binding.issueRequireRelease,
         log,
       });
       if (!review) return;
@@ -1420,7 +1440,9 @@ export function createDispatcher(options: DispatcherOptions) {
       });
       if (!updated) return;
       log(`AI 判断可验收：${review.summary || review.reason || "评论显示已完成"}`);
-      await sendIssueAcceptanceCard(cliPath, values, updated, topicKey, review.summary ?? text);
+      await sendIssueAcceptanceCard(cliPath, values, updated, topicKey, review.summary ?? text, {
+        binding,
+      });
     } catch (error) {
       log("AI 判断问题状态失败", error instanceof Error ? error.message : String(error));
     } finally {
@@ -1432,6 +1454,12 @@ export function createDispatcher(options: DispatcherOptions) {
    * Send the acceptance card back into the topic. The card callback carries
    * the record id and topic key; the click handler re-reads the record, so a
    * stale card cannot move an item that was already closed elsewhere.
+   *
+   * `fresh` sends a new card even though this trigger already got one: after
+   * a release action ran from the acceptance card, or on `/issue card`. The
+   * re-send sequence is part of the idempotency key, so Feishu does not
+   * swallow it as a duplicate of the first card (the key is also distinct
+   * per trigger message, so a rejected-then-fixed record gets a new card).
    */
   async function sendIssueAcceptanceCard(
     cliPath: string,
@@ -1439,25 +1467,38 @@ export function createDispatcher(options: DispatcherOptions) {
     record: IssueRecord,
     topicKey: string,
     summary: string | null,
+    options: { binding: ChatBinding | null; fresh?: boolean } = { binding: null },
   ): Promise<boolean> {
     const target = lastTriggerMessage.get(topicKey) ?? record.rootMessageId;
     if (!target) return false;
-    const reviewKey = `${record.recordId}:${target}`;
-    if (issueReviewSent.has(reviewKey)) return true;
-    issueReviewSent.add(reviewKey);
-    while (issueReviewSent.size > 500) {
-      const oldest = issueReviewSent.values().next().value;
+    const cardKey = `${record.recordId}:${target}`;
+    const previous = issueReviewCards.get(cardKey) ?? -1;
+    // Without `fresh` the transition's own card is enough, whoever sends it first.
+    if (!options.fresh && previous >= 0) return true;
+    const sequence = options.fresh ? previous + 1 : 0;
+    issueReviewCards.set(cardKey, sequence);
+    while (issueReviewCards.size > 500) {
+      const oldest = issueReviewCards.keys().next().value;
       if (!oldest) break;
-      issueReviewSent.delete(oldest);
+      issueReviewCards.delete(oldest);
     }
+    const unclaim = (): void => {
+      if (sequence === 0) issueReviewCards.delete(cardKey);
+      else issueReviewCards.set(cardKey, previous);
+    };
     try {
       const messageId = await sendCard({
         cliPath,
         messageId: target,
-        card: buildIssueCard({ record, summary, topicKey }),
+        card: buildIssueCard({
+          record,
+          summary,
+          topicKey,
+          actions: options.binding?.issueActions,
+        }),
         replyInThread: values.replyInThread,
         idempotencyKey: `li-${createHash("sha256")
-          .update(`${record.recordId}:${topicKey}:review`)
+          .update(`${record.recordId}:${topicKey}:review:${target}:${sequence}`)
           .digest("hex")
           .slice(0, 40)}`,
       });
@@ -1474,7 +1515,7 @@ export function createDispatcher(options: DispatcherOptions) {
       values,
       "markdown",
     );
-    if (!sent) issueReviewSent.delete(reviewKey);
+    if (!sent) unclaim();
     return sent;
   }
 
@@ -1536,15 +1577,27 @@ export function createDispatcher(options: DispatcherOptions) {
     if (!tracker || !current) return;
     const agentId = sessions.agentIdForTopic(topicKey);
     const values = await currentValues();
+    const binding = values.chats.find((chat) => chat.chatId === chatId) ?? null;
+    const cliPath = cliPathFor(values);
     const keepProcessing = (): void => {
       tracker.updateProgress({ chatId, topicKey, summary: text, agentId, values });
     };
+    // A configured action ran from the acceptance card (e.g. a release). The
+    // flag belongs to the turn that click started: ask again once it answered
+    // and the record is still waiting for acceptance.
+    const ranAction = issueReaskAfterRun.delete(topicKey);
     if (
       current.status === "待验收" ||
       current.status === "已修复" ||
       current.status === "已发布" ||
       current.status === "已关闭"
     ) {
+      if (ranAction && current.status === "待验收" && cliPath) {
+        await sendIssueAcceptanceCard(cliPath, values, current, topicKey, text, {
+          binding,
+          fresh: true,
+        });
+      }
       keepProcessing();
       return;
     }
@@ -1556,12 +1609,19 @@ export function createDispatcher(options: DispatcherOptions) {
       keepProcessing();
       return;
     }
-    const binding = values.chats.find((chat) => chat.chatId === chatId) ?? null;
+    const requireRelease = binding?.issueRequireRelease ?? true;
+    // With the release gate on, only a reported release is a signal; the old
+    // completion wording (已修复/已完成/测试通过) no longer reaches the model.
+    const acceptable = requireRelease
+      ? mentionsRelease(text)
+      : Boolean(text && ISSUE_STATUS_HINT.test(text));
     if (binding?.issueAiStatusReview) {
       // A turn that never claims completion (design, analysis, questions)
       // must not notify the requester. The local hint also bounds model calls.
-      if (!text || !ISSUE_STATUS_HINT.test(text)) {
-        log(`本轮回答没有完成信号，保持处理中：${text?.slice(0, 60) ?? ""}`);
+      if (!acceptable) {
+        log(
+          `本轮回答没有${requireRelease ? "发布" : "完成"}信号，保持处理中：${text?.slice(0, 60) ?? ""}`,
+        );
         keepProcessing();
         return;
       }
@@ -1595,6 +1655,7 @@ export function createDispatcher(options: DispatcherOptions) {
           currentStatus: current.status,
           comments: [],
           finalAnswer: text,
+          requireRelease,
           log,
         });
         if (!review) {
@@ -1618,9 +1679,14 @@ export function createDispatcher(options: DispatcherOptions) {
       } finally {
         issueStatusReviewing.delete(current.recordId);
       }
+    } else if (requireRelease && !mentionsRelease(text)) {
+      // Without the model the local signal is the only gate: unreleased work
+      // stays 处理中 even though the turn completed.
+      log(`本轮回答没有发布信号，保持处理中：${text?.slice(0, 60) ?? ""}`);
+      keepProcessing();
+      return;
     }
     try {
-      const cliPath = cliPathFor(values);
       if (!cliPath) return;
       const updated = await tracker.markDone({
         chatId,
@@ -1630,7 +1696,7 @@ export function createDispatcher(options: DispatcherOptions) {
         values,
       });
       if (updated) {
-        await sendIssueAcceptanceCard(cliPath, values, updated, topicKey, text);
+        await sendIssueAcceptanceCard(cliPath, values, updated, topicKey, text, { binding });
       }
     } catch (error) {
       log("自动转待验收失败", error instanceof Error ? error.message : String(error));
@@ -1741,12 +1807,15 @@ export function createDispatcher(options: DispatcherOptions) {
               if (updated.status !== "待验收") {
                 return `当前状态是「${updated.status}」，不能标记为待验收。`;
               }
+              // Asked for explicitly: send a new card even if this trigger
+              // already got one.
               const sent = await sendIssueAcceptanceCard(
                 cliPath,
                 values,
                 updated,
                 topicKey,
                 summary || null,
+                { binding, fresh: true },
               );
               return sent
                 ? "已标记为「待验收」，验收卡片已发到本话题。"
@@ -1769,6 +1838,19 @@ export function createDispatcher(options: DispatcherOptions) {
               if (!current) return "本话题还没有登记到问题跟踪表。";
               const status = await options.issueTracker!.statusFor(current.recordId, values);
               if (status === null) return "读取跟踪表状态失败，请稍后重试。";
+              if (status === "待验收") {
+                // The acceptance card already offers the actions of this status
+                // beside 验收通过, so re-send that one instead of an action-only card.
+                const sent = await sendIssueAcceptanceCard(
+                  cliPath,
+                  values,
+                  { ...current, status },
+                  topicKey,
+                  null,
+                  { binding, fresh: true },
+                );
+                return sent ? "已重发验收卡片。" : "验收卡片发送失败，请查看插件日志。";
+              }
               if (!binding.issueActions.some((action) => action.from.includes(status))) {
                 return `当前状态是「${status}」，没有可用的动作按钮。`;
               }
@@ -2942,6 +3024,13 @@ export function createDispatcher(options: DispatcherOptions) {
       await send(cliPath, event.message_id, "当前话题排队过多，请稍后再试。", values, "text");
       return;
     }
+    // Ran before acceptance: once this turn answers, ask again so the
+    // requester can verify in the environment the action reached.
+    const reask = status === "待验收";
+    if (reask) {
+      issueReaskAfterRun.set(topicKey, configured.id);
+      pruneMap(issueReaskAfterRun, MAX_TOPIC_HISTORY, topicKey);
+    }
     // The synthetic click is a real turn trigger; keep it in history so the
     // next @ only receives what arrived after it.
     lastTriggerMessage.set(topicKey, event.message_id);
@@ -2972,7 +3061,8 @@ export function createDispatcher(options: DispatcherOptions) {
     await send(
       cliPath,
       event.message_id,
-      `已触发「${configured.label}」，结果会回到本话题。`,
+      `已触发「${configured.label}」，结果会回到本话题。` +
+        (reask ? "本轮回复后会重新发出验收卡片。" : ""),
       values,
       "text",
     );
@@ -3813,6 +3903,18 @@ export function createDispatcher(options: DispatcherOptions) {
     // Repeated helper calls must not resend the acceptance card; the first
     // transition is the one that matters.
     if (current.status !== "处理中" && current.status !== "待处理") return;
+    if (binding.issueRequireRelease && !mentionsRelease(request.summary)) {
+      // Finished code is not a release. Keep the status; the turn-end review
+      // decides once the final answer is in the topic.
+      log(`问题 helper 摘要没有发布信号，保持${current.status}：${request.summary ?? "（空）"}`);
+      tracker.updateProgress({
+        chatId: request.chatId,
+        topicKey: request.topicKey,
+        summary: request.summary,
+        values,
+      });
+      return;
+    }
     const updated = await tracker.markDone({
       chatId: request.chatId,
       topicKey: request.topicKey,
@@ -3820,7 +3922,9 @@ export function createDispatcher(options: DispatcherOptions) {
       values,
     });
     if (updated) {
-      await sendIssueAcceptanceCard(cliPath, values, updated, request.topicKey, request.summary);
+      await sendIssueAcceptanceCard(cliPath, values, updated, request.topicKey, request.summary, {
+        binding,
+      });
       log(`问题已转待验收：${updated.title}`);
     }
   }

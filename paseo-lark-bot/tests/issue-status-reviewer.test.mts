@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  mentionsRelease,
   parseIssueStatusReview,
   reviewIssueStatusWithModel,
 } from "../server/issue-status-reviewer.ts";
@@ -159,5 +160,75 @@ describe("reviewIssueStatusWithModel logging", () => {
     );
     assert.deepEqual(result, { done: true, summary: "已修复", reason: "开发已确认" });
     assert.equal(logs.length, 0);
+  });
+});
+
+describe("release signal", () => {
+  it("accepts a release to test/production reported as done", () => {
+    for (const text of [
+      "修复已上测试环境，之前注册的打手和已有会话的都不受影响。",
+      "修复已在两套生产环境（奥喵、当下）发布完成，检查全部通过。",
+      "已发布到生产环境",
+      "已处理并部署到 TEST。",
+      "TEST 环境已生效，可以验证了",
+      "测试环境已更新",
+      "已上线",
+      "新版本已部署到了预发环境",
+      "已发生产",
+      "Deployed to both prod environments, all checks passed.",
+    ]) {
+      assert.ok(mentionsRelease(text), `should count as a release: ${text}`);
+    }
+  });
+
+  it("rejects finished-but-unreleased work, plans, failures and empty text", () => {
+    for (const text of [
+      "代码已改完，单测全部通过，已合并到 main。",
+      "已完成方案设计，预计明天实施。",
+      "确认发生产请回我“发生产”，我两套环境一起发布并验收。",
+      "接下来发布到测试环境",
+      "代码已提交，待发布到生产",
+      "已确认待发布到测试环境",
+      "发布到生产失败，已回滚",
+      "尚未发布",
+      "unit test passed, build succeeded",
+      "",
+      "   ",
+      null,
+      undefined,
+    ]) {
+      assert.ok(!mentionsRelease(text), `must not count as a release: ${text}`);
+    }
+  });
+
+  it("asks the model to require a release only when the binding does", async () => {
+    const prompts: string[] = [];
+    const paseo = fakePaseo(async (text = "") => {
+      prompts.push(text);
+      return { status: "idle" as const, error: null, lastMessage: '{"done":false,"summary":"","reason":"x"}' };
+    });
+    const logs: Array<{ message: string; detail: unknown }> = [];
+    const base = { ...reviewInput(paseo, logs), mode: "turn" as const, finalAnswer: "已修复，测试通过。" };
+    await reviewIssueStatusWithModel({ ...base, requireRelease: true });
+    await reviewIssueStatusWithModel({ ...base, requireRelease: false });
+
+    assert.match(prompts[0]!, /已经发布到测试环境或生产环境/u);
+    assert.match(prompts[0]!, /没发布就不能验收/u);
+    assert.doesNotMatch(prompts[0]!, /构建\/测试通过、接口返回、提交\/合并记录）时，才 done=true/u);
+    assert.match(prompts[1]!, /构建\/测试通过、接口返回、提交\/合并记录）时，才 done=true/u);
+    assert.doesNotMatch(prompts[1]!, /没发布就不能验收/u);
+  });
+
+  it("uses the release wording for comment reviews as well", async () => {
+    const prompts: string[] = [];
+    const paseo = fakePaseo(async (text = "") => {
+      prompts.push(text);
+      return { status: "idle" as const, error: null, lastMessage: '{"done":false,"summary":"","reason":"x"}' };
+    });
+    const logs: Array<{ message: string; detail: unknown }> = [];
+    await reviewIssueStatusWithModel({ ...reviewInput(paseo, logs), requireRelease: true });
+
+    assert.match(prompts[0]!, /已经发布到测试环境或生产环境、可以进入「待验收」/u);
+    assert.match(prompts[0]!, /但还没有发布/u);
   });
 });

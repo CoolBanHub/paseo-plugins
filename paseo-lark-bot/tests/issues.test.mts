@@ -46,6 +46,7 @@ function binding(overrides: Partial<ChatBinding> = {}): ChatBinding {
     issueTracking: "auto",
     issueAiClassify: true,
     issueAiStatusReview: true,
+    issueRequireRelease: true,
     issueAiProvider: "",
     issueAiModel: "",
     issueBaseToken: "bascnTest",
@@ -1581,6 +1582,129 @@ describe("issue card", () => {
     const body = done.body as { elements: Array<Record<string, unknown>> };
     assert.equal(body.elements.some((element) => element.tag === "button"), false);
     assert.match(JSON.stringify(done), /已触发「发布到生产」/u);
+  });
+
+  it("offers a 待验收 action beside 验收通过 and leaves other actions out", () => {
+    const record = {
+      recordId: "rec_1",
+      chatId: CHAT,
+      rootMessageId: ROOT,
+      threadId: THREAD,
+      requesterOpenId: USER,
+      title: "登录后偶发闪退",
+      status: "待验收" as const,
+      baseToken: "bascnTest",
+      tableId: "tblTest",
+      lastActiveAt: 1,
+      messageCount: 1,
+      mediaSynced: [],
+      updatedAt: 1,
+    };
+    const card = buildIssueCard({
+      record,
+      summary: "已上测试环境",
+      topicKey: THREAD,
+      actions: [
+        {
+          id: "release",
+          label: "发布到生产",
+          prompt: "发布到生产",
+          from: ["待验收", "已修复"],
+          confirm: "确认发布到生产？",
+          allowed: [],
+          type: "primary",
+        },
+        {
+          id: "rollback",
+          label: "回滚",
+          prompt: "回滚",
+          from: ["已发布"],
+          confirm: "",
+          allowed: [],
+          type: "danger",
+        },
+      ],
+    });
+    const body = card.body as {
+      elements: [
+        Record<string, unknown>,
+        {
+          tag: string;
+          columns: Array<{
+            elements: Array<{
+              tag: string;
+              text: { content: string };
+              confirm?: { text: { content: string } };
+              behaviors: Array<{ value: unknown }>;
+            }>;
+          }>;
+        },
+        { tag: string; text: { content: string } },
+        { tag: string; content: string },
+      ];
+    };
+    const [, row, reject, footer] = body.elements;
+    assert.equal(row.tag, "column_set", "验收通过 and the action share one row");
+    assert.deepEqual(
+      row.columns.map((column) => column.elements[0]?.text.content),
+      ["验收通过", "发布到生产"],
+    );
+    const payloads = row.columns.map((column) =>
+      parseIssueAction(JSON.stringify(column.elements[0]?.behaviors[0]?.value)),
+    );
+    assert.equal(payloads[0]?.action, "accept");
+    assert.equal(payloads[0]?.recordId, "rec_1");
+    assert.equal(payloads[1]?.action, "run");
+    assert.equal(payloads[1]?.actionId, "release");
+    assert.equal(row.columns[1]?.elements[0]?.confirm?.text.content, "确认发布到生产？");
+    assert.equal(reject.tag, "button");
+    assert.equal(reject.text.content, "还没修好");
+    assert.match(footer.content, /本轮回复后会重新发出本卡片/u);
+    assert.doesNotMatch(JSON.stringify(card), /回滚/u, "actions for other statuses stay off the card");
+  });
+
+  it("keeps the plain accept/reject layout when no action covers 待验收", () => {
+    const record = {
+      recordId: "rec_1",
+      chatId: CHAT,
+      rootMessageId: ROOT,
+      threadId: THREAD,
+      requesterOpenId: USER,
+      title: "登录后偶发闪退",
+      status: "待验收" as const,
+      baseToken: "bascnTest",
+      tableId: "tblTest",
+      lastActiveAt: 1,
+      messageCount: 1,
+      mediaSynced: [],
+      updatedAt: 1,
+    };
+    const card = buildIssueCard({
+      record,
+      topicKey: THREAD,
+      actions: [
+        {
+          id: "release",
+          label: "发布到生产",
+          prompt: "发布到生产",
+          from: ["已修复"],
+          confirm: "",
+          allowed: [],
+          type: "primary",
+        },
+      ],
+    });
+    const body = card.body as { elements: Array<Record<string, unknown>> };
+    assert.equal(
+      body.elements.some((element) => element.tag === "column_set"),
+      false,
+      "nothing to put beside 验收通过",
+    );
+    assert.doesNotMatch(JSON.stringify(card), /发布到生产/u);
+    assert.match(
+      JSON.stringify(card),
+      /发布上线后在话题里发送 `\/issue release` 标记为「已发布」/u,
+    );
   });
 });
 

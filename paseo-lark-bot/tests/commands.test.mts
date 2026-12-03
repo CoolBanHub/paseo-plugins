@@ -24,6 +24,7 @@ const binding: ChatBinding = {
   issueTracking: "off",
   issueAiClassify: true,
     issueAiStatusReview: true,
+    issueRequireRelease: true,
     issueAiProvider: "",
     issueAiModel: "",
   issueBaseToken: "",

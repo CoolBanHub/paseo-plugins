@@ -196,10 +196,10 @@ export const issueStatusSchema = z.enum(ISSUE_STATUS_VALUES);
 export type IssueStatusValue = z.output<typeof issueStatusSchema>;
 
 /**
- * One configurable button rendered on an issue card after acceptance. The
- * plugin only renders the button and turns a click into a normal topic turn;
- * what the prompt actually does (deploy, rollback, …) stays in the agent's
- * own skill, so the plugin never learns a team's release pipeline.
+ * One configurable button rendered on an issue card. The plugin only renders
+ * the button and turns a click into a normal topic turn; what the prompt
+ * actually does (deploy, rollback, …) stays in the agent's own skill, so the
+ * plugin never learns a team's release pipeline.
  */
 export const issueActionSchema = z.object({
   /** Stable callback id; the prompt never travels in the card payload. */
@@ -207,8 +207,12 @@ export const issueActionSchema = z.object({
   label: z.string().trim().min(1).max(30),
   /** Sent to the topic as the clicker's message, exactly like an @-mention. */
   prompt: z.string().trim().min(1).max(500),
-  /** Statuses the button may run from; the Base status is re-read on click. */
-  from: z.array(issueStatusSchema).min(1).default(["已修复"]),
+  /**
+   * Statuses the button may run from; the Base status is re-read on click.
+   * 待验收 puts the button beside 验收通过, so a release can run before the
+   * requester accepts (e.g. to verify in production).
+   */
+  from: z.array(issueStatusSchema).min(1).default(["待验收", "已修复"]),
   /** Optional second-confirmation dialog text. */
   confirm: z.string().trim().max(200).default(""),
   /**
@@ -344,6 +348,13 @@ export const chatBindingSchema = z.object({
   issueTracking: issueTrackingSchema.default("off"),
   /** Run a one-shot model gate before recording a new topic. */
   issueAiClassify: z.boolean().default(true),
+  /**
+   * Only a change that already reached the test or production environment may
+   * become 待验收 automatically. Gates every automatic path (completed-turn
+   * review, ambient comments, the helper); a finished-but-unreleased answer
+   * keeps 处理中. `/issue done` stays the human override.
+   */
+  issueRequireRelease: z.boolean().default(true),
   /** Let the model advance 待处理/处理中 → 待验收 from comments and completed turns. */
   issueAiStatusReview: z.boolean().default(true),
   /** Provider for the issue AI passes; empty follows the main binding. */

@@ -315,6 +315,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
               issueTracking: "off",
               issueAiClassify: true,
               issueAiStatusReview: true,
+              issueRequireRelease: true,
               issueAiProvider: "",
               issueAiModel: "",
               issueBaseToken: "",
@@ -1173,8 +1174,16 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                         }
                       />
                       <ToggleRow
+                        label="发布后才可验收"
+                        hint="只有明确报告已发布到测试或生产环境（已上测试、已发布到生产、发布完成等）才会自动转待验收并发验收卡片；只改完代码、测试/构建通过、已合并不算，保持处理中。覆盖轮次回答、评论和 helper 三条路径；可用 /issue done 人工兜底"
+                        value={chat.issueRequireRelease}
+                        onChange={(value) =>
+                          patchBinding(chat.chatId, { issueRequireRelease: value })
+                        }
+                      />
+                      <ToggleRow
                         label="AI 判断是否可验收"
-                        hint="评论或每轮最终回答出现完成信号时，AI 判断是否真的做完并可在 TEST 验证；只设计/讨论方案不会发验收卡片。AI 失败时保持处理中，可用 /issue done 兜底；已修复/已发布仍需人确认"
+                        hint="评论或每轮最终回答出现完成/发布信号时，AI 判断是否真的可验收（开启「发布后才可验收」时即是否已发布到测试或生产）；只设计/讨论方案不会发验收卡片。AI 失败时保持处理中，可用 /issue done 兜底；已修复/已发布仍需人确认"
                         value={chat.issueAiStatusReview}
                         onChange={(value) =>
                           patchBinding(chat.chatId, { issueAiStatusReview: value })
@@ -1413,7 +1422,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                             actionDrafts[chat.chatId] ?? formatIssueActions(chat.issueActions)
                           }
                           placeholder={
-                            '[\n  {\n    "id": "release",\n    "label": "发布到生产",\n    "prompt": "发布到生产",\n    "from": ["已修复"],\n    "confirm": "确认把这个问题发布到生产？"\n  }\n]'
+                            '[\n  {\n    "id": "release",\n    "label": "发布到生产",\n    "prompt": "发布到生产",\n    "from": ["待验收", "已修复"],\n    "confirm": "确认把这个问题发布到生产？"\n  }\n]'
                           }
                           placeholderTextColor={colors().foregroundMuted}
                           autoCapitalize="none"
@@ -1455,10 +1464,11 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                           ) : null}
                         </View>
                         <Text style={{ fontSize: 12, color: colors().foregroundMuted }}>
-                          验收通过后，状态匹配的动作会出现在卡片上。点按钮 = 以操作人身份把
-                          prompt 发进话题、触发一轮 agent；插件不内置发布流程，部署逻辑留在 agent
-                          的 skill 里。allowed 留空跟随本会话「允许 @ 的成员」；from
-                          填状态数组（默认 ["已修复"]）。改完点「应用动作」，再保存设置。
+                          from 含「待验收」的动作会与「验收通过」并列显示在验收卡片上（可以先发布再验收；在该卡片上执行动作后，本轮回复完会重新发出验收卡片），其他状态匹配的动作出现在对应状态的卡片上。点按钮
+                          = 以操作人身份把 prompt
+                          发进话题、触发一轮 agent；插件不内置发布流程，部署逻辑留在 agent 的 skill
+                          里。allowed 留空跟随本会话「允许 @ 的成员」；from
+                          填状态数组（默认 ["待验收", "已修复"]）。改完点「应用动作」，再保存设置。
                         </Text>
                         <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
                           <PrimaryButton
@@ -1534,7 +1544,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
             <Text style={{ fontSize: 12, color: colors().foregroundMuted, lineHeight: 18 }}>
               {"· 待处理：新话题已登记，还没人 @ 机器人处理。"}
               {"\n· 处理中：机器人或人正在处理。"}
-              {"\n· 待验收：机器人认为改完了，已发验收卡片。"}
+              {"\n· 待验收：改动已发布到测试或生产环境（或人工标记），已发验收卡片；卡片上可直接验收，也可以先执行动作（如发布）再验收。"}
               {"\n· 已修复：提出人验收通过，但不代表已发布。"}
               {"\n· 已发布：已上线，可在话题里发 /issue release 标记。"}
             </Text>

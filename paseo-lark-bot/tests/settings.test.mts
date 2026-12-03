@@ -215,12 +215,27 @@ describe("issue action config", () => {
         id: "release",
         label: "发布到生产",
         prompt: "发布到生产",
-        from: ["已修复"],
+        // A release is offered beside 验收通过 by default, and again after acceptance.
+        from: ["待验收", "已修复"],
         confirm: "",
         allowed: [],
         type: "default",
       },
     ]);
+  });
+
+  it("requires a release before 待验收 unless a chat opts out", () => {
+    assert.equal(
+      botValuesSchema.parse({ chats: [{ chatId: "oc_group", provider: "dsh" }] }).chats[0]
+        ?.issueRequireRelease,
+      true,
+    );
+    assert.equal(
+      botValuesSchema.parse({
+        chats: [{ chatId: "oc_group", provider: "dsh", issueRequireRelease: false }],
+      }).chats[0]?.issueRequireRelease,
+      false,
+    );
   });
 
   it("treats an empty box as no actions", () => {
