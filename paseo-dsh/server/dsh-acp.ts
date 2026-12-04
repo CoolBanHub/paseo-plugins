@@ -454,6 +454,16 @@ function eventMirror(ctx) {
         return;
       }
       if (event.type === "user/message") {
+        // A prompt's dsh message id is what a later rewind targets. The
+        // provider folds this echo into the row Paseo already recorded for
+        // the prompt (see dsh-revert.ts); nothing renders it as its own row.
+        if (data.source && data.source.kind === "user" && typeof data.id === "string") {
+          appendEvent("prompt-echo", sessionId, {
+            messageId: data.id,
+            ...(typeof event.seq === "number" ? { seq: event.seq } : {}),
+            text: textOf(data.content),
+          });
+        }
         return;
       }
       if (event.type === "assistant/message") {
@@ -674,25 +684,41 @@ function fileCheckpoints(ctx) {
   });
 }
 
-// Conversation rewind appends one marker user message whose native surfaceOp
-// replace shadows everything after the chosen cut, using dsh's own log
-// semantics. Planning is deliberately conservative: only plain exchanges and
-// fully settled read/write/edit calls are rewound; jobs, goals, PTC programs
-// and anything stateful fail closed.
-function planRewind(events, messageId, back) {
-  if (!Array.isArray(events) || events.length === 0 || events.length > 100000) return null;
-  const hidden = [];
+function isRewindMarker(event) {
+  return Boolean(
+    event && event.type === "user/message" && typeof event.seq === "number" &&
+    event.data && event.data.source && event.data.source.kind === "paseo-rewind" &&
+    event.surfaceOp && event.surfaceOp.op === "replace" &&
+    typeof event.surfaceOp.startSeq === "number"
+  );
+}
+
+// Earlier rewind markers. Each one replaced the events from its startSeq up
+// to itself, and is a surface node in its own right until a later marker's
+// range swallows it.
+function rewindMarkers(events) {
+  const markers = new Map();
   for (const event of events) {
-    if (
-      event && event.type === "user/message" && typeof event.seq === "number" &&
-      event.data && event.data.source && event.data.source.kind === "paseo-rewind" &&
-      event.surfaceOp && event.surfaceOp.op === "replace" &&
-      typeof event.surfaceOp.startSeq === "number"
-    ) {
-      hidden.push([event.surfaceOp.startSeq - 1, event.seq]);
-    }
+    if (isRewindMarker(event)) markers.set(event.seq, event.surfaceOp.startSeq);
   }
-  const isHidden = (seq) => hidden.some((range) => seq > range[0] && seq <= range[1]);
+  const ranges = [...markers].map(([seq, startSeq]) => [startSeq - 1, seq]);
+  const isHidden = (seq) => ranges.some((range) => seq > range[0] && seq <= range[1]);
+  const isPresentMarker = (event) => {
+    if (typeof event !== "object" || !event || !markers.has(event.seq)) return false;
+    // Hidden by any range other than the one it created itself.
+    return !ranges.some((range) =>
+      event.seq > range[0] && event.seq <= range[1] &&
+      (range[0] !== markers.get(event.seq) - 1 || range[1] !== event.seq));
+  };
+  return { isHidden, isPresentMarker };
+}
+
+// Resolve the user message a rewind names: a messageId picks it directly, a
+// back count counts back from the newest visible one. Messages an earlier
+// rewind marker replaced are gone from dsh's context and cannot be targeted.
+function locateRewind(events, messageId, back) {
+  if (!Array.isArray(events) || events.length === 0 || events.length > 100000) return null;
+  const { isHidden, isPresentMarker } = rewindMarkers(events);
   const userMessages = [];
   for (const event of events) {
     if (event.type !== "user/message" || typeof event.seq !== "number" || isHidden(event.seq)) continue;
@@ -702,22 +728,42 @@ function planRewind(events, messageId, back) {
     }
   }
   if (userMessages.length === 0) return null;
-  let target = null;
   if (typeof messageId === "string" && messageId) {
-    target = userMessages.find((entry) => entry.id === messageId) || null;
-  } else {
-    const backIndex = typeof back === "number" && back >= 1 ? Math.floor(back) : 1;
-    target = userMessages[Math.max(0, userMessages.length - backIndex)] || null;
+    const target = userMessages.find((entry) => entry.id === messageId) || null;
+    return target ? { target, isHidden, isPresentMarker } : null;
   }
-  if (!target) return null;
+  const backIndex = typeof back === "number" && back >= 1 ? Math.floor(back) : 1;
+  const target = userMessages[Math.max(0, userMessages.length - backIndex)] || null;
+  return target ? { target, isHidden, isPresentMarker } : null;
+}
+
+// Conversation rewind appends one marker user message whose native surfaceOp
+// replace shadows everything after the chosen cut, using dsh's own log
+// semantics. Planning is deliberately conservative: only plain exchanges and
+// fully settled read/write/edit calls are rewound; jobs, goals, PTC programs
+// and anything stateful fail closed.
+function planRewind(events, messageId, back, drop) {
+  const located = locateRewind(events, messageId, back);
+  if (!located) return null;
+  const { target, isHidden, isPresentMarker } = located;
   const summary = target.text && target.text.trim() ? target.text.trim().slice(0, 60) : "更早的消息";
-  const cut = target.seq;
+  // A kept target is the cut. A withdrawn one is shadowed along with its
+  // reply, so the cut moves to the event before it and the target itself must
+  // open the shadowed span.
+  const cut = drop ? target.seq - 1 : target.seq;
   const sources = [];
   const openCalls = new Set();
   const toolNames = new Set(["read", "write", "edit"]);
   const declared = new Map();
   for (const event of events) {
-    if (typeof event.seq !== "number" || event.seq <= cut || isHidden(event.seq)) continue;
+    if (typeof event.seq !== "number" || event.seq <= cut) continue;
+    // dsh requires a replace to name every surface node it shadows, and an
+    // earlier rewind marker inside the span is one of them.
+    if (isPresentMarker(event)) {
+      sources.push(event.seq);
+      continue;
+    }
+    if (isHidden(event.seq)) continue;
     if (!REWIND_PLAIN.has(event.type)) return null;
     if (event.surfaceOp !== undefined) {
       if (event.surfaceOp !== "append" && event.surfaceOp.op !== "append") return null;
@@ -751,10 +797,13 @@ function planRewind(events, messageId, back) {
     }
   }
   if (openCalls.size || sources.length === 0) return null;
+  if (drop && sources[0] !== target.seq) return null;
   return { cut, messageId: target.id, summary, first: sources[0], last: sources[sources.length - 1], sources };
 }
 
-async function performRewind(ctx, agent, request) {
+// Rewinding touches the live session, so the agent must be idle with nothing
+// queued: a running turn could still append events or write files.
+function assertRewindReady(agent) {
   if (!agent || agent.status !== "idle" || typeof agent.runMaintenance !== "function" || !agent.session) {
     throw new Error("会话忙碌或未就绪，暂时无法回退");
   }
@@ -765,12 +814,18 @@ async function performRewind(ctx, agent, request) {
   ) {
     throw new Error("会话还有排队中的消息，请等本轮结束后再回退");
   }
+}
+
+// A drop request withdraws its target: the message leaves dsh's context
+// together with everything after it, which is what Paseo's own rewind does.
+async function performRewind(ctx, agent, request) {
+  assertRewindReady(agent);
   let plan;
   let appended = false;
   await agent.runMaintenance(async () => {
     const events = agent.session.snapshotEvents();
     if (!Array.isArray(events)) throw new Error("无法读取会话事件");
-    plan = planRewind(events, request.messageId, request.back);
+    plan = planRewind(events, request.messageId, request.back, request.drop === true);
     if (!plan) throw new Error("当前会话内容不支持在此处回退（例如包含 bash、后台任务或未完成的调用）");
     const message = {
       role: "user",
@@ -790,6 +845,21 @@ async function performRewind(ctx, agent, request) {
     if (!flushed) throw new Error("回退已写入但未能确认持久化，请重新打开会话核对");
   });
   return plan;
+}
+
+// Where a message's turn starts: the event before it. File receipts carry the
+// session length at their tool result, so those after this seq belong to the
+// message. Read-only, for reverting files without rewinding the conversation.
+async function locateMessage(agent, request) {
+  assertRewindReady(agent);
+  let cut = null;
+  await agent.runMaintenance(async () => {
+    const events = agent.session.snapshotEvents();
+    const located = locateRewind(Array.isArray(events) ? events : [], request.messageId, undefined);
+    if (located) cut = located.target.seq - 1;
+  });
+  if (cut === null) throw new Error("找不到这条消息，它可能已被回退");
+  return cut;
 }
 
 // The ACP app has no answerer for ctx.userQuestions. Relay each request to
@@ -872,6 +942,9 @@ async function processRequests(ctx) {
               last: plan.last,
             },
           });
+        } else if (request.kind === "locate") {
+          const agent = permissionAgents.get(request.sessionId);
+          writeJson(responseFile, { ok: true, result: { cut: await locateMessage(agent, request) } });
         } else {
           writeJson(responseFile, { ok: false, error: "unknown bridge request" });
         }
@@ -1344,6 +1417,24 @@ interface PtcMirrorRecord {
 }
 
 /**
+ * What the provider needs from the dsh process hosting one session to serve
+ * Paseo's native `session.revert`. Each connector stream registers one target
+ * per live dsh session it adopts; the provider looks them up by dsh session
+ * id (see dsh-revert.ts).
+ */
+export interface DshRevertTarget {
+  /** Withdraw one user message: it and everything after it leave dsh's context. Rejects with dsh's reason. */
+  withdraw(messageId: string): Promise<{ cut: number; summary: string }>;
+  /** Event seq before a user message: its turn's writes were checkpointed after it. */
+  locate(messageId: string): Promise<number>;
+  /** Restore the checkpointed writes recorded after `cut`. */
+  revertFiles(cut: number): { undone: string[]; skipped: string[] };
+}
+
+/** Revert targets of the live dsh sessions, shared by the provider and every connector stream. */
+export type DshRevertRegistry = Map<string, DshRevertTarget>;
+
+/**
  * Spawn `dsh --profile acp` and expose its stdio as an AcpStream.
  *
  * dsh implements ACP v1 with `session/resume` for reattaching persisted
@@ -1359,6 +1450,7 @@ interface PtcMirrorRecord {
 export function createDshConnector(
   log: (message: string, detail?: unknown) => void,
   getLaunchContext?: () => DshSessionLaunchContext | undefined,
+  reverts?: DshRevertRegistry,
 ): AcpConnector {
   const dataDir = join(
     process.env.PASEO_HOME ?? join(process.env.HOME ?? homedir(), ".paseo"),
@@ -1597,6 +1689,9 @@ export function createDshConnector(
     // ACP sessions opened through this connection that are not catalog
     // probes; only their mirrored sidecar records reach Paseo.
     const liveSessions = new Set<string>();
+    // Revert targets this stream registered in the shared registry, so
+    // teardown removes only the ones it still owns.
+    const ownedReverts = new Map<string, DshRevertTarget>();
     // The probe marker is a guess made at session/new. A session that is
     // reopened or prompted is real whatever that request looked like: it
     // must neither stay hidden from the session list nor be swept as an
@@ -1604,6 +1699,12 @@ export function createDshConnector(
     const adoptSession = (sessionId: string): void => {
       if (!liveSessions.has(sessionId)) {
         liveSessions.add(sessionId);
+        // The newest process hosting a dsh session owns its revert target.
+        if (reverts) {
+          const target = revertTargetFor(sessionId);
+          ownedReverts.set(sessionId, target);
+          reverts.set(sessionId, target);
+        }
         // Commands may already be in the bridge's catalog by the time the
         // ACP session/new or resume response arrives. Send once now and once
         // after Paseo has emitted session.ready.
@@ -2214,6 +2315,11 @@ export function createDshConnector(
       clearInterval(eventPoll);
       clearInterval(commandPoll);
       drainDshEvents();
+      // The bridge that would answer a revert is going away with this process.
+      for (const [sessionId, target] of ownedReverts) {
+        if (reverts?.get(sessionId) === target) reverts.delete(sessionId);
+      }
+      ownedReverts.clear();
       // Unblock questions owned by this connector that are still waiting on
       // a client which just went away.
       cancelAllDshQuestions(bridgeId);
@@ -2481,7 +2587,8 @@ export function createDshConnector(
     // ---- Session revert --------------------------------------------------
     // Conversation rewind appends dsh's own replace marker through the
     // bridge; file revert restores byte snapshots the bridge checkpointed.
-    // Both are reachable from the /rewind and /revert-files slash commands.
+    // The /rewind and /revert-files slash commands and Paseo's native
+    // session.revert (through the registry) both end up here.
 
     const receiptTail = new SidecarTail(receiptFile);
     const receiptLogPath = (sessionId: string): string => join(persistentReceiptDir, `${sessionId}.jsonl`);
@@ -2510,19 +2617,19 @@ export function createDshConnector(
       return revertFilesFromReceiptLog(receiptLogPath(sessionId), afterSeq, count);
     }
 
-    /** Ask the in-dsh bridge to append one rewind marker; see performRewind. */
-    async function requestBridgeRewind(
+    /** Queue one request for the in-dsh bridge and wait for its response file. */
+    async function bridgeRequest(
+      kind: "rewind" | "locate",
       sessionId: string,
-      messageId: string | undefined,
-      back: number | undefined,
-    ): Promise<{ cut: number; summary: string }> {
-      const requestId = `rewind-${randomUUID()}`;
+      fields: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> {
+      const requestId = `${kind}-${randomUUID()}`;
       const requestFile = join(bridgeRequestDir, `${requestId}.json`);
       const responseFile = join(bridgeResponseDir, `${requestId}.json`);
       try {
         writeFileSync(
           requestFile,
-          JSON.stringify({ kind: "rewind", requestId, sessionId, messageId, back }),
+          JSON.stringify({ kind, requestId, sessionId, ...fields }),
           { mode: 0o600 },
         );
       } catch (error) {
@@ -2542,9 +2649,24 @@ export function createDshConnector(
       if (!response) throw new Error("回退请求超时，会话未改动");
       if (response.ok !== true) {
         const message = typeof response.error === "string" ? response.error : "回退失败，会话未改动";
-        log("rewind rejected", { sessionId, error: message });
+        log("rewind rejected", { sessionId, kind, error: message });
         throw new Error(message);
       }
+      return response;
+    }
+
+    /** Ask the in-dsh bridge to append one rewind marker; see performRewind. */
+    async function requestBridgeRewind(
+      sessionId: string,
+      messageId: string | undefined,
+      back: number | undefined,
+      drop = false,
+    ): Promise<{ cut: number; summary: string }> {
+      const response = await bridgeRequest("rewind", sessionId, {
+        messageId,
+        back,
+        ...(drop ? { drop: true } : {}),
+      });
       const result = response.result as { cut?: unknown; summary?: unknown } | undefined;
       const summary = typeof result?.summary === "string" ? result.summary : "更早的消息";
       log("rewind committed", { sessionId, cut: result?.cut, summary });
@@ -2553,6 +2675,20 @@ export function createDshConnector(
         summary,
       };
     }
+
+    /** Ask the in-dsh bridge where a message's turn starts; see locateMessage. */
+    async function requestBridgeLocate(sessionId: string, messageId: string): Promise<number> {
+      const result = (await bridgeRequest("locate", sessionId, { messageId })).result as { cut?: unknown } | undefined;
+      if (typeof result?.cut !== "number") throw new Error("dsh 未返回这条消息的位置，未做任何改动");
+      return result.cut;
+    }
+
+    /** The provider's handle on one dsh session this process hosts. */
+    const revertTargetFor = (sessionId: string): DshRevertTarget => ({
+      withdraw: (messageId) => requestBridgeRewind(sessionId, messageId, undefined, true),
+      locate: (messageId) => requestBridgeLocate(sessionId, messageId),
+      revertFiles: (cut) => revertFilesFor(sessionId, cut, undefined),
+    });
 
     /**
      * Paseo cannot retract already-rendered rows, so after a successful
@@ -2593,15 +2729,11 @@ export function createDshConnector(
     function runRevertFilesSlash(sessionId: string, argumentText: string, promptId: string | number): void {
       const count = Number.parseInt(argumentText.trim(), 10);
       const files = revertFilesFor(sessionId, undefined, Number.isFinite(count) && count >= 1 ? count : 1);
-      const text = [
-        files.undone.length ? `已还原：${files.undone.join("；")}` : "",
-        files.skipped.length ? `跳过：${files.skipped.join("；")}` : "",
-      ].filter(Boolean).join("\n") || "没有可回滚的文件改动";
       emitDshEvent(sessionId, "command-result", {
         requestId: `revert-files-${Date.now()}`,
         line: "/revert-files",
         kind: files.undone.length ? "success" : "error",
-        text,
+        text: describeRevertedFiles(files),
       });
       if (!fromAgentController) return;
       try {
@@ -2662,6 +2794,14 @@ export interface FileReceipt {
   time?: number;
 }
 
+/** A file revert's outcome as one report, for the slash command and Paseo's rewind alike. */
+export function describeRevertedFiles(files: { undone: string[]; skipped: string[] }): string {
+  return [
+    files.undone.length ? `已还原：${files.undone.join("；")}` : "",
+    files.skipped.length ? `跳过：${files.skipped.join("；")}` : "",
+  ].filter(Boolean).join("\n") || "没有可回滚的文件改动";
+}
+
 function loadReceiptsFromLog(logPath: string): FileReceipt[] {
   const receipts: FileReceipt[] = [];
   try {
@@ -2685,7 +2825,9 @@ function loadReceiptsFromLog(logPath: string): FileReceipt[] {
  * Undo checkpointed write/edit calls newest-first and retire consumed
  * receipts from the log atomically. A digest mismatch or I/O failure breaks
  * the chain for that path alone so externally edited files are never
- * clobbered without blocking unrelated files.
+ * clobbered without blocking unrelated files. With `afterSeq`, only the
+ * receipts recorded after that session event are undone; one without its seq
+ * cannot be placed relative to the target and is left alone.
  */
 export function revertFilesFromReceiptLog(
   logPath: string,
@@ -2698,7 +2840,7 @@ export function revertFilesFromReceiptLog(
     .filter(({ receipt }) =>
       typeof receipt.path === "string" &&
       receipt.path.startsWith("/") &&
-      (afterSeq === undefined || typeof receipt.seq !== "number" || receipt.seq > afterSeq));
+      (afterSeq === undefined || (typeof receipt.seq === "number" && receipt.seq > afterSeq)));
   const targets = count !== undefined ? eligible.slice(-Math.max(1, count)) : eligible;
   const undone: string[] = [];
   const skipped: string[] = [];

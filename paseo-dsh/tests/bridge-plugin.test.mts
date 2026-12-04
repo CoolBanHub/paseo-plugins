@@ -212,7 +212,7 @@ test("the installed bridge mirrors events, questions and commands", async () => 
   }]);
 });
 
-test("the bridge mirrors usage, turn ends, revert points and stream previews", async () => {
+test("the bridge mirrors usage, turn ends, prompt echoes and stream previews", async () => {
   process.env.DSH_STREAM_REVEAL_MS = "0";
   process.env.DSH_STREAM_INTERVAL_MS = "0";
   const bridgePath = await generatedBridgePath();
@@ -228,6 +228,13 @@ test("the bridge mirrors usage, turn ends, revert points and stream previews", a
     type: "user/message",
     seq: 11,
     data: { id: "user-11", source: { kind: "user" }, content: [{ type: "text", text: "Fix it" }] },
+  });
+  // Only a submitted prompt is a rewind target; dsh's own context messages
+  // and earlier rewind markers get no echo.
+  fake.emit("session/event", { header: { id: "session-2" } }, {
+    type: "user/message",
+    seq: 12,
+    data: { id: "ctx-12", source: { kind: "runtime-context" }, content: [{ type: "text", text: "cwd: /tmp" }] },
   });
   fake.emit("session/event", { header: { id: "session-2" } }, {
     type: "assistant/message",
@@ -272,6 +279,11 @@ test("the bridge mirrors usage, turn ends, revert points and stream previews", a
   });
   const turnEnd = events.find((event) => event.kind === "turn-end");
   assert.deepEqual(turnEnd?.data, { turn: 3, reason: { kind: "error", error: { code: "QUOTA", message: "quota text" } } });
+  assert.deepEqual(
+    events.filter((event) => event.kind === "prompt-echo").map((event) => event.data),
+    [{ messageId: "user-11", seq: 11, text: "Fix it" }],
+    "a submitted prompt is echoed with the dsh id a rewind targets",
+  );
 
   const streamRows = events.filter((event) => event.kind === "stream-row");
   // Zeroed knobs surface every chunk: two running previews then the settled
@@ -494,6 +506,148 @@ test("rewind requests append a native replace marker under the maintenance lock"
   assert.equal(plain.ok, false);
   assert.match(plain.error, /不支持在此处回退/);
   events[4] = { seq: 4, type: "assistant/message", surfaceOp: "append", data: { message: { content: [{ type: "text", text: "later answer" }] } } };
+});
+
+test("withdrawing a message shadows it with everything after it, and locate reports where its turn starts", async () => {
+  const withdrawRequestDir = join(home, "withdraw-requests");
+  const withdrawResponseDir = join(home, "withdraw-responses");
+  mkdirSync(withdrawRequestDir, { recursive: true });
+  mkdirSync(withdrawResponseDir, { recursive: true });
+  const previousRequestDir = process.env.DSH_BRIDGE_REQUEST_DIR;
+  const previousResponseDir = process.env.DSH_BRIDGE_RESPONSE_DIR;
+  process.env.DSH_BRIDGE_REQUEST_DIR = withdrawRequestDir;
+  process.env.DSH_BRIDGE_RESPONSE_DIR = withdrawResponseDir;
+  const bridgePath = await generatedBridgePath();
+  const bridge = await import(`${pathToFileURL(bridgePath).href}?v=${Date.now()}`) as {
+    apply(ctx: unknown): void;
+  };
+  process.env.DSH_BRIDGE_REQUEST_DIR = previousRequestDir;
+  process.env.DSH_BRIDGE_RESPONSE_DIR = previousResponseDir;
+  const fake = fakeContext();
+  (fake.ctx as { sessions?: unknown }).sessions = { flush: async () => true };
+  bridge.apply(fake.ctx);
+
+  const appended: Array<{ surfaceOp: { startSeq: number; endSeq: number }; sourceEventSeqs: number[] }> = [];
+  const message = (seq: number, id: string) => ({
+    seq,
+    type: "user/message",
+    surfaceOp: "append",
+    data: { id, source: { kind: "user" }, content: [{ type: "text", text: `message ${id}` }] },
+  });
+  const answer = (seq: number) => ({
+    seq,
+    type: "assistant/message",
+    surfaceOp: "append",
+    data: { message: { content: [{ type: "text", text: "answer" }] } },
+  });
+  const events: Array<Record<string, unknown>> = [
+    { seq: 0, type: "turn/start", data: { turn: 1 } },
+    message(1, "u1"),
+    answer(2),
+    message(3, "u2"),
+    answer(4),
+    { seq: 5, type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } },
+    { seq: 6, type: "step/end", data: { turn: 1, step: 1 } },
+  ];
+  const agent = {
+    session: { id: "session-6" },
+    status: "idle",
+    inbox: { nextTurn: [], nextStep: [] },
+    runMaintenance: async (task: (signal: AbortSignal) => Promise<void>) => task(new AbortController().signal),
+  };
+  Object.assign(agent, {
+    session: {
+      id: "session-6",
+      snapshotEvents: () => events,
+      append: (_type: string, _message: unknown, options: unknown) => {
+        appended.push(options as never);
+        return { seq: 7 };
+      },
+    },
+  });
+  await (fake.handlers("agent/created")[0] as (arg: unknown) => Promise<void>)({ agent });
+
+  const ask = async (request: Record<string, unknown>) => {
+    const requestId = String(request.requestId);
+    const responsePath = join(withdrawResponseDir, `${requestId}.json`);
+    writeFileSync(join(withdrawRequestDir, `${requestId}.json`), JSON.stringify(request));
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      try {
+        const response = JSON.parse(readFileSync(responsePath, "utf8"));
+        rmSync(responsePath, { force: true });
+        return response as { ok: boolean; result?: Record<string, unknown>; error?: string };
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+    return assert.fail(`no bridge response for ${requestId}`);
+  };
+
+  // The later message goes with its own reply; the first one stays.
+  const later = await ask({ kind: "rewind", requestId: "drop-later", sessionId: "session-6", messageId: "u2", drop: true });
+  assert.equal(later.ok, true);
+  assert.deepEqual(later.result, {
+    messageId: "u2",
+    cut: 2,
+    summary: "message u2",
+    first: 3,
+    last: 4,
+  });
+  assert.deepEqual(appended.at(-1)?.surfaceOp, { op: "replace", startSeq: 3, endSeq: 4 });
+  assert.deepEqual(appended.at(-1)?.sourceEventSeqs, [3, 4]);
+
+  // The first message can be withdrawn too: the marker replaces the whole
+  // conversation up to that point.
+  const first = await ask({ kind: "rewind", requestId: "drop-first", sessionId: "session-6", messageId: "u1", drop: true });
+  assert.deepEqual(first.result, { messageId: "u1", cut: 0, summary: "message u1", first: 1, last: 4 });
+  assert.deepEqual(appended.at(-1)?.surfaceOp, { op: "replace", startSeq: 1, endSeq: 4 });
+
+  // locate is the read-only half, for reverting files without a rewind: it
+  // names the event before the message, which is where its turn starts.
+  const located = await ask({ kind: "locate", requestId: "locate-u2", sessionId: "session-6", messageId: "u2" });
+  assert.deepEqual(located, { ok: true, result: { cut: 2 } });
+  assert.equal(appended.length, 2, "locating appends nothing");
+
+  const missing = await ask({ kind: "locate", requestId: "locate-missing", sessionId: "session-6", messageId: "gone" });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error ?? "", /找不到这条消息/);
+
+  (agent as unknown as { status: string }).status = "running";
+  const busy = await ask({ kind: "locate", requestId: "locate-busy", sessionId: "session-6", messageId: "u2" });
+  assert.equal(busy.ok, false);
+  assert.match(busy.error ?? "", /忙碌/);
+  (agent as unknown as { status: string }).status = "idle";
+
+  // Withdrawing u2 left a marker that replaced it with its reply. A rewind
+  // reaching back past that marker must name it as well: dsh requires a
+  // replace to list every surface node it shadows, and the marker is one.
+  const marker = (seq: number, startSeq: number, endSeq: number) => ({
+    seq,
+    type: "user/message",
+    surfaceOp: { op: "replace", startSeq, endSeq },
+    data: { id: `paseo-rewind-${seq}`, source: { kind: "paseo-rewind" }, content: [] },
+  });
+  events.splice(0, events.length,
+    { seq: 0, type: "turn/start", data: { turn: 1 } },
+    message(1, "u1"), answer(2), message(3, "u2"), answer(4), marker(5, 3, 4), message(6, "u3"), answer(7),
+  );
+  const across = await ask({ kind: "rewind", requestId: "drop-across", sessionId: "session-6", messageId: "u1", drop: true });
+  assert.deepEqual(across.result, { messageId: "u1", cut: 0, summary: "message u1", first: 1, last: 7 });
+  assert.deepEqual(appended.at(-1)?.surfaceOp, { op: "replace", startSeq: 1, endSeq: 7 });
+  assert.deepEqual(appended.at(-1)?.sourceEventSeqs, [1, 2, 5, 6, 7]);
+  const withdrawn = await ask({ kind: "rewind", requestId: "drop-withdrawn", sessionId: "session-6", messageId: "u2", drop: true });
+  assert.equal(withdrawn.ok, false, "a withdrawn message is gone from dsh's context and cannot be targeted again");
+
+  // The slash command's keep-and-trim starts its span at a marker too when
+  // the kept message's reply is the part an earlier rewind already replaced.
+  events.splice(0, events.length,
+    { seq: 0, type: "turn/start", data: { turn: 1 } },
+    message(1, "u1"), answer(2), message(3, "u2"), answer(4), marker(5, 4, 4), message(6, "u3"), answer(7),
+  );
+  const keep = await ask({ kind: "rewind", requestId: "keep-u2", sessionId: "session-6", messageId: "u2" });
+  assert.deepEqual(keep.result, { messageId: "u2", cut: 3, summary: "message u2", first: 5, last: 7 });
+  assert.deepEqual(appended.at(-1)?.sourceEventSeqs, [5, 6, 7]);
 });
 
 test("a timed-out dsh question emits question-cancelled", async () => {

@@ -167,8 +167,11 @@ export function dshHistoryTimelineItems(
       if (source?.kind !== "user") continue;
       if (!isVisible(event)) continue;
       const text = textContent(message?.content);
-      const id = typeof message?.id === "string" ? message.id : identity;
-      if (text) items.push({ type: "user_message", id, messageId: id, text });
+      const messageId = typeof message?.id === "string" ? message.id : undefined;
+      const id = messageId ?? identity;
+      // The dsh message id doubles as the revert token: Paseo's rewind entry
+      // point sends it back for the message the user rewinds to.
+      if (text) items.push({ type: "user_message", id, messageId: id, text, ...(messageId ? { revertToken: messageId } : {}) });
       continue;
     }
 

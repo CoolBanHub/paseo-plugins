@@ -3,9 +3,10 @@
 Registers the local DeepSeek coding agent (`dsh`, from
 `@deepseek-ai/dsh`) as a native Paseo provider. dsh sessions appear in
 Paseo alongside Claude Code, Codex and ZCode: you can start sessions in
-any project directory, send prompts, watch the timeline (reasoning, tool
-calls, replies), answer permission prompts, and switch models, reasoning
-effort, dsh Agent presets, and dsh permission presets independently.
+any project directory, send prompts, rewind to an earlier message to
+withdraw or edit it, watch the timeline (reasoning, tool calls, replies),
+answer permission prompts, and switch models, reasoning effort, dsh Agent
+presets, and dsh permission presets independently.
 
 ## How it works
 
@@ -230,30 +231,54 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   commands that start their own turn settle the ACP prompt when the command
   returns. When a timed `ask_user_question` expires, the Paseo form is
   dismissed with a notice instead of waiting forever; dsh does not re-ask.
-- Session revert is slash-command driven; the native `session.revert`
-  protocol path and the 可回退 revert-token marker rows are not advertised
-  (the marker rows added timeline noise without a usable entry point):
-  - **Conversation rewind** (`/rewind [n]`, rewind to the n-th previous
-    user message) appends one marker user message through the in-dsh
-    bridge under dsh's exclusive maintenance lock; its native
-    `surfaceOp replace` shadows everything after the chosen message, and a
-    successful flush confirms durability. The connector then ends the
-    connection by closing the dsh process's input (Paseo cannot retract
-    rendered rows); reopening replays the rewound transcript.
-  - **File revert** (`/revert-files [n]`) restores byte-level before-snapshots
-    the bridge checkpointed for `write`/`edit` tool calls (≤256 KiB each,
-    persisted per dsh session under `plugin-data/dsh/file-receipts/`).
-    Receipts are undone newest-first with the current file digest verified
-    against what the tool produced; a mismatch stops the chain instead of
-    clobbering divergent files, replaced inodes are kept as
-    `*.dsh-backup-*`, and files the call created are moved aside rather
-    than deleted. `/revert-files [n]` undoes the last n checkpointed writes.
+- Session revert has two entry points. Paseo's own rewind — hover a message
+  and pick 回退对话 / 回退文件 / 回退对话和文件 — is served through the
+  native `session.revert` path (all three capabilities are advertised); the
+  `/rewind [n]` and `/revert-files [n]` slash commands remain as well:
+  - **Withdrawing a message** (Paseo's rewind entry point) removes the
+    hovered message itself from dsh's context together with everything after
+    it, so the text Paseo puts back in the composer can be edited and resent
+    without the original lingering in the model's context. The in-dsh bridge
+    appends one marker user message under dsh's exclusive maintenance lock;
+    its native `surfaceOp replace` shadows that whole span — earlier rewind
+    markers inside it included, since dsh requires a replace to name every
+    surface node it shadows — and a successful flush confirms durability.
+    Paseo then replays the rewound log in place: the timeline is replaced
+    and the session stays connected.
+  - **Reaching the right message**: the revert token of a replayed user
+    message is its dsh message id. A live prompt only receives that id when
+    dsh admits it, so the bridge mirrors each submitted prompt's id
+    (`prompt-echo`); the provider folds the echo into the row Paseo already
+    recorded for the prompt as its provider message id and revert token, and
+    never lets it render as a second copy of the prompt. An echo is matched
+    to its prompt by text, in submission order. Each connector stream
+    registers a revert target for every live dsh session it hosts; the
+    provider maps Paseo's session id to the dsh session id that registry is
+    keyed by.
+  - **Conversation rewind** (`/rewind [n]`: keep the n-th previous user
+    message, drop everything after it) appends the same marker with the cut
+    placed after the chosen message. The connector then ends the connection
+    by closing the dsh process's input (Paseo cannot retract rendered rows);
+    reopening replays the rewound transcript.
+  - **File revert** restores byte-level before-snapshots the bridge
+    checkpointed for `write`/`edit` tool calls (≤256 KiB each, persisted per
+    dsh session under `plugin-data/dsh/file-receipts/`). Receipts are undone
+    newest-first with the current file digest verified against what the tool
+    produced; a mismatch stops the chain instead of clobbering divergent
+    files, replaced inodes are kept as `*.dsh-backup-*`, and files the call
+    created are moved aside rather than deleted. `/revert-files [n]` undoes
+    the last n checkpointed writes; Paseo's 回退文件 and 回退对话和文件 undo
+    the writes recorded after the chosen message (the bridge locates it
+    first; a receipt without its position is left alone) and report the
+    outcome as a timeline row — after the replay, for a combined rewind.
   - Rewind planning is deliberately conservative (mirrors dsh-web's own
     rules): only plain exchanges and fully settled `read`/`write`/`edit`
     calls can be rewound; sessions that used bash, background jobs, goals,
     PTC programs or any stateful projection fail closed with a clear
     message. Files written through bash or other tools are never
-    checkpointed, so revert does not guess about them.
+    checkpointed, so revert does not guess about them. Paseo shows its
+    rewind entry point on every user message, so selecting one dsh cannot
+    rewind answers with that message as an error.
 - The ACP adapter does not implement `session.archive` or
   `session.unarchive`; those operations remain dsh-client features.
 - The plugin is kept on the same `@getpaseo/plugin` protocol version as the

@@ -1,6 +1,6 @@
 import type { ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
-import { createDshConnector } from "./dsh-acp.ts";
+import { createDshConnector, type DshRevertRegistry } from "./dsh-acp.ts";
 import { dshCatalogCacheKey } from "./dsh-catalog.ts";
 import { dshPtcTransformer } from "./ptc-present.ts";
 import { dshToolTransformer } from "./tool-present.ts";
@@ -8,6 +8,7 @@ import { dshEventTransformer } from "./dsh-events.ts";
 import { currentDshSessionLaunchContext, withDshSessionLaunchContext } from "./session-launch-context.ts";
 import { withDshHistoryReplay } from "./history-replay.ts";
 import { withDshQuestions } from "./dsh-questions.ts";
+import { withDshRevert } from "./dsh-revert.ts";
 import { dshSubagentTransformer, withDshSubagents } from "./dsh-subagents.ts";
 import { dshSessionOpenTransformer } from "./session-open.ts";
 
@@ -22,6 +23,9 @@ export type DshLog = (message: string, detail?: unknown) => void;
  * every session in production.
  */
 export function createDshProvider(log: DshLog): ProviderRegistration {
+  // Live dsh sessions by id, for Paseo's native session.revert: every
+  // connector stream registers the sessions it hosts.
+  const reverts: DshRevertRegistry = new Map();
   const acpProvider = runAcpProvider({
     id: "dsh",
     label: "dsh",
@@ -39,14 +43,19 @@ export function createDshProvider(log: DshLog): ProviderRegistration {
       dshEventTransformer,
       dshSubagentTransformer,
     ],
-    connector: createDshConnector(log, currentDshSessionLaunchContext),
+    connector: createDshConnector(log, currentDshSessionLaunchContext, reverts),
   });
 
   // Subagents sit outside history replay: a reopened parent adopts its
-  // children only after its own restored rows have gone out.
+  // children only after its own restored rows have gone out. The revert
+  // wrapper sits directly outside that replay, which replaces the timeline
+  // after a rewind: it hands Paseo's prompt echoes their submitted rows and
+  // carries a combined rewind's file result across the replay.
   const provider = withDshSessionLaunchContext({
     ...acpProvider,
     getCatalogCacheKey: async (options) => dshCatalogCacheKey(options),
   });
-  return withDshQuestions(withDshSubagents(withDshHistoryReplay(provider), { log }));
+  return withDshQuestions(
+    withDshSubagents(withDshRevert(withDshHistoryReplay(provider), reverts), { log }),
+  );
 }

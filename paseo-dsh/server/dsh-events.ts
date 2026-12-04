@@ -173,6 +173,36 @@ function streamRowUpdate(sessionId: string, data: Record<string, unknown>): AcpV
   }];
 }
 
+/**
+ * dsh gave a submitted prompt its own message id, which is what a later
+ * rewind targets. Paseo has already recorded the prompt as the row it
+ * submitted, so this row is not for rendering: the provider folds it into
+ * that row as the prompt's provider message id and revert token
+ * (see dsh-revert.ts).
+ */
+function promptEchoUpdate(data: Record<string, unknown>): AcpVendorUpdate[] {
+  const messageId = text(data.messageId);
+  if (!messageId) return [];
+  return [{
+    type: "timeline",
+    item: {
+      type: "user_message",
+      id: `${PROMPT_ECHO_PREFIX}${messageId}`,
+      messageId,
+      text: text(data.text) ?? "",
+      revertToken: messageId,
+    },
+  }];
+}
+
+/** Timeline id prefix of dsh's echo of a submitted prompt; see promptEchoUpdate. */
+const PROMPT_ECHO_PREFIX = "dsh:prompt:";
+
+/** Whether a timeline row is dsh's echo of a submitted prompt (see promptEchoUpdate). */
+export function isDshPromptEcho(item: ProviderTimelineItem): boolean {
+  return item.type === "user_message" && typeof item.id === "string" && item.id.startsWith(PROMPT_ECHO_PREFIX);
+}
+
 function compactionUpdate(kind: string, data: Record<string, unknown>): AcpVendorUpdate[] {
   const compactionId = text(data.compactionId);
   if (!compactionId) return [];
@@ -370,6 +400,8 @@ export function dshEventUpdates(
       return usageUpdate(sessionId, data);
     case "stream-row":
       return streamRowUpdate(sessionId, data);
+    case "prompt-echo":
+      return promptEchoUpdate(data);
     case "question-cancelled": {
       const requestId = text(data.requestId) ?? "?";
       return [notice(`dsh:question-cancelled:${sessionId}:${requestId}`, "info", "提问已取消", "dsh 等待回答超时，该问题已跳过")];

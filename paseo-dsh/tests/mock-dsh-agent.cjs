@@ -2,9 +2,9 @@
 // JSON-RPC on stdio and mimics the parts of dsh's ACP surface the connector
 // compensates for: no loadSession capability, session/load rejected,
 // session/resume supported. PTC prompts also append the same JSONL mirror
-// records the connector's in-dsh bridge plugin writes for PTC sub-calls, and
-// a prompt containing "ask question" blocks on ask_user_question the way real
-// dsh does.
+// records the connector's in-dsh bridge plugin writes for PTC sub-calls, a
+// prompt containing "ask question" blocks on ask_user_question the way real
+// dsh does, and every message prompt appends the bridge's prompt echo.
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
@@ -249,6 +249,17 @@ rl.on("line", (line) => {
       const prompt = Array.isArray(message.params?.prompt)
         ? message.params.prompt.map((part) => part.text ?? "").join("\n")
         : "";
+      // Reproduce the bridge plugin's prompt echo: a submitted message gets
+      // the dsh message id a later rewind targets.
+      const eventFile = process.env.DSH_EVENT_FILE;
+      if (eventFile && !prompt.startsWith("/")) {
+        fs.appendFileSync(eventFile, `${JSON.stringify({
+          n: ++eventSeq,
+          kind: "prompt-echo",
+          sessionId: message.params?.sessionId,
+          data: { messageId: `user-mock-${nextId++}`, seq: 14, text: prompt },
+        })}\n`);
+      }
       if (prompt.includes("ask question")) {
         askQuestion(message.params?.sessionId, respond);
         break;

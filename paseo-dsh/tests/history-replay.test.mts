@@ -112,6 +112,7 @@ test("maps visible dsh conversation, generic tools and PTC sub-calls to stable t
   assert.equal(items[0]?.id, "user-id");
   assert.equal(items[0]?.type === "user_message" ? items[0].text : "", "Hello");
   assert.ok(!items.some((item) => item.id.includes("revert")), "user messages render without revert marker rows");
+  assert.equal(items[0]?.revertToken, "user-id", "a replayed user message carries its dsh id as the rewind token");
   assert.equal(items[1]?.type === "reasoning" ? items[1].text : "", "Thinking");
   assert.equal(items[2]?.type === "assistant_message" ? items[2].text : "", "Hi there");
   assert.equal(items[3]?.id, "tool-1");

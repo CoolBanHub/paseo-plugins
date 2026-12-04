@@ -219,3 +219,20 @@ test("question timeouts and rewind completions become notices", () => {
   assert.match(description, /Fix the parser/);
   assert.match(description, /重新打开会话/);
 });
+
+test("a mirrored prompt becomes the echo Paseo's rewind anchors on", () => {
+  const updates = map("prompt-echo", { messageId: "user-11", seq: 11, text: "Fix it" });
+  assert.deepEqual(updates, [{
+    type: "timeline",
+    item: {
+      type: "user_message",
+      // Marked as an echo so the provider folds it into the submitted row
+      // instead of letting it render as a second copy of the prompt.
+      id: "dsh:prompt:user-11",
+      messageId: "user-11",
+      text: "Fix it",
+      revertToken: "user-11",
+    },
+  }]);
+  assert.deepEqual(map("prompt-echo", { seq: 12, text: "no id" }), []);
+});

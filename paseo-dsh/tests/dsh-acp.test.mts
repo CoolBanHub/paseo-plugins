@@ -13,7 +13,7 @@ import {
   type ProviderEvent,
   type ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
-import { createDshConnector, enrichPermissionToolCall, revertFilesFromReceiptLog } from "../server/dsh-acp.ts";
+import { createDshConnector, enrichPermissionToolCall, revertFilesFromReceiptLog, type DshRevertRegistry } from "../server/dsh-acp.ts";
 import { createDshProvider } from "../server/provider.ts";
 import {
   DEFAULT_PERMISSION_OPTIONS,
@@ -613,6 +613,158 @@ test("ask_user_question reaches Paseo through the provider the plugin registers"
   }
 });
 
+test("a live prompt becomes rewindable through the provider the plugin registers", async () => {
+  const provider = createDshProvider(noLog);
+  const connection = await provider.connect({
+    versions: [PROVIDER_PROTOCOL_VERSION],
+    capabilities: PROVIDER_CAPABILITIES,
+    clientInfo: { name: "test", version: "1" },
+  });
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => {
+    events.push(event);
+  });
+  const timeline = () => events.filter((event): event is TimelineEvent => event.type === "timeline.item");
+  try {
+    for (const capability of ["session.revert.conversation", "session.revert.files", "session.revert.both"]) {
+      assert.ok(connection.capabilities.includes(capability), `${capability} is negotiated with Paseo`);
+    }
+    await connection.send({
+      type: "session.open",
+      requestId: "open-rewind",
+      sessionId: "agent-rewind",
+      history: "skip",
+      config: { cwd: "/tmp", env: {}, mcpServers: {}, settings: {}, persist: false, mode: "standard" },
+    });
+    await until(() => events.find((event) => event.type === "session.ready"), "session.ready");
+    const opened = events.find((event) => event.type === "session.opened");
+    assert.ok(
+      opened?.type === "session.opened" && opened.capabilities.includes("session.revert.both"),
+      "the opened session advertises the rewind Paseo gates its entry point on",
+    );
+    const dshSessionId = opened?.type === "session.opened"
+      ? (opened.persistence?.data as { sessionId?: string } | undefined)?.sessionId
+      : undefined;
+    assert.ok(dshSessionId, "the adapter reports the dsh session id Paseo persists");
+
+    await connection.send({
+      type: "session.prompt",
+      sessionId: "agent-rewind",
+      prompt: {
+        clientMessageId: "m-rewind",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "hello rewind" }] },
+      },
+    });
+    // The bridge mirrors the prompt's dsh id; the provider folds it into the
+    // row the adapter already recorded for the submitted prompt.
+    const echo = await until(
+      () => timeline().find((event) => event.item.type === "user_message" && event.item.messageId !== undefined),
+      "dsh's echo of the prompt to be folded into its submitted row",
+    );
+    assert.equal(echo.item.type === "user_message" ? echo.item.clientMessageId : "", "m-rewind");
+    assert.equal(echo.item.type === "user_message" ? echo.item.text : "", "hello rewind");
+    const token = echo.item.type === "user_message" ? echo.item.messageId ?? "" : "";
+    assert.match(token, /^user-mock-\d+$/, "the rewind token is the prompt's dsh message id");
+    assert.equal(echo.item.id, token);
+    assert.equal(echo.item.revertToken, token);
+    assert.ok(
+      !timeline().some((event) => event.item.id.startsWith("dsh:prompt:")),
+      "the echo never renders as a second copy of the prompt",
+    );
+
+    // Paseo names its own session; the bridge is asked about dsh's, and for
+    // a withdrawal rather than the slash command's keep-and-trim.
+    const reverted = connection.send({
+      type: "session.revert", requestId: "revert-1", sessionId: "agent-rewind", token, scope: "conversation",
+    });
+    const rewind = await answerBridge(
+      (request) => request.kind === "rewind",
+      { ok: true, result: { messageId: token, cut: 13, summary: "hello rewind", first: 14, last: 20 } },
+    );
+    assert.deepEqual(rewind, { kind: "rewind", requestId: rewind?.requestId, sessionId: dshSessionId, messageId: token, drop: true });
+    await reverted;
+    assert.deepEqual(events.at(-1), { type: "request.completed", requestId: "revert-1" });
+
+    // Files only: the conversation stays, so the bridge is just asked where
+    // the message's turn starts.
+    const files = connection.send({
+      type: "session.revert", requestId: "revert-files", sessionId: "agent-rewind", token, scope: "files",
+    });
+    const locate = await answerBridge((request) => request.kind === "locate", { ok: true, result: { cut: 13 } });
+    assert.equal(locate?.messageId, token);
+    assert.equal(locate?.sessionId, dshSessionId);
+    await files;
+    assert.deepEqual(events.at(-1), { type: "request.completed", requestId: "revert-files" });
+    const notice = timeline().find((event) => event.item.id === "dsh:revert-files:revert-files");
+    assert.equal(
+      notice?.item.type === "notification" ? notice.item.message : "",
+      "文件回退：没有可回滚的文件改动",
+      "the file result is reported in the timeline",
+    );
+
+    // A rewind dsh refuses comes back as the request's failure, reason intact.
+    const refused = connection.send({
+      type: "session.revert", requestId: "revert-refused", sessionId: "agent-rewind", token, scope: "both",
+    });
+    await answerBridge(
+      (request) => request.kind === "rewind",
+      { ok: false, error: "当前会话内容不支持在此处回退（例如包含 bash、后台任务或未完成的调用）" },
+    );
+    await refused;
+    const failed = events.at(-1);
+    assert.equal(failed?.type, "request.failed", "a refused rewind fails the request");
+    assert.equal(
+      failed?.type === "request.failed" ? failed.error.message : "",
+      "当前会话内容不支持在此处回退（例如包含 bash、后台任务或未完成的调用）",
+    );
+
+    // No dsh process hosts this Paseo session: fail before touching anything.
+    await connection.send({
+      type: "session.revert", requestId: "revert-unknown", sessionId: "agent-other", token, scope: "conversation",
+    });
+    const unknown = events.at(-1);
+    assert.match(unknown?.type === "request.failed" ? unknown.error.message : "", /未连接/);
+  } finally {
+    await connection.close();
+  }
+});
+
+test("the connector registers each live dsh session for Paseo's rewind for as long as its process lives", async () => {
+  const reverts: DshRevertRegistry = new Map();
+  const stream = await createDshConnector(noLog, undefined, reverts)();
+  const client = {
+    requestPermission: async () => ({ outcome: { outcome: "cancelled" as const } }),
+    sessionUpdate: () => undefined,
+  };
+  const connection = new ClientSideConnection(() => client as never, stream as never);
+  try {
+    await connection.initialize({
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: "test", version: "1" },
+    });
+    // A catalog probe is no Paseo session and gets no revert target.
+    const probe = await connection.newSession({ cwd: "/tmp", mcpServers: [] });
+    assert.ok(!reverts.has(probe.sessionId));
+    const real = await connection.newSession({ cwd: "/tmp", mcpServers: [], _meta: { _paseo: {} } } as never);
+    assert.ok(reverts.has(real.sessionId), "a real session is registered under its dsh id");
+
+    const located = reverts.get(real.sessionId)!.locate("u1");
+    const request = await answerBridge((candidate) => candidate.kind === "locate", { ok: true, result: { cut: 3 } });
+    assert.deepEqual(request, { kind: "locate", requestId: request?.requestId, sessionId: real.sessionId, messageId: "u1" });
+    assert.equal(await located, 3);
+    // A session with no checkpointed writes has nothing to restore.
+    assert.deepEqual(reverts.get(real.sessionId)!.revertFiles(3), { undone: [], skipped: [] });
+  } finally {
+    await stream.writable.close();
+  }
+  assert.equal(
+    await until(() => (reverts.size === 0 ? true : undefined), "the revert target to go with its process"),
+    true,
+  );
+});
+
 test("/rewind keeps its target and ends its connection without taking the process down", async () => {
   const provider = createDshProvider(noLog);
   const connection = await provider.connect({
@@ -1140,6 +1292,40 @@ test("revertFilesFromReceiptLog retires consumed receipts so repeated reverts su
   const step2 = revertFilesFromReceiptLog(logPath, undefined, 1);
   assert.deepEqual(step2.undone, [fileA]);
   assert.equal(readFileSync(fileA, "utf8"), "v0");
+});
+
+test("revertFilesFromReceiptLog with a target seq only undoes the receipts recorded after it", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-revert-target-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const logPath = join(dir, "session.jsonl");
+  const file = (name: string) => join(dir, name);
+  const receipt = (name: string, content: string, seq: number | undefined) => {
+    writeFileSync(file(name), content);
+    return JSON.stringify({
+      sessionId: "s1",
+      path: file(name),
+      beforeB64: Buffer.from("v0").toString("base64"),
+      afterDigest: sha256(content),
+      ...(seq === undefined ? {} : { seq }),
+    });
+  };
+  // seq 5 answered an earlier message, seq 20 the one being rewound; the
+  // last one cannot be placed relative to either.
+  writeFileSync(logPath, [
+    receipt("earlier.txt", "after-earlier", 5),
+    receipt("later.txt", "after-later", 20),
+    receipt("unplaced.txt", "after-unplaced", undefined),
+  ].join("\n") + "\n");
+
+  const result = revertFilesFromReceiptLog(logPath, 10, undefined);
+  assert.deepEqual(result.undone, [file("later.txt")]);
+  assert.deepEqual(result.skipped, []);
+  assert.equal(readFileSync(file("later.txt"), "utf8"), "v0");
+  assert.equal(readFileSync(file("earlier.txt"), "utf8"), "after-earlier", "an earlier message's write stays");
+  assert.equal(readFileSync(file("unplaced.txt"), "utf8"), "after-unplaced", "revert does not guess about an unplaced write");
+  // The untouched receipts stay available for a later revert.
+  const remaining = readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { path: string });
+  assert.deepEqual(remaining.map((entry) => entry.path), [file("earlier.txt"), file("unplaced.txt")]);
 });
 
 test("revertFilesFromReceiptLog isolates broken chains per path in multi-file sessions", (t) => {
