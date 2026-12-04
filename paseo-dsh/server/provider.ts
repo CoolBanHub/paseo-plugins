@@ -33,7 +33,14 @@ export function createDshProvider(log: DshLog): ProviderRegistration {
     icon: "dsh.svg",
     // npx resolution plus first-run acp profile initialization can exceed
     // the 10s default.
-    acpOptions: { startupTimeoutMs: 60_000 },
+    //
+    // dsh lists reasoning efforts only for the model selected at the time,
+    // and Paseo draws an agent's effort list from its catalog entry for the
+    // chosen model: discovery selects each model in turn and records the
+    // efforts dsh lists for it. Handing the default model's list to every
+    // model offered efforts dsh refuses (Max on qwen4) and hid the ones it
+    // takes (Medium).
+    acpOptions: { startupTimeoutMs: 60_000, perModelThinkingOptions: true },
     // dshSessionOpenTransformer must stay: the connector recognises real
     // sessions by the `_meta._paseo` it attaches.
     transformers: [
