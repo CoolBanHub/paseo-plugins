@@ -125,6 +125,13 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
 - Prompting, interrupting, model and reasoning-effort selection, dsh agent
   presets, and permission prompts. Model choices come
   from dsh's live catalog (provider-grouped, flattened by Paseo).
+  Reasoning efforts are listed per model: dsh reports its `thought_level`
+  option only for the model selected at the time, and Paseo draws an agent's
+  effort list from its catalog entry for the chosen model, so discovery
+  selects every model in turn and records the efforts dsh lists for it —
+  none for a model without declared `reasoningEfforts`. Until then every
+  model carried the default model's list, so qwen4 offered Max (which dsh
+  refuses with `unknown reasoning effort`) and lacked Medium.
 - Paseo mirrors every `llm-pi-ai` provider's model list and
   `reasoningEfforts` from the Web profile into a temporary ACP overlay, so a
   model added under any provider in dsh Web (not only `bai`) reaches Paseo.
@@ -135,9 +142,11 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   provider in dsh Web invalidates Paseo's catalog cache; refresh the provider
   catalog to see the update. dsh's "Provider default" effort (empty string) is
   stripped by the connector because Paseo's schema requires non-empty option
-  ids. A missing or malformed Web profile no longer fails the spawn: the last
-  successfully written overlay is reused, and only when none exists does the
-  session open without the overlay (dsh falls back to its own ACP profile
+  ids, and an effort dsh leaves at that default is reported to Paseo as
+  `off`; a model's list in Paseo is therefore dsh's own minus that first
+  entry. A missing or malformed Web profile no longer fails the spawn: the
+  last successfully written overlay is reused, and only when none exists does
+  the session open without the overlay (dsh falls back to its own ACP profile
   models) with a log line explaining the degradation. The overlay and the
   agent-preset patch files are replaced atomically (written beside the
   target, then renamed): connections start in parallel, and a dsh process
