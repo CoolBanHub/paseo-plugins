@@ -435,10 +435,67 @@ test("pending permission reannouncements share one detailed Paseo card", async (
     permissionId: "server-permission-1",
     response: { behavior: "allow", selectedActionId: "allow_once" },
   });
-  assert.deepEqual(f.serverReplies, [{ id: "server-permission-1", result: { approved: true } }]);
+  assert.deepEqual(f.serverReplies, [{ id: "server-permission-1", result: { decision: "allow" } }]);
 
   f.serverRequest("server-permission-3", { ...params, requestId: "permission-logical-2", toolCallId: "tool-call-2" });
   assert.equal(f.events.filter((event) => event.type === "session.permission").length, 2);
+});
+
+test("a permission answer echoes the chosen option's response for ZCode 4.1.2", async (t) => {
+  // ZCode 4.1.2 validates the reply as `{decision, reason?, permissionUpdates?}`
+  // and fails the request on the former `{approved}` answer, which turned an
+  // approval into a denial on the app-server side.
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  const options = [
+    { optionId: "allow_once", kind: "allow_once", name: "Allow once", response: { decision: "allow", reason: "Approved once" } },
+    {
+      optionId: "allow_project", kind: "allow_always", name: "Always allow in this project",
+      response: { decision: "allow", permissionUpdates: [{ behavior: "allow", rules: [{ toolName: "Write" }], type: "addRules" }], reason: "Approved for this project" },
+    },
+    { optionId: "deny", kind: "deny", name: "Deny", response: { decision: "deny", reason: "The user doesn't want to proceed" } },
+  ];
+  const ask = (id) => f.serverRequest(id, { sessionId, requestId: id, toolCallId: `call-${id}`, toolName: "Write", input: { file_path: "/tmp/a" }, options });
+  const answer = (permissionId, response) => f.connection.send({ type: "session.permission", sessionId: "paseo-session", permissionId, response });
+
+  ask("perm-project");
+  const card = f.events.find((event) => event.type === "session.permission").request;
+  assert.deepEqual(card.actions.map((action) => [action.id, action.behavior]), [
+    ["allow_once", "allow"],
+    ["allow_project", "allow"],
+    ["deny", "deny"],
+  ]);
+  await answer("perm-project", { behavior: "allow", selectedActionId: "allow_project" });
+  assert.deepEqual(f.serverReplies.at(-1), { id: "perm-project", result: options[1].response });
+
+  // Without a chosen action the first option of the answered behavior applies.
+  ask("perm-once");
+  await answer("perm-once", { behavior: "allow" });
+  assert.deepEqual(f.serverReplies.at(-1), { id: "perm-once", result: options[0].response });
+
+  ask("perm-deny");
+  await answer("perm-deny", { behavior: "deny" });
+  assert.deepEqual(f.serverReplies.at(-1), { id: "perm-deny", result: options[2].response });
+
+  assert.ok(!f.serverReplies.some((reply) => "approved" in reply.result));
+});
+
+test("older app-server permission options are still answered with approved", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  const options = [{ id: "approve", label: "Allow" }, { id: "reject", label: "Deny" }];
+  const ask = (id) => f.serverRequest(id, { sessionId, requestId: id, toolName: "Bash", options });
+  const answer = (permissionId, response) => f.connection.send({ type: "session.permission", sessionId: "paseo-session", permissionId, response });
+
+  ask("old-allow");
+  await answer("old-allow", { behavior: "allow" });
+  assert.deepEqual(f.serverReplies.at(-1), { id: "old-allow", result: { approved: true } });
+
+  ask("old-deny");
+  await answer("old-deny", { behavior: "deny" });
+  assert.deepEqual(f.serverReplies.at(-1), { id: "old-deny", result: { approved: false } });
 });
 
 test("plan approval user-input requests become an actionable Paseo plan card", async (t) => {

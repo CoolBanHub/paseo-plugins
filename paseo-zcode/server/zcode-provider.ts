@@ -14,6 +14,7 @@ import {
   type ProviderContent,
   type ProviderModel,
   type ProviderMode,
+  type ProviderPermissionResponse,
   type ProviderSessionSummary,
   type ProviderThinkingOption,
   type ProviderToolCallDetail,
@@ -472,6 +473,41 @@ function buildCatalog(result: CreateOrResumeResult): ProviderCatalog {
 }
 
 /** Tool input can arrive as an object or as a JSON-encoded string. */
+/** The id a permission option is announced under and answered by. */
+function permissionActionId(option: Record<string, unknown>): string {
+  return String(option.optionId ?? option.id ?? option.value ?? option.kind ?? "approve");
+}
+
+/**
+ * Answer a tool permission the way the asking app-server validates it. ZCode
+ * 4.1.2 validates the reply as the chosen option's own `response`
+ * (`{decision, reason?, permissionUpdates?}`) and fails the whole request on
+ * anything else, so the former `{approved}` answer turned every approval into
+ * a denial. Options without a `response` belong to an older app-server that
+ * still takes `{approved}`.
+ */
+export function zcodePermissionReply(options: unknown, response: ProviderPermissionResponse): Record<string, unknown> {
+  const list = Array.isArray(options)
+    ? options.filter((option): option is Record<string, unknown> => !!option && typeof option === "object" && !Array.isArray(option))
+    : [];
+  const allow = response.behavior === "allow";
+  const decision = allow ? "allow" : "deny";
+  const readDecision = (option: Record<string, unknown>): unknown =>
+    option.response && typeof option.response === "object" && !Array.isArray(option.response)
+      ? (option.response as Record<string, unknown>).decision
+      : undefined;
+  const chosen = list.find((option) => response.selectedActionId !== undefined
+    && permissionActionId(option) === response.selectedActionId)
+    ?? list.find((option) => readDecision(option) === decision);
+  if (chosen && readDecision(chosen) !== undefined) return chosen.response as Record<string, unknown>;
+  if (list.some((option) => readDecision(option) !== undefined)) {
+    // A decision-shaped request whose options do not cover the answer.
+    const reason = !allow && typeof response.message === "string" ? response.message.trim() : "";
+    return reason ? { decision, reason } : { decision };
+  }
+  return { approved: allow };
+}
+
 function readToolInput(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     return value as Record<string, unknown>;
@@ -1763,7 +1799,7 @@ export function createZcodeProvider(): ProviderRegistration {
           const state = sessions.get(zcodeSessionId);
           if (!state) {
             log("permission for unknown session, denying", zcodeSessionId);
-            client.replyServerRequest(request.id, { approved: false });
+            client.replyServerRequest(request.id, zcodePermissionReply(params.options, { behavior: "deny" }));
             return true;
           }
           if (logicalId && pendingPermissionIds.has(logicalId)) {
@@ -1791,7 +1827,7 @@ export function createZcodeProvider(): ProviderRegistration {
                 : typeof params.reason === "string" ? params.reason : command,
               detail: toolInput ? buildToolDetail(toolName, toolInput) : undefined,
               actions: options.slice(0, 4).map((option) => {
-                const raw = String(option.id ?? option.value ?? option.kind ?? "approve");
+                const raw = permissionActionId(option);
                 const isDeny = /deny|reject|cancel/i.test(raw);
                 return {
                   id: raw,
@@ -3553,7 +3589,10 @@ export function createZcodeProvider(): ProviderRegistration {
                 client.replyServerRequest(pending.request.id, { action: "decline" });
               }
             } else {
-              client.replyServerRequest(pending.request.id, { approved: input.response.behavior === "allow" });
+              client.replyServerRequest(
+                pending.request.id,
+                zcodePermissionReply(pending.request.params?.options, input.response),
+              );
             }
             emit({ type: "session.permission_resolved", sessionId: input.sessionId, permissionId: input.permissionId });
             return;

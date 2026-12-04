@@ -199,7 +199,13 @@ local ZCode sessions are listed in Paseo's session picker.
   tool name rather than an empty structured card.
 - Permission cards include the requested command and reason. ZCode's repeated
   announcements for one outstanding permission are coalesced into one card;
-  separate permission request IDs remain separate prompts.
+  separate permission request IDs remain separate prompts. The answer goes
+  back as the chosen option's own `response`
+  (`{decision, reason?, permissionUpdates?}`), the shape ZCode 4.1.2
+  validates strictly: its older `{approved}` form makes the app-server fail
+  the request, which turned every approval into a denial. Options without a
+  `response` belong to an older app-server and are still answered with
+  `{approved}`.
 - Plan approval requests from `ExitPlanMode` appear as actionable plan cards in
   Paseo with the full plan text rendered in the card body (sent as
   `metadata.planText`, the field Paseo's plan card displays); approving returns
