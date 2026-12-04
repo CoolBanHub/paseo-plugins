@@ -74,8 +74,14 @@ process.env.DSH_WEB_PROFILE_ROOT = webProfileRoot;
 process.env.DSH_ACP_PROFILE_ROOT = acpProfileRoot;
 test.after(() => rmSync(home, { recursive: true, force: true }));
 
-/** Play the in-dsh bridge: pick a command request and settle it. */
-async function answerBridgeCommand(line: string, text: string): Promise<boolean> {
+/**
+ * Play the in-dsh bridge: pick the first pending request `match` accepts,
+ * settle it with `response` and return what the connector asked for.
+ */
+async function answerBridge(
+  match: (request: Record<string, unknown>) => boolean,
+  response: unknown,
+): Promise<Record<string, unknown> | undefined> {
   const root = join(home, "plugin-data", "dsh");
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
@@ -96,25 +102,31 @@ async function answerBridgeCommand(line: string, text: string): Promise<boolean>
       for (const file of files) {
         if (!file.endsWith(".json")) continue;
         const path = join(requestDir, file);
-        let request: { kind?: unknown; line?: unknown } | undefined;
+        let request: Record<string, unknown> | undefined;
         try {
           request = JSON.parse(readFileSync(path, "utf8")) as typeof request;
         } catch {
           continue;
         }
-        if (request?.kind !== "command" || request.line !== line) continue;
+        if (!request || !match(request)) continue;
         rmSync(path, { force: true });
         const responseDir = join(root, dir.replace("bridge-requests-", "bridge-responses-"));
-        writeFileSync(join(responseDir, file), JSON.stringify({
-          ok: true,
-          result: { kind: "success", text },
-        }));
-        return true;
+        writeFileSync(join(responseDir, file), JSON.stringify(response));
+        return request;
       }
     }
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  return false;
+  return undefined;
+}
+
+/** Play the in-dsh bridge: pick a command request and settle it. */
+async function answerBridgeCommand(line: string, text: string): Promise<boolean> {
+  const answered = await answerBridge(
+    (request) => request.kind === "command" && request.line === line,
+    { ok: true, result: { kind: "success", text } },
+  );
+  return answered !== undefined;
 }
 
 async function openConnection(options?: { mode?: string; log?: (message: string, detail?: unknown) => void }) {
@@ -596,6 +608,61 @@ test("ask_user_question reaches Paseo through the provider the plugin registers"
       [],
       "every vendor notification the question produced parses as JSON",
     );
+  } finally {
+    await connection.close();
+  }
+});
+
+test("/rewind keeps its target and ends its connection without taking the process down", async () => {
+  const provider = createDshProvider(noLog);
+  const connection = await provider.connect({
+    versions: [PROVIDER_PROTOCOL_VERSION],
+    capabilities: PROVIDER_CAPABILITIES,
+    clientInfo: { name: "test", version: "1" },
+  });
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => {
+    events.push(event);
+  });
+  try {
+    await connection.send({
+      type: "session.open",
+      requestId: "open-slash",
+      sessionId: "agent-slash",
+      history: "skip",
+      config: { cwd: "/tmp", env: {}, mcpServers: {}, settings: {}, persist: false, mode: "standard" },
+    });
+    await until(() => events.find((event) => event.type === "session.ready"), "session.ready");
+
+    // The command settles its turn like any prompt, then the connector ends
+    // the dsh process's input so Paseo reopens on the rewound log.
+    const sent = connection.send({
+      type: "session.prompt",
+      sessionId: "agent-slash",
+      prompt: { clientMessageId: "cmd-rewind", delivery: "auto", input: { type: "command", name: "rewind", arguments: "1" } },
+    });
+    const request = await answerBridge(
+      (candidate) => candidate.kind === "rewind",
+      { ok: true, result: { messageId: "u1", cut: 3, summary: "Keep me", first: 4, last: 6 } },
+    );
+    assert.equal(request?.back, 1, "the slash command counts back from the newest message");
+    assert.equal(request?.drop, undefined, "and keeps that message, unlike Paseo's own rewind");
+    await sent;
+    await until(
+      () => events.find((event) => event.type === "session.turn" && event.state === "completed"),
+      "the command's turn to settle",
+    );
+    await until(
+      () => events.find((event) => event.type === "session.notice" && event.notice.title === "会话已回退"),
+      "the rewind notice",
+    );
+    const ended = await until(
+      () => events.find((event) => "sessionId" in event && event.sessionId === "agent-slash"
+        && (event.type === "session.runtime_failed" || event.type === "session.closed")),
+      "the connector to end its dsh process after the rewind",
+      8_000,
+    );
+    assert.equal(ended.type, "session.runtime_failed");
   } finally {
     await connection.close();
   }

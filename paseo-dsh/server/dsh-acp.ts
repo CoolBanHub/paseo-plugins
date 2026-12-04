@@ -1554,8 +1554,21 @@ export function createDshConnector(
       scheduleProbeCleanup(250);
     });
 
+    const stdinStream = Writable.toWeb(child.stdin) as WritableStream;
+    // End the dsh process's input: it drains and exits. This is the one way
+    // this side of the stream can end the connection. The SDK holds its own
+    // writer on `toAgent` (so `toAgent.close()` only fails), and its ndJson
+    // wrapper over stdin has no close hook, so closing it never reaches the
+    // process either.
+    const endInput = async (): Promise<void> => {
+      try {
+        await stdinStream.getWriter().close();
+      } catch {
+        // The process is already gone; the SIGTERM deadline covers the rest.
+      }
+    };
     const base = ndJsonStream(
-      Writable.toWeb(child.stdin) as WritableStream,
+      stdinStream,
       Readable.toWeb(child.stdout) as ReadableStream,
     ) as unknown as AcpStream;
 
@@ -1798,6 +1811,7 @@ export function createDshConnector(
           clearTimeout(timer);
           clearTimeout(sidecarTimer);
         });
+        await endInput();
       },
       async abort(reason) {
         if (!writerClosed) {
@@ -2542,13 +2556,13 @@ export function createDshConnector(
 
     /**
      * Paseo cannot retract already-rendered rows, so after a successful
-     * conversation rewind the connector closes this connection; reopening
+     * conversation rewind the connector ends this connection; reopening
      * replays the rewound log through history-replay's surface filtering.
      */
     function closeAfterRewind(sessionId: string, summary: string): void {
       emitDshEvent(sessionId, "rewind-applied", { summary });
       const timer = setTimeout(() => {
-        void toAgent.close();
+        void endInput();
       }, 1_500);
       timer.unref();
     }

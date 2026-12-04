@@ -237,9 +237,9 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
     user message) appends one marker user message through the in-dsh
     bridge under dsh's exclusive maintenance lock; its native
     `surfaceOp replace` shadows everything after the chosen message, and a
-    successful flush confirms durability. The connector then closes the
-    connection (Paseo cannot retract rendered rows); reopening replays the
-    rewound transcript.
+    successful flush confirms durability. The connector then ends the
+    connection by closing the dsh process's input (Paseo cannot retract
+    rendered rows); reopening replays the rewound transcript.
   - **File revert** (`/revert-files [n]`) restores byte-level before-snapshots
     the bridge checkpointed for `write`/`edit` tool calls (≤256 KiB each,
     persisted per dsh session under `plugin-data/dsh/file-receipts/`).
@@ -261,11 +261,13 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   payload, because Paseo requires a JSON error for failed timeline tool items.
 - Paseo's catalog probe and every session open spawn a fresh
   `dsh --profile acp` process; dsh persists each ACP-created session.
-  The connector removes probe sessions after the catalog connection closes
-  (and sweeps probes older than a minute after a reload), so they no longer accumulate as
-  untitled rows in the dsh web UI sidebar. Sessions containing user,
-  assistant or tool events, archived sessions, and Workspace members are
-  never removed.
+  Closing a session ends that process's input, so it drains and exits on
+  its own instead of waiting for the SIGTERM that follows five seconds
+  later. The connector removes probe sessions after the catalog connection
+  closes (and sweeps probes older than a minute after a reload), so they no
+  longer accumulate as untitled rows in the dsh web UI sidebar. Sessions
+  containing user, assistant or tool events, archived sessions, and
+  Workspace members are never removed.
 - Real session opens are told apart from discovery's throwaway `session/new`
   by the `_meta._paseo` marker, which `dshSessionOpenTransformer` attaches.
   `@getpaseo/plugin` 0.18.x only forwards the metadata a transformer returns,
