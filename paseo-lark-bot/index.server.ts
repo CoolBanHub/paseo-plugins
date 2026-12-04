@@ -34,6 +34,7 @@ import { ensureWorkspace, workspaceTitleFor } from "./server/workspace.ts";
 import {
   createIssueTracker,
   installIssueHelper,
+  issueAiHelperConfig,
   issueAiModelChoice,
   type IssueTracker,
 } from "./server/issues.ts";
@@ -179,6 +180,7 @@ function ensureDispatcher(
         try {
           const issueAi = issueAiModelChoice(binding);
           const provider = await resolveProviderModel(issueAi.provider, issueAi.model);
+          const helperConfig = issueAiHelperConfig(binding, provider);
           const cwd = resolveCwd(binding.cwd);
           const workspace = await ensureWorkspace({
             paseo: api,
@@ -191,6 +193,8 @@ function ensureDispatcher(
             paseo: api,
             workspace,
             provider,
+            thinkingOptionId: helperConfig.thinkingOptionId,
+            providerOptions: helperConfig.providerOptions,
             cwd,
             chatId: binding.chatId,
             topicKey,

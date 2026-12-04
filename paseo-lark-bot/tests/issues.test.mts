@@ -8,6 +8,7 @@ import {
   createIssueTracker,
   formatIssueList,
   ISSUE_FIELD_NAMES,
+  issueAiHelperConfig,
   issueAiModelChoice,
   issueRecordUrl,
 } from "../server/issues.ts";
@@ -145,6 +146,56 @@ describe("issue AI model choice", () => {
       { provider: "codex", model: "gpt-5-mini" },
     );
     assert.deepEqual(issueAiModelChoice(binding({ issueAiProvider: "codex" })), { provider: "codex", model: "" });
+  });
+});
+
+describe("issue AI helper config", () => {
+  it("uses the binding's thinking and permission when the provider matches", () => {
+    assert.deepEqual(
+      issueAiHelperConfig(
+        binding({ thinkingOptionId: "max", permission: "danger-full-access" }),
+        'dsh/["deepseek-official","deepseek-flash"]',
+      ),
+      {
+        provider: 'dsh/["deepseek-official","deepseek-flash"]',
+        thinkingOptionId: "max",
+        providerOptions: { paseo_dsh_permission_preset: "danger-full-access" },
+      },
+    );
+    assert.deepEqual(
+      issueAiHelperConfig(
+        binding({ thinkingOptionId: "low", permission: "workspace-write" }),
+        "dsh/qwen4",
+      ),
+      {
+        provider: "dsh/qwen4",
+        thinkingOptionId: "low",
+        providerOptions: { paseo_dsh_permission_preset: "workspace-write" },
+      },
+    );
+  });
+
+  it("falls back to dsh's max/full defaults for an unset or different binding provider", () => {
+    const expected = {
+      provider: "dsh/qwen4",
+      thinkingOptionId: "max",
+      providerOptions: { paseo_dsh_permission_preset: "danger-full-access" },
+    };
+    assert.deepEqual(issueAiHelperConfig(binding(), "dsh/qwen4"), expected);
+    assert.deepEqual(
+      issueAiHelperConfig(
+        binding({ provider: "claude", permission: "acceptEdits", thinkingOptionId: "low" }),
+        "dsh/qwen4",
+      ),
+      expected,
+    );
+  });
+
+  it("leaves other providers alone", () => {
+    assert.deepEqual(
+      issueAiHelperConfig(binding({ provider: "codex" }), "codex/gpt-5-mini"),
+      { provider: "codex/gpt-5-mini" },
+    );
   });
 });
 

@@ -1256,7 +1256,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                             </View>
                           ) : null}
                           <Text style={{ fontSize: 11, color: colors().foregroundMuted }}>
-                            上面两个 AI 判断都用这个模型；分类只是取舍与打标，适合选便宜快的小模型。不选则跟随绑定主模型。
+                            上面两个 AI 判断都用这个模型；分类只是取舍与打标，适合选便宜快的小模型。不选则跟随绑定主模型；思考深度和权限跟随绑定主模型（dsh 未选时为 Max / 完全权限）。
                           </Text>
                         </SelectRow>
                       ) : null}

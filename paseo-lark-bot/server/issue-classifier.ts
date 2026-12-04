@@ -24,6 +24,10 @@ interface ClassifierOptions {
   workspace?: SessionWorkspaceHandle | null;
   /** Resolved provider id in `provider/model` form. */
   provider: string;
+  /** dsh reasoning effort; omitted for providers without one. */
+  thinkingOptionId?: string;
+  /** Provider-specific feature values (dsh permission preset). */
+  providerOptions?: Record<string, unknown>;
   cwd: string;
   chatId: string;
   topicKey: string;
@@ -46,7 +50,13 @@ async function runClassifier(
       workspace: options.workspace,
       cwd: options.cwd,
       agent: {
-        config: { provider: options.provider },
+        config: {
+          provider: options.provider,
+          ...(options.thinkingOptionId
+            ? { thinkingOptionId: options.thinkingOptionId }
+            : {}),
+          ...(options.providerOptions ? { providerOptions: options.providerOptions } : {}),
+        },
         title: pass.title,
         labels: {
           "lark-bot-purpose": pass.label,

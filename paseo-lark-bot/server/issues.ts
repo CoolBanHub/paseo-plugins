@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { ISSUE_STATUS_VALUES, type BotValues, type ChatBinding } from "../shared/settings.ts";
+import {
+  DSH_DEFAULT_PERMISSION,
+  ISSUE_STATUS_VALUES,
+  isDshProvider,
+  type BotValues,
+  type ChatBinding,
+} from "../shared/settings.ts";
 import type { LarkMessageEvent } from "./lark-events.ts";
 import { parseLarkJson, readMessageDetail, readRawContent, resolveLarkCli, type LarkPayload, type MessageDetail } from "./lark.ts";
 import { sanitizeTopicText } from "./format.ts";
@@ -47,6 +53,39 @@ export function issueAiModelChoice(binding: ChatBinding): { provider: string; mo
   return binding.issueAiProvider
     ? { provider: binding.issueAiProvider, model: binding.issueAiModel }
     : { provider: binding.provider, model: binding.model };
+}
+
+/**
+ * agents.create() config for a tracking AI one-shot. The binding only exposes
+ * a provider/model override for these passes, so the reasoning effort and
+ * permission follow the binding's main agent when both use the same provider;
+ * otherwise they use dsh's documented defaults (deepest effort and full
+ * access). Without this, dsh helpers were created with the provider defaults
+ * (no explicit effort, workspace-write) and did not match the main agent
+ * configured in the binding editor.
+ */
+export function issueAiHelperConfig(
+  binding: ChatBinding,
+  provider: string,
+): {
+  provider: string;
+  thinkingOptionId?: string;
+  providerOptions?: Record<string, unknown>;
+} {
+  const config: {
+    provider: string;
+    thinkingOptionId?: string;
+    providerOptions?: Record<string, unknown>;
+  } = { provider };
+  if (!isDshProvider(provider)) return config;
+  const sameProvider =
+    provider.split("/", 1)[0] === binding.provider.split("/", 1)[0];
+  config.thinkingOptionId = (sameProvider && binding.thinkingOptionId.trim()) || "max";
+  config.providerOptions = {
+    paseo_dsh_permission_preset:
+      (sameProvider && binding.permission.trim()) || DSH_DEFAULT_PERMISSION,
+  };
+  return config;
 }
 
 /**

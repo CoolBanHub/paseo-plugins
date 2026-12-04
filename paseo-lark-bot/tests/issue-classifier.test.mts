@@ -9,6 +9,11 @@ import type { SessionPaseoApi, SessionRunResult } from "../server/sessions.ts";
 interface CreatedAgent {
   title?: string;
   labels?: Record<string, string>;
+  config?: {
+    provider?: string;
+    thinkingOptionId?: string;
+    providerOptions?: Record<string, unknown>;
+  };
 }
 
 function fakePaseo(
@@ -17,8 +22,12 @@ function fakePaseo(
 ): SessionPaseoApi {
   return {
     agents: {
-      create: async (request: { title?: string; labels?: Record<string, string> }) => {
-        created.push({ title: request.title, labels: request.labels });
+      create: async (request: {
+        title?: string;
+        labels?: Record<string, string>;
+        config?: CreatedAgent["config"];
+      }) => {
+        created.push({ title: request.title, labels: request.labels, config: request.config });
         return { id: `helper-${created.length}`, send: async () => {}, run };
       },
       ref: () => {
@@ -199,5 +208,27 @@ describe("root classification prompt", () => {
     assert.deepEqual(logs, [{ message: "问题分类模型调用失败，回退关键词", detail: "model down" }]);
     assert.equal(created[0]?.title, "问题跟踪分类");
     assert.equal(created[0]?.labels?.["lark-bot-purpose"], "issue-classify");
+  });
+
+  it("forwards the tracking AI's dsh effort and permission to the helper", async () => {
+    const created: CreatedAgent[] = [];
+    const paseo = fakePaseo(async () => idle('{"track":true,"type":"问题","reason":"闪退"}'), created);
+
+    await classifyIssueWithModel({
+      paseo,
+      provider: "dsh/test-model",
+      thinkingOptionId: "max",
+      providerOptions: { paseo_dsh_permission_preset: "danger-full-access" },
+      cwd: "/tmp",
+      chatId: "oc_group",
+      topicKey: "om_root",
+      text: "登录后偶发闪退",
+    });
+
+    assert.deepEqual(created[0]?.config, {
+      provider: "dsh/test-model",
+      thinkingOptionId: "max",
+      providerOptions: { paseo_dsh_permission_preset: "danger-full-access" },
+    });
   });
 });

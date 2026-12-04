@@ -69,6 +69,10 @@ export async function reviewIssueStatusWithModel(options: {
   paseo: SessionPaseoApi;
   workspace?: SessionWorkspaceHandle | null;
   provider: string;
+  /** dsh reasoning effort; omitted for providers without one. */
+  thinkingOptionId?: string;
+  /** Provider-specific feature values (dsh permission preset). */
+  providerOptions?: Record<string, unknown>;
   cwd: string;
   chatId: string;
   topicKey: string;
@@ -178,7 +182,13 @@ export async function reviewIssueStatusWithModel(options: {
       workspace: options.workspace,
       cwd: options.cwd,
       agent: {
-        config: { provider: options.provider },
+        config: {
+          provider: options.provider,
+          ...(options.thinkingOptionId
+            ? { thinkingOptionId: options.thinkingOptionId }
+            : {}),
+          ...(options.providerOptions ? { providerOptions: options.providerOptions } : {}),
+        },
         title: "问题状态判断",
         labels: {
           "lark-bot-purpose": "issue-status",
