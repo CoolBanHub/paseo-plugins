@@ -26,7 +26,9 @@ import {
 import {
   AddChatPicker,
   BindingEditor,
+  findModel,
   findProvider,
+  permissionLabel,
   type MemberCatalogState,
 } from "./BindingEditor.tsx";
 import { AppCreationSection } from "./AppCreation.tsx";
@@ -318,6 +320,8 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
               issueRequireRelease: true,
               issueAiProvider: "",
               issueAiModel: "",
+              issueAiThinkingOptionId: "",
+              issueAiPermission: "",
               issueBaseToken: "",
               issueTableId: "",
               issueBaseUrl: "",
@@ -1117,6 +1121,52 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                 chat.issueAiModel && !issueAiProviderInfo?.models.some((model) => model.id === chat.issueAiModel)
                   ? chat.issueAiModel
                   : null;
+              const issueAiModelInfo = unknownIssueAiModel
+                ? undefined
+                : findModel(issueAiProviderInfo, chat.issueAiModel);
+              const issueAiThinkingOptions = issueAiModelInfo?.thinkingOptions ?? [];
+              const issueAiPermissionOptions = issueAiProviderInfo?.permissionOptions ?? [];
+              const issueAiSameProvider =
+                Boolean(chat.issueAiProvider) &&
+                chat.issueAiProvider.split("/", 1)[0] === chat.provider.split("/", 1)[0];
+              const bindingProviderInfo = findProvider(providers, chat.provider);
+              const bindingModelInfo = findModel(bindingProviderInfo, chat.model);
+              const bindingThinkingLabel = chat.thinkingOptionId
+                ? bindingModelInfo?.thinkingOptions.find((option) => option.id === chat.thinkingOptionId)
+                    ?.label ?? chat.thinkingOptionId
+                : bindingProviderInfo?.permissionKind === "dsh-preset"
+                  ? "Max"
+                  : "默认";
+              const bindingPermissionLabel = chat.permission
+                ? permissionLabel(bindingProviderInfo, chat.permission)
+                : bindingProviderInfo?.permissionKind === "dsh-preset"
+                  ? "完全权限"
+                  : "默认";
+              const issueAiThinkingId =
+                chat.issueAiThinkingOptionId ||
+                (issueAiSameProvider ? chat.thinkingOptionId : "") ||
+                (issueAiProviderInfo?.permissionKind === "dsh-preset" ? "max" : "");
+              const issueAiPermissionId =
+                chat.issueAiPermission ||
+                (issueAiSameProvider ? chat.permission : "") ||
+                (issueAiProviderInfo?.permissionKind === "dsh-preset" ? "danger-full-access" : "");
+              const unknownIssueAiThinking =
+                chat.issueAiThinkingOptionId &&
+                !issueAiThinkingOptions.some((option) => option.id === chat.issueAiThinkingOptionId)
+                  ? chat.issueAiThinkingOptionId
+                  : null;
+              const unknownIssueAiPermission =
+                chat.issueAiPermission &&
+                !issueAiPermissionOptions.some((option) => option.value === chat.issueAiPermission)
+                  ? chat.issueAiPermission
+                  : null;
+              const issueAiThinkingLabel = issueAiThinkingId
+                ? issueAiThinkingOptions.find((option) => option.id === issueAiThinkingId)?.label ??
+                  issueAiThinkingId
+                : "默认";
+              const issueAiPermissionLabel = issueAiPermissionId
+                ? permissionLabel(issueAiProviderInfo, issueAiPermissionId)
+                : "默认";
               const issueAiModelValue = !chat.issueAiProvider
                 ? "跟随绑定主模型"
                 : `${issueAiProviderInfo?.label ?? chat.issueAiProvider} · ${
@@ -1124,7 +1174,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                       ? "默认"
                       : issueAiProviderInfo?.models.find((model) => model.id === chat.issueAiModel)?.label ??
                         `${unknownIssueAiModel}（未在列表）`
-                  }`;
+                  } · ${issueAiThinkingLabel} · ${issueAiPermissionLabel}`;
               const memberCatalog = memberCatalogs[chat.chatId];
               const addableAcceptUsers = (memberCatalog?.members ?? []).filter(
                 (member) => !chat.issueAcceptUsers.some((user) => user.openId === member.openId),
@@ -1193,7 +1243,14 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                         <SelectRow
                           label="跟踪 AI 模型"
                           value={issueAiModelValue}
-                          tone={unknownIssueAiProvider || unknownIssueAiModel ? "warning" : "default"}
+                          tone={
+                            unknownIssueAiProvider ||
+                            unknownIssueAiModel ||
+                            unknownIssueAiThinking ||
+                            unknownIssueAiPermission
+                              ? "warning"
+                              : "default"
+                          }
                           expanded={openIssueModelFields[chat.chatId] ?? false}
                           onPress={() =>
                             setOpenIssueModelFields((current) => ({
@@ -1207,21 +1264,42 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                               <ChoicePill
                                 label="跟随绑定主模型"
                                 active={!chat.issueAiProvider}
-                                onPress={() => patchBinding(chat.chatId, { issueAiProvider: "", issueAiModel: "" })}
+                                onPress={() =>
+                                  patchBinding(chat.chatId, {
+                                    issueAiProvider: "",
+                                    issueAiModel: "",
+                                    issueAiThinkingOptionId: "",
+                                    issueAiPermission: "",
+                                  })
+                                }
                               />
                               {providers.map((candidate) => (
                                 <ChoicePill
                                   key={candidate.id}
                                   label={candidate.label}
                                   active={chat.issueAiProvider === candidate.id}
-                                  onPress={() => patchBinding(chat.chatId, { issueAiProvider: candidate.id, issueAiModel: "" })}
+                                  onPress={() =>
+                                    patchBinding(chat.chatId, {
+                                      issueAiProvider: candidate.id,
+                                      issueAiModel: "",
+                                      issueAiThinkingOptionId: "",
+                                      issueAiPermission: "",
+                                    })
+                                  }
                                 />
                               ))}
                               {unknownIssueAiProvider ? (
                                 <ChoicePill
                                   label={`${unknownIssueAiProvider}（未在列表）`}
                                   active
-                                  onPress={() => patchBinding(chat.chatId, { issueAiProvider: "", issueAiModel: "" })}
+                                  onPress={() =>
+                                    patchBinding(chat.chatId, {
+                                      issueAiProvider: "",
+                                      issueAiModel: "",
+                                      issueAiThinkingOptionId: "",
+                                      issueAiPermission: "",
+                                    })
+                                  }
                                 />
                               ) : null}
                             </View>
@@ -1236,27 +1314,132 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                               <ChoicePill
                                 label="默认"
                                 active={!chat.issueAiModel}
-                                onPress={() => patchBinding(chat.chatId, { issueAiModel: "" })}
+                                onPress={() =>
+                                  patchBinding(chat.chatId, {
+                                    issueAiModel: "",
+                                    issueAiThinkingOptionId: "",
+                                  })
+                                }
                               />
                               {issueAiProviderInfo?.models.map((model) => (
                                 <ChoicePill
                                   key={model.id}
                                   label={model.label + (model.isDefault ? "（默认）" : "")}
                                   active={chat.issueAiModel === model.id}
-                                  onPress={() => patchBinding(chat.chatId, { issueAiModel: model.id })}
+                                  onPress={() =>
+                                    patchBinding(chat.chatId, {
+                                      issueAiModel: model.id,
+                                      issueAiThinkingOptionId: "",
+                                    })
+                                  }
                                 />
                               ))}
                               {unknownIssueAiModel ? (
                                 <ChoicePill
                                   label={`${unknownIssueAiModel}（未在列表）`}
                                   active
-                                  onPress={() => patchBinding(chat.chatId, { issueAiModel: "" })}
+                                  onPress={() =>
+                                    patchBinding(chat.chatId, {
+                                      issueAiModel: "",
+                                      issueAiThinkingOptionId: "",
+                                    })
+                                  }
                                 />
                               ) : null}
                             </View>
                           ) : null}
+                          {issueAiThinkingOptions.length > 0 || unknownIssueAiThinking ? (
+                            <View style={{ gap: 6 }}>
+                              <Text
+                                style={{
+                                  fontSize: 12,
+                                  fontWeight: "600",
+                                  color: colors().foreground,
+                                }}
+                              >
+                                思考深度
+                              </Text>
+                              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                                <ChoicePill
+                                  label={
+                                    issueAiSameProvider
+                                      ? `跟随绑定（${bindingThinkingLabel}）`
+                                      : "默认"
+                                  }
+                                  active={!chat.issueAiThinkingOptionId}
+                                  onPress={() =>
+                                    patchBinding(chat.chatId, { issueAiThinkingOptionId: "" })
+                                  }
+                                />
+                                {issueAiThinkingOptions.map((option) => (
+                                  <ChoicePill
+                                    key={option.id}
+                                    label={option.label}
+                                    active={chat.issueAiThinkingOptionId === option.id}
+                                    onPress={() =>
+                                      patchBinding(chat.chatId, {
+                                        issueAiThinkingOptionId: option.id,
+                                      })
+                                    }
+                                  />
+                                ))}
+                                {unknownIssueAiThinking ? (
+                                  <ChoicePill
+                                    label={`${unknownIssueAiThinking}（未在列表）`}
+                                    active
+                                    onPress={() =>
+                                      patchBinding(chat.chatId, { issueAiThinkingOptionId: "" })
+                                    }
+                                  />
+                                ) : null}
+                              </View>
+                            </View>
+                          ) : null}
+                          {issueAiPermissionOptions.length > 0 || unknownIssueAiPermission ? (
+                            <View style={{ gap: 6 }}>
+                              <Text
+                                style={{
+                                  fontSize: 12,
+                                  fontWeight: "600",
+                                  color: colors().foreground,
+                                }}
+                              >
+                                权限
+                              </Text>
+                              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                                <ChoicePill
+                                  label={
+                                    issueAiSameProvider
+                                      ? `跟随绑定（${bindingPermissionLabel}）`
+                                      : "默认"
+                                  }
+                                  active={!chat.issueAiPermission}
+                                  onPress={() =>
+                                    patchBinding(chat.chatId, { issueAiPermission: "" })
+                                  }
+                                />
+                                {issueAiPermissionOptions.map((option) => (
+                                  <ChoicePill
+                                    key={option.value}
+                                    label={option.label}
+                                    active={chat.issueAiPermission === option.value}
+                                    onPress={() =>
+                                      patchBinding(chat.chatId, { issueAiPermission: option.value })
+                                    }
+                                  />
+                                ))}
+                                {unknownIssueAiPermission ? (
+                                  <ChoicePill
+                                    label={`${unknownIssueAiPermission}（未在列表）`}
+                                    active
+                                    onPress={() => patchBinding(chat.chatId, { issueAiPermission: "" })}
+                                  />
+                                ) : null}
+                              </View>
+                            </View>
+                          ) : null}
                           <Text style={{ fontSize: 11, color: colors().foregroundMuted }}>
-                            上面两个 AI 判断都用这个模型；分类只是取舍与打标，适合选便宜快的小模型。不选则跟随绑定主模型；思考深度和权限跟随绑定主模型（dsh 未选时为 Max / 完全权限）。
+                            上面两个 AI 判断都用这个模型；分类只是取舍与打标，适合选便宜快的小模型。思考深度和权限留空时跟随绑定主模型（dsh 未选时为 Max / 完全权限）。
                           </Text>
                         </SelectRow>
                       ) : null}
@@ -1800,6 +1983,8 @@ function normalize(values: BotValues): BotValues {
       rewriteModel: chat.rewriteModel.trim(),
       issueAiProvider: chat.issueAiProvider.trim(),
       issueAiModel: chat.issueAiModel.trim(),
+      issueAiThinkingOptionId: chat.issueAiThinkingOptionId.trim(),
+      issueAiPermission: chat.issueAiPermission.trim(),
       issueBaseToken: chat.issueBaseToken.trim(),
       issueTableId: chat.issueTableId.trim(),
       issueBaseUrl: chat.issueBaseUrl.trim(),

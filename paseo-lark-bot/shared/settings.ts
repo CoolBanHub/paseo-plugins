@@ -362,6 +362,17 @@ export const chatBindingSchema = z.object({
   /** Model for the issue AI passes; empty means that provider's default. */
   issueAiModel: z.string().default(""),
   /**
+   * Reasoning effort for the issue AI passes. Empty follows the binding's
+   * main agent (dsh falls back to `max` when that is unset too).
+   */
+  issueAiThinkingOptionId: z.string().default(""),
+  /**
+   * Permission for the issue AI passes: a dsh permission preset or another
+   * provider's mode id. Empty follows the binding's main agent (dsh falls
+   * back to full access when that is unset too).
+   */
+  issueAiPermission: z.string().default(""),
+  /**
    * The one ledger this chat may use. Empty means "not configured"; the
    * plugin can create one with the bot identity and store the coordinates in
    * plugin-data. Several chats may point at the same token/table.

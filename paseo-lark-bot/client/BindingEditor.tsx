@@ -50,7 +50,7 @@ export function findProvider(providers: LarkBotProviderInfo[], providerId: strin
 }
 
 /** The selected model, or the provider default when the binding leaves it empty. */
-function findModel(provider: LarkBotProviderInfo | undefined, modelId: string) {
+export function findModel(provider: LarkBotProviderInfo | undefined, modelId: string) {
   if (!provider) return undefined;
   if (modelId) {
     const selected = provider.models.find((model) => model.id === modelId);
@@ -63,7 +63,7 @@ function findModel(provider: LarkBotProviderInfo | undefined, modelId: string) {
   );
 }
 
-function permissionLabel(provider: LarkBotProviderInfo | undefined, value: string): string {
+export function permissionLabel(provider: LarkBotProviderInfo | undefined, value: string): string {
   if (!value) return "默认";
   return provider?.permissionOptions.find((option) => option.value === value)?.label ?? value;
 }

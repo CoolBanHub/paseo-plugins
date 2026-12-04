@@ -50,6 +50,8 @@ function binding(overrides: Partial<ChatBinding> = {}): ChatBinding {
     issueRequireRelease: true,
     issueAiProvider: "",
     issueAiModel: "",
+    issueAiThinkingOptionId: "",
+    issueAiPermission: "",
     issueBaseToken: "bascnTest",
     issueTableId: "tblTest",
     issueBaseUrl: "https://example.feishu.cn/base/bascnTest",
@@ -191,7 +193,42 @@ describe("issue AI helper config", () => {
     );
   });
 
-  it("leaves other providers alone", () => {
+  it("lets the dedicated tracking fields override the binding", () => {
+    assert.deepEqual(
+      issueAiHelperConfig(
+        binding({
+          thinkingOptionId: "low",
+          permission: "workspace-write",
+          issueAiThinkingOptionId: "high",
+          issueAiPermission: "read-only",
+        }),
+        "dsh/test-model",
+      ),
+      {
+        provider: "dsh/test-model",
+        thinkingOptionId: "high",
+        providerOptions: { paseo_dsh_permission_preset: "read-only" },
+      },
+    );
+  });
+
+  it("passes a non-dsh tracking permission as the provider mode", () => {
+    assert.deepEqual(
+      issueAiHelperConfig(
+        binding({
+          provider: "codex",
+          issueAiProvider: "codex",
+          issueAiThinkingOptionId: "high",
+          issueAiPermission: "full-access",
+        }),
+        "codex/gpt-5-mini",
+      ),
+      {
+        provider: "codex/gpt-5-mini",
+        thinkingOptionId: "high",
+        modeId: "full-access",
+      },
+    );
     assert.deepEqual(
       issueAiHelperConfig(binding({ provider: "codex" }), "codex/gpt-5-mini"),
       { provider: "codex/gpt-5-mini" },

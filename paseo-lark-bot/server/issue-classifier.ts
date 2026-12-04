@@ -26,6 +26,8 @@ interface ClassifierOptions {
   provider: string;
   /** dsh reasoning effort; omitted for providers without one. */
   thinkingOptionId?: string;
+  /** Provider mode (non-dsh permission); omitted when unset. */
+  modeId?: string;
   /** Provider-specific feature values (dsh permission preset). */
   providerOptions?: Record<string, unknown>;
   cwd: string;
@@ -55,6 +57,7 @@ async function runClassifier(
           ...(options.thinkingOptionId
             ? { thinkingOptionId: options.thinkingOptionId }
             : {}),
+          ...(options.modeId ? { modeId: options.modeId } : {}),
           ...(options.providerOptions ? { providerOptions: options.providerOptions } : {}),
         },
         title: pass.title,

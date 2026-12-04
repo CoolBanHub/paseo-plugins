@@ -194,6 +194,7 @@ function ensureDispatcher(
             workspace,
             provider,
             thinkingOptionId: helperConfig.thinkingOptionId,
+            modeId: helperConfig.modeId,
             providerOptions: helperConfig.providerOptions,
             cwd,
             chatId: binding.chatId,

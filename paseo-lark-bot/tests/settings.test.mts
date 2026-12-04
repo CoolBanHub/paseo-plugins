@@ -35,6 +35,8 @@ describe("chat binding schema", () => {
     assert.equal(binding.issueAiStatusReview, true);
     assert.equal(binding.issueAiProvider, "");
     assert.equal(binding.issueAiModel, "");
+    assert.equal(binding.issueAiThinkingOptionId, "");
+    assert.equal(binding.issueAiPermission, "");
     assert.equal(binding.issueReactionAccept, true);
     assert.deepEqual(binding.issueReactionEmojis, [...DEFAULT_ISSUE_REACTION_EMOJIS]);
     assert.equal(binding.issueAcceptRequester, true);

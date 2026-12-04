@@ -71,6 +71,8 @@ export async function reviewIssueStatusWithModel(options: {
   provider: string;
   /** dsh reasoning effort; omitted for providers without one. */
   thinkingOptionId?: string;
+  /** Provider mode (non-dsh permission); omitted when unset. */
+  modeId?: string;
   /** Provider-specific feature values (dsh permission preset). */
   providerOptions?: Record<string, unknown>;
   cwd: string;
@@ -187,6 +189,7 @@ export async function reviewIssueStatusWithModel(options: {
           ...(options.thinkingOptionId
             ? { thinkingOptionId: options.thinkingOptionId }
             : {}),
+          ...(options.modeId ? { modeId: options.modeId } : {}),
           ...(options.providerOptions ? { providerOptions: options.providerOptions } : {}),
         },
         title: "问题状态判断",

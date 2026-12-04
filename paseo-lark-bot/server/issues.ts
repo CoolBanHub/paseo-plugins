@@ -56,13 +56,13 @@ export function issueAiModelChoice(binding: ChatBinding): { provider: string; mo
 }
 
 /**
- * agents.create() config for a tracking AI one-shot. The binding only exposes
- * a provider/model override for these passes, so the reasoning effort and
- * permission follow the binding's main agent when both use the same provider;
- * otherwise they use dsh's documented defaults (deepest effort and full
- * access). Without this, dsh helpers were created with the provider defaults
- * (no explicit effort, workspace-write) and did not match the main agent
- * configured in the binding editor.
+ * agents.create() config for a tracking AI one-shot. The dedicated
+ * `issueAi*` fields override the binding's main agent for this pass; when
+ * they are empty the binding's values are used for the same provider, and
+ * dsh otherwise falls back to its documented defaults (deepest effort and
+ * full access). Without this, dsh helpers were created with the provider
+ * defaults (no explicit effort, workspace-write) and did not match the main
+ * agent configured in the binding editor.
  */
 export function issueAiHelperConfig(
   binding: ChatBinding,
@@ -70,21 +70,32 @@ export function issueAiHelperConfig(
 ): {
   provider: string;
   thinkingOptionId?: string;
+  modeId?: string;
   providerOptions?: Record<string, unknown>;
 } {
   const config: {
     provider: string;
     thinkingOptionId?: string;
+    modeId?: string;
     providerOptions?: Record<string, unknown>;
   } = { provider };
-  if (!isDshProvider(provider)) return config;
   const sameProvider =
     provider.split("/", 1)[0] === binding.provider.split("/", 1)[0];
-  config.thinkingOptionId = (sameProvider && binding.thinkingOptionId.trim()) || "max";
-  config.providerOptions = {
-    paseo_dsh_permission_preset:
-      (sameProvider && binding.permission.trim()) || DSH_DEFAULT_PERMISSION,
-  };
+  const thinking =
+    binding.issueAiThinkingOptionId.trim() ||
+    (sameProvider ? binding.thinkingOptionId.trim() : "");
+  const permission =
+    binding.issueAiPermission.trim() ||
+    (sameProvider ? binding.permission.trim() : "");
+  if (isDshProvider(provider)) {
+    config.thinkingOptionId = thinking || "max";
+    config.providerOptions = {
+      paseo_dsh_permission_preset: permission || DSH_DEFAULT_PERMISSION,
+    };
+    return config;
+  }
+  if (thinking) config.thinkingOptionId = thinking;
+  if (permission) config.modeId = permission;
   return config;
 }
 
