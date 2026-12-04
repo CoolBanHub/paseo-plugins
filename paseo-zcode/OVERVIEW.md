@@ -263,6 +263,24 @@ local ZCode sessions are listed in Paseo's session picker.
   CLI with your existing credentials. Official-plugin MCP servers that need
   desktop auth headers (for example hexin) are not available inside
   provider sessions.
+- MCP servers: each session gets the servers Paseo supplies, the daemon's own
+  `paseo` server among them. Its URL names the agent, which is how the daemon
+  knows which agent created a subagent and reports back to it; without it every
+  call counts as top-level and a subagent never notifies its creator. The
+  app-server takes a session's servers as a replacement for the ones its config
+  files define, so the plugin reads those the way ZCode does — `zcode.json` and
+  `.zcode/config.json` from the repository root down to the working directory,
+  then `~/.zcode/cli/config.json`, falling back to the older `.agents/mcp.json`
+  beside a file that names none — and hands ZCode both sets, Paseo's entries
+  replacing same-named ones. A `paseo` entry in `~/.zcode/cli/config.json`
+  therefore keeps serving the standalone desktop app while Paseo's takes its
+  place in provider sessions. Only fields the protocol accepts are forwarded, a
+  server ZCode could not load is left out with a log line, and the working
+  directory ZCode itself would append to a `filesystem` server that lists none
+  is appended. An app-server that refuses the list still opens the session
+  without Paseo's servers and says so in the log. These rules were read from
+  ZCode 4.1.2's app-server: a ZCode update that moves its config files leaves
+  the affected servers out of provider sessions until the plugin follows.
 - Steering a running turn is not implemented: the legacy `session/send` path
   rejects a second prompt while a turn is active, and Paseo only offers
   steering when the provider declares `prompt.steer`. Session lifecycle

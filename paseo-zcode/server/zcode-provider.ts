@@ -42,6 +42,7 @@ import { resolveAccountRequestAuth } from "./zcode-account-oauth";
 import { ZcodeTaskIndex } from "./zcode-task-index";
 import { zcodeCatalogCacheKey } from "./zcode-catalog-key";
 import { readZcodeRevert, selectActiveBranch } from "./zcode-branch";
+import { resolveZcodeSessionMcpServers, type ZcodeSessionMcpServer } from "./zcode-mcp-servers";
 
 const SUPPORTED_CAPABILITIES = [
   "prompt.message",
@@ -3464,6 +3465,28 @@ export function createZcodeProvider(): ProviderRegistration {
         },
       };
 
+      /**
+       * `session/create` or `session/resume`, with the session's MCP servers
+       * when Paseo supplies any. An app-server that refuses the list still
+       * opens the session, without them.
+       */
+      const requestSession = async (
+        method: "session/create" | "session/resume",
+        params: Record<string, unknown>,
+        mcpServers: ZcodeSessionMcpServer[] | undefined,
+      ): Promise<Record<string, unknown>> => {
+        if (!mcpServers) return client.requestOk(method, params, 60_000);
+        try {
+          return await client.requestOk(method, { ...params, mcpServers }, 60_000);
+        } catch (error) {
+          log("ZCode refused the session's MCP servers; opening without the ones Paseo supplies", {
+            method,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return client.requestOk(method, params, 60_000);
+        }
+      };
+
       const handleInput = async (input: ProviderInput) => {
         log(`input: ${input.type}`);
         switch (input.type) {
@@ -3516,21 +3539,23 @@ export function createZcodeProvider(): ProviderRegistration {
               pendingState.modeEventSeq = undefined;
               pendingState.planEnabled = undefined;
             }
+            const cwd = input.config.cwd || bridgeDir;
+            // Paseo's MCP servers, its `paseo` one included, take the place of ZCode's same-named ones.
+            const mcpServers = resolveZcodeSessionMcpServers({
+              paseo: input.config.mcpServers ?? {},
+              cwd,
+              warn: (message, detail) => log(message, detail),
+            });
             let result: CreateOrResumeResult;
             let resuming = false;
             if (existingId && existingId.startsWith("sess_")) {
               resuming = true;
-              result = (await client.requestOk("session/resume", { sessionId: existingId }, 60_000)) as unknown as CreateOrResumeResult;
+              result = (await requestSession("session/resume", { sessionId: existingId }, mcpServers)) as unknown as CreateOrResumeResult;
             } else {
-              const cwd = input.config.cwd || bridgeDir;
-              result = (await client.requestOk(
-                "session/create",
-                {
-                  workspace: { workspacePath: cwd, workspaceKey: cwd },
-                  persistence: input.config.persist ? "immediate" : "deferred",
-                },
-                60_000,
-              )) as unknown as CreateOrResumeResult;
+              result = (await requestSession("session/create", {
+                workspace: { workspacePath: cwd, workspaceKey: cwd },
+                persistence: input.config.persist ? "immediate" : "deferred",
+              }, mcpServers)) as unknown as CreateOrResumeResult;
             }
             const zcodeSessionId = result.session.sessionId;
             const state = stateFor(input.sessionId, zcodeSessionId);

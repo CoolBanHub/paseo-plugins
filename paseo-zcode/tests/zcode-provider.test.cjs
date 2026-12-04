@@ -409,6 +409,77 @@ test("opening supplies the model default when reasoning is unspecified", async (
   assert.equal(f.calls("session/setModel").at(-1).model.options.reasoningLevel, "max");
 });
 
+/** ZCode reads its user config below the home directory; a test supplies its own. */
+function zcodeUserConfig(t, mcp) {
+  const previous = process.env.HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-provider-home-"));
+  process.env.HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(home, ".zcode", "cli"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".zcode", "cli", "config.json"), JSON.stringify({ mcp }));
+}
+
+/** The daemon's `paseo` server for one agent: its identity rides in the URL. */
+const PASEO_SERVER = { type: "http", url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=paseo-session" };
+const ZCODE_USER_MCP = {
+  servers: {
+    linear: { type: "http", url: "https://mcp.linear.app/mcp", headers: { Authorization: "Bearer linear-secret" } },
+    // The standalone entry ZCode's desktop app uses: no agent behind it.
+    paseo: { type: "http", url: "http://127.0.0.1:6767/mcp/agents" },
+  },
+};
+const SESSION_MCP_SERVERS = [
+  {
+    name: "linear", scope: "user", type: "http", url: "https://mcp.linear.app/mcp",
+    headers: [{ name: "Authorization", value: "Bearer linear-secret" }],
+  },
+  { name: "paseo", type: "http", url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=paseo-session", headers: [] },
+];
+/** The session opens of the Paseo agent, without the catalog's throwaway probes. */
+const agentOpens = (f) => f.calls("session/create").filter((params) => params.workspace?.workspacePath === "/mock/workspace");
+
+test("opening hands ZCode Paseo's MCP servers in place of its own same-named ones", async (t) => {
+  zcodeUserConfig(t, ZCODE_USER_MCP);
+  const f = await fixture(t);
+  await f.open({ mcpServers: { paseo: PASEO_SERVER } });
+  assert.deepEqual(agentOpens(f).map((params) => params.mcpServers), [SESSION_MCP_SERVERS]);
+  // The catalog's throwaway probes are left to ZCode's own config.
+  const probes = f.calls("session/create").filter((params) => params.workspace?.workspacePath !== "/mock/workspace");
+  assert.ok(probes.length > 0);
+  assert.ok(probes.every((params) => params.mcpServers === undefined));
+});
+
+test("resuming hands ZCode the same MCP servers", async (t) => {
+  zcodeUserConfig(t, ZCODE_USER_MCP);
+  const f = await fixture(t);
+  await f.open({ mcpServers: { paseo: PASEO_SERVER } }, { version: 1, data: { zcodeSessionId: "sess_existing" } });
+  assert.deepEqual(f.calls("session/resume"), [{ sessionId: "sess_existing", mcpServers: SESSION_MCP_SERVERS }]);
+});
+
+test("without an MCP server of Paseo's ZCode loads its own config alone", async (t) => {
+  const f = await fixture(t);
+  await f.open();
+  await f.open({}, { version: 1, data: { zcodeSessionId: "sess_existing" } }, "skip", "second-session");
+  assert.ok(f.calls("session/create").every((params) => !("mcpServers" in params)));
+  assert.deepEqual(f.calls("session/resume"), [{ sessionId: "sess_existing" }]);
+});
+
+test("an app-server that refuses the MCP servers still gets its session, without them", async (t) => {
+  zcodeUserConfig(t, ZCODE_USER_MCP);
+  const f = await fixture(t);
+  f.failNext("session/create", "Invalid params: mcpServers");
+  await f.open({ mcpServers: { paseo: PASEO_SERVER } });
+  const opens = agentOpens(f);
+  assert.equal(opens.length, 2);
+  assert.deepEqual(opens[0].mcpServers, SESSION_MCP_SERVERS);
+  assert.equal(opens[1].mcpServers, undefined);
+  assert.ok(f.events.some((event) => event.type === "session.opened"));
+});
+
 test("pending permission reannouncements share one detailed Paseo card", async (t) => {
   const f = await fixture(t);
   await f.open({ model: BINGLM });
