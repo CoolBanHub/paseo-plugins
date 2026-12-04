@@ -256,6 +256,73 @@ export async function readRawContent(cliPath: string, messageId: string): Promis
   }
 }
 
+/**
+ * Whether a message was recalled. Null when it cannot be read (no access,
+ * gone from the bot's view, transport failure): the caller must not guess.
+ *
+ * lark-cli has no `im.message.recalled_v1` event, and the batch mget rejects
+ * a recalled id for the whole batch; this single-message endpoint is the
+ * only read that answers `deleted` for a recalled message.
+ */
+export async function readMessageDeleted(cliPath: string, messageId: string): Promise<boolean | null> {
+  const payload = await runCli(cliPath, ["api", "GET", "/open-apis/im/v1/messages/" + messageId, "--as", "bot"], "读取消息状态");
+  const items = (payload.data as { items?: unknown[] } | undefined)?.items;
+  const first = Array.isArray(items) ? items[0] : null;
+  if (!first || typeof first !== "object") return null;
+  return (first as { deleted?: unknown }).deleted === true;
+}
+
+/** Recall flag of one top-level message, as listed by the chat history. */
+export interface ChatMessageState {
+  messageId: string;
+  deleted: boolean;
+}
+
+/**
+ * Top-level messages of a chat created since `sinceMs`, newest first. The
+ * chat history is the one listing that keeps recalled messages visible: they
+ * come back with `deleted: true`. Replies inside threads are not part of it,
+ * so trigger messages are read one by one (see readMessageDeleted).
+ */
+export async function listChatMessageStates(
+  cliPath: string,
+  chatId: string,
+  sinceMs: number,
+  maxPages = 3,
+): Promise<ChatMessageState[]> {
+  const payload = await runCli(
+    cliPath,
+    [
+      "api",
+      "GET",
+      "/open-apis/im/v1/messages",
+      "--as",
+      "bot",
+      "--page-all",
+      "--page-limit",
+      String(Math.max(1, maxPages)),
+      "--params",
+      JSON.stringify({
+        container_id_type: "chat",
+        container_id: chatId,
+        sort_type: "ByCreateTimeDesc",
+        page_size: 50,
+        start_time: String(Math.max(0, Math.floor(sinceMs / 1000))),
+      }),
+    ],
+    "读取群消息列表",
+  );
+  const items = (payload.data as { items?: unknown[] } | undefined)?.items;
+  const states: ChatMessageState[] = [];
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as { message_id?: unknown; deleted?: unknown };
+    if (typeof record.message_id !== "string" || !record.message_id) continue;
+    states.push({ messageId: record.message_id, deleted: record.deleted === true });
+  }
+  return states;
+}
+
 /** A single message with its sender, used for thread-root context. */
 export interface MessageDetail {
   text: string | null;

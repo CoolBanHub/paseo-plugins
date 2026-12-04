@@ -322,6 +322,13 @@ export interface SessionAgentHandle {
    */
   refresh?: SdkAgentHandle["refresh"];
   /**
+   * Optional session reload. The daemon cancels a running turn first (the
+   * same cancellation Stop uses) and then restores the session from disk, so
+   * the agent keeps its history: it is the one plugin-side call that
+   * interrupts a turn. Older hosts omit it.
+   */
+  reload?: SdkAgentHandle["reload"];
+  /**
    * Optional permission answer. dsh's ask_user_question arrives as a synthetic
    * permission request; the answer map is passed through `updatedInput`.
    * Older hosts omit it, in which case the question stays in Paseo.
@@ -568,7 +575,29 @@ interface TopicState {
    * still recover the final reply instead of dropping it.
    */
   pendingTurn: StoredPendingTurn | null;
+  /**
+   * Token of the active turn whose trigger message the sender recalled. Its
+   * completion is routed to onTurnWithdrawn instead of onReply; cleared when
+   * the topic is released.
+   */
+  withdrawnTurn: number | null;
+  /** Releases the topic when a withdrawn turn never reports its end. */
+  withdrawTimer: ReturnType<typeof setTimeout> | null;
+  /** Resolves once the withdrawn turn has released the topic. */
+  withdrawDone: (() => void) | null;
 }
+
+/** What withdrawMessage() did for a recalled trigger message. */
+export type WithdrawResult =
+  | { action: "none" }
+  /** The message was still queued; it was dropped before starting. */
+  | { action: "dequeued"; chatId: string; topicKey: string }
+  /**
+   * The message's turn was running and is being stopped. `done` resolves once
+   * the topic is released, whether the daemon confirmed the interruption or
+   * the turn was abandoned after a timeout.
+   */
+  | { action: "cancelling"; chatId: string; topicKey: string; done: Promise<void> };
 
 /** Persisted description of a turn that may outlive the plugin process. */
 interface StoredPendingTurn {
@@ -640,6 +669,13 @@ const TURN_RETRY_DELAYS_MS = [5_000, 20_000];
 const DEFAULT_TURN_FALLBACK_MS = 5_000;
 /** Sentinel activeTurn token for a turn restored from the persisted store. */
 const RESTORED_TURN = -1;
+/**
+ * How long a withdrawn turn may take to report its cancellation before it is
+ * abandoned. A session still being created gets four times that: naming the
+ * session alone is a model turn with a 45s budget.
+ */
+const DEFAULT_WITHDRAW_GRACE_MS = 15_000;
+const WITHDRAW_CREATE_GRACE_FACTOR = 4;
 /** Agent statuses that still have a turn running in Paseo. */
 const RUNNING_STATUS = /run|init|busy|work|start|stream|permission|wait/i;
 /** Agent statuses that mean the turn is over and turn_ended was missed. */
@@ -683,6 +719,12 @@ export interface SessionCallbacks {
   }): void;
   /** Live tool/text/reasoning activity for the running agent. */
   onAgentActivity?(agentId: string, topicKey: string, activity: AgentActivity): void;
+  /**
+   * The turn started by a recalled message is over and the topic released.
+   * No reply is sent for it; the caller only closes what it showed for the
+   * turn (progress card, pending question).
+   */
+  onTurnWithdrawn?(chatId: string, messageId: string, topicKey: string): void;
   log?(message: string): void;
 }
 
@@ -768,6 +810,11 @@ export function createSessionRegistry(options: {
   /** Grace period for a missing turn_ended after run() resolves idle. */
   turnFallbackMs?: number;
   /**
+   * How long a recalled message's turn may take to confirm it stopped before
+   * it is abandoned (default 15s); tests shrink it.
+   */
+  withdrawGraceMs?: number;
+  /**
    * Whether new topic sessions get an AI-generated title (default true). On
    * failure or timeout the sanitized topic text is used instead.
    */
@@ -820,6 +867,7 @@ export function createSessionRegistry(options: {
   const fetchLastReply = options.fetchLastReply ?? (async () => null);
   const now = options.now ?? Date.now;
   const turnFallbackMs = options.turnFallbackMs ?? DEFAULT_TURN_FALLBACK_MS;
+  const withdrawGraceMs = options.withdrawGraceMs ?? DEFAULT_WITHDRAW_GRACE_MS;
   const getAiTitle = options.getAiTitle ?? (() => true);
   const turnRetryDelays = options.turnRetryDelaysMs ?? TURN_RETRY_DELAYS_MS;
   const fallbackStuckBusyMs = options.stuckBusyMs ?? STUCK_BUSY_MS;
@@ -926,6 +974,9 @@ export function createSessionRegistry(options: {
       timelineUnsub: null,
       turnUsage: null,
       pendingTurn: null,
+      withdrawnTurn: null,
+      withdrawTimer: null,
+      withdrawDone: null,
     };
   }
 
@@ -1189,6 +1240,10 @@ export function createSessionRegistry(options: {
       clearTimeout(state.stuckTimer);
       state.stuckTimer = null;
     }
+    if (state.withdrawTimer) {
+      clearTimeout(state.withdrawTimer);
+      state.withdrawTimer = null;
+    }
   }
 
   function notifyStuckStillRunning(state: TopicState, minutes: number, status: string | null): void {
@@ -1404,8 +1459,98 @@ export function createSessionRegistry(options: {
     state.recoveries = 0;
     state.activeItem = null;
     state.pendingTurn = null;
+    settleWithdrawn(state);
     setBusy(state, false);
     scheduleTopicStoreSave();
+  }
+
+  /**
+   * A turn waiting for its cancellation was reset by another path (/new, a
+   * failure): nobody is waiting for it anymore, so let the caller go on.
+   */
+  function settleWithdrawn(state: TopicState): void {
+    state.withdrawnTurn = null;
+    const settle = state.withdrawDone;
+    state.withdrawDone = null;
+    settle?.();
+  }
+
+  /** Stop the turn a recalled message started; see withdrawMessage(). */
+  function cancelActiveTurn(topicKey: string, state: TopicState, turn: number): void {
+    state.withdrawnTurn = turn;
+    const handle = state.handle;
+    if (!handle) {
+      // ensureAgent() has not returned yet. drain() stops the fresh agent
+      // once it lands (create() already started the turn with the recalled
+      // prompt); the timer only covers a creation that never does.
+      armWithdrawTimer(topicKey, state, turn, withdrawGraceMs * WITHDRAW_CREATE_GRACE_FACTOR);
+      return;
+    }
+    if (handle.reload) {
+      armWithdrawTimer(topicKey, state, turn, withdrawGraceMs);
+      void handle.reload().catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        options.callbacks.log?.(`topic ${topicKey} reload after recall failed: ${message.slice(0, 200)}`);
+        // A vanished agent reports nothing: release now instead of waiting
+        // for the timer. Any other failure may still have cancelled the turn
+        // before the reload part broke, so the timer stays.
+        if (isMissingAgentError(message) && state.withdrawnTurn === turn) {
+          abandonWithdrawnTurn(topicKey, state);
+        }
+      });
+      return;
+    }
+    options.callbacks.log?.(`topic ${topicKey} turn withdrawn; host cannot interrupt, abandoning`);
+    abandonWithdrawnTurn(topicKey, state);
+  }
+
+  function armWithdrawTimer(topicKey: string, state: TopicState, turn: number, delayMs: number): void {
+    if (state.withdrawTimer) clearTimeout(state.withdrawTimer);
+    const timer = setTimeout(() => {
+      state.withdrawTimer = null;
+      if (!state.busy || state.activeTurn !== turn || state.withdrawnTurn !== turn) return;
+      options.callbacks.log?.(`topic ${topicKey} withdrawn turn reported no completion; abandoning`);
+      abandonWithdrawnTurn(topicKey, state);
+    }, delayMs);
+    timer.unref?.();
+    state.withdrawTimer = timer;
+  }
+
+  /**
+   * The daemon confirmed the turn is over: the agent is kept, with the
+   * history reload() restored. Close the turn without a reply and drain.
+   */
+  function releaseWithdrawnTurn(topicKey: string, state: TopicState): void {
+    const messageId = state.activeItem?.messageId ?? state.pendingTurn?.target ?? null;
+    const chatId = state.chatId;
+    state.activeItem = null;
+    state.pendingTurn = null;
+    // The recalled trigger must not be answered; later targets are not ours.
+    state.pendingTargets = [];
+    state.lastRunText = null;
+    state.turnRetries = 0;
+    const settle = state.withdrawDone;
+    state.withdrawnTurn = null;
+    state.withdrawDone = null;
+    setBusy(state, false);
+    if (messageId) options.callbacks.onTurnWithdrawn?.(chatId, messageId, topicKey);
+    settle?.();
+    scheduleTopicStoreSave();
+    void drain(topicKey);
+  }
+
+  /**
+   * The turn's end could not be confirmed (no way to interrupt, no completion,
+   * agent gone). Drop the session the way a reset does: the old agent may
+   * still be running the recalled prompt, and its late completion must not be
+   * taken for the next turn's.
+   */
+  function abandonWithdrawnTurn(topicKey: string, state: TopicState): void {
+    const messageId = state.activeItem?.messageId ?? state.pendingTurn?.target ?? null;
+    const chatId = state.chatId;
+    resetTopic(topicKey);
+    if (messageId) options.callbacks.onTurnWithdrawn?.(chatId, messageId, topicKey);
+    void drain(topicKey);
   }
 
   async function drain(topicKey: string): Promise<void> {
@@ -1443,6 +1588,14 @@ export function createSessionRegistry(options: {
       try {
         ensured = await ensureAgent(topicKey, item);
         if (state.activeTurn !== turn) return;
+        if (state.withdrawnTurn === turn) {
+          // The trigger was recalled while this agent was still being
+          // created, and create() has already started its first turn with
+          // that prompt. Route the agent's completion here and stop it.
+          agentToTopic.set(ensured.handle.id, topicKey);
+          cancelActiveTurn(topicKey, state, turn);
+          return;
+        }
         state.lastActivityAt = now();
         agentToTopic.set(ensured.handle.id, topicKey);
         // Persist the in-flight turn before any further await. A reload, crash
@@ -1473,6 +1626,8 @@ export function createSessionRegistry(options: {
       deferredTurnEnds.delete(handle.id);
       const result = await handle.run(item.prompt, { timeoutMs: RUN_TIMEOUT_MS, images: item.images });
       if (state.activeTurn !== turn) return;
+      // A withdrawn turn is closed by its cancellation (or the withdraw timer).
+      if (state.withdrawnTurn === turn) return;
       if (result.status === "error") {
         // The turn failed before any turn_ended reply can be expected.
         handleTurnFailure(topicKey, item, state, result.error ?? "智能体执行出错");
@@ -1500,7 +1655,7 @@ export function createSessionRegistry(options: {
       state.lastRunText = result.lastMessage?.trim() || null;
       scheduleTurnFallback(topicKey, turn);
     } catch (error) {
-      if (state.activeTurn !== turn) return;
+      if (state.activeTurn !== turn || state.withdrawnTurn === turn) return;
       const message = error instanceof Error ? error.message : String(error);
       options.callbacks.log?.(`topic ${topicKey} turn failed: ${message}`);
       handleTurnFailure(topicKey, item, state, message);
@@ -1839,6 +1994,11 @@ export function createSessionRegistry(options: {
     // Ignore manual Paseo turns and duplicate/late completions. Only a turn
     // currently owned by this plugin may release the queue.
     if (!state || !state.busy || state.activeTurn === null) return;
+    // The turn a recalled message started ends here without a reply.
+    if (state.withdrawnTurn !== null && state.withdrawnTurn === state.activeTurn) {
+      releaseWithdrawnTurn(topicKey, state);
+      return;
+    }
     // Capture and clear the token before any await so a late fallback or a
     // duplicate turn_ended cannot release the next turn as well.
     state.activeTurn = null;
@@ -2111,6 +2271,57 @@ export function createSessionRegistry(options: {
     return count;
   }
 
+  /**
+   * The sender recalled a message: nothing of it may run. A queued item is
+   * dropped; a running turn is stopped through reload() — the one plugin-side
+   * call that interrupts a turn. The daemon cancels the run (the same
+   * cancellation Stop uses) and restores the session from disk, so the agent
+   * keeps its history. Hosts without reload abandon the turn instead: the
+   * old agent may still finish it, but from here on its reply is discarded,
+   * exactly like a stuck-turn reset. Turns other messages started in the
+   * topic are not touched.
+   */
+  function withdrawMessage(messageId: string): WithdrawResult {
+    for (const [topicKey, state] of topics) {
+      const queued = state.queue.findIndex((item) => item.messageId === messageId);
+      if (queued >= 0) {
+        state.queue.splice(queued, 1);
+        return { action: "dequeued", chatId: state.chatId, topicKey };
+      }
+      const active = state.activeItem?.messageId ?? state.pendingTurn?.target ?? null;
+      if (!state.busy || state.activeTurn === null || state.withdrawnTurn !== null || active !== messageId) {
+        continue;
+      }
+      let settle: () => void = () => undefined;
+      const done = new Promise<void>((resolve) => {
+        settle = resolve;
+      });
+      state.withdrawDone = settle;
+      cancelActiveTurn(topicKey, state, state.activeTurn);
+      return { action: "cancelling", chatId: state.chatId, topicKey, done };
+    }
+    return { action: "none" };
+  }
+
+  /**
+   * Trigger messages a queued or running turn still owns: what the recall
+   * watch reads to notice a recalled one.
+   */
+  function pendingMessageIds(): Array<{ messageId: string; chatId: string; topicKey: string }> {
+    const result: Array<{ messageId: string; chatId: string; topicKey: string }> = [];
+    for (const [topicKey, state] of topics) {
+      // A withdrawn turn is already being stopped; its trigger is not read again.
+      if (state.busy && state.withdrawnTurn === null) {
+        const active = state.activeItem?.messageId ?? state.pendingTurn?.target ?? null;
+        if (active) result.push({ messageId: active, chatId: state.chatId, topicKey });
+      }
+      for (const item of state.queue) {
+        result.push({ messageId: item.messageId, chatId: state.chatId, topicKey });
+      }
+    }
+    return result;
+  }
+
   function status(): ChatSessionStatus[] {
     return [...topics.entries()]
       // Restored-but-unused mappings are not live topics: listing all of them
@@ -2136,6 +2347,8 @@ export function createSessionRegistry(options: {
     flushTopicStore();
     for (const state of topics.values()) {
       detachTimeline(state);
+      // Nobody can stop a withdrawn turn anymore; let its caller finish too.
+      settleWithdrawn(state);
       if (state.retryTimer) clearTimeout(state.retryTimer);
       if (state.stuckTimer) clearTimeout(state.stuckTimer);
       if (state.turnFallback) clearTimeout(state.turnFallback);
@@ -2166,6 +2379,8 @@ export function createSessionRegistry(options: {
     sessionInfo,
     resetTopicForCommand,
     clearQueue,
+    withdrawMessage,
+    pendingMessageIds,
     status,
     dispose,
   };

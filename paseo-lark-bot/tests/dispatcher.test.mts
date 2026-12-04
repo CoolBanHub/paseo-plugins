@@ -4384,3 +4384,378 @@ describe("issue helper release gate", () => {
     }
   });
 });
+
+describe("recalled messages", () => {
+  const RECALLED = "这条消息已被撤回，已停止处理，不会再回复。";
+  const RECALLED_LEDGER = "这条消息已被撤回，已停止处理，并已从问题跟踪表删除对应的问题记录。";
+
+  const turnCanceled = (agentId: string) => ({
+    agent: { id: agentId, workspaceId: null, parentAgentId: null, provider: "claude", cwd: "/tmp", title: null, background: false, metadata: {} },
+    turnId: "t1",
+    outcome: { kind: "canceled" as const, reason: "recalled" },
+  });
+
+  /** A harness whose recall watch answers from a set instead of lark-cli and never ticks by itself. */
+  function recallHarness(
+    values: BotValues = baseValues(),
+    extra: Partial<Parameters<typeof createDispatcher>[0]> = {},
+  ): Harness & { reads: string[]; deleted: Set<string> } {
+    const reads: string[] = [];
+    const deleted = new Set<string>();
+    const h = makeHarness(values, {
+      recallWatch: {
+        readMessage: async (_cliPath, messageId) => {
+          reads.push(messageId);
+          return deleted.has(messageId);
+        },
+        listChatMessages: async () => [],
+        schedule: () => ({ clear: () => undefined }),
+      },
+      ...extra,
+    });
+    return { ...h, reads, deleted };
+  }
+
+  /** A paseo fake whose agent can be reloaded, as on a host that supports it. */
+  function reloadablePaseo(reloads: string[]): { paseo: SessionPaseoApi; runCalls: string[] } {
+    const runCalls: string[] = [];
+    let current: SessionAgentHandle | null = null;
+    const paseo: SessionPaseoApi = {
+      agents: {
+        create: async () => {
+          current = {
+            id: "agent-1",
+            send: async () => {},
+            reload: async () => {
+              reloads.push("reloaded");
+              return null;
+            },
+            run: async (text) => {
+              runCalls.push(text);
+              return { status: "idle", error: null, lastMessage: "ok" };
+            },
+          };
+          return current;
+        },
+        ref: (id) => {
+          if (!current || current.id !== id) throw new Error("unexpected ref " + id);
+          return current;
+        },
+      },
+    };
+    return { paseo, runCalls };
+  }
+
+  /** A tracker fake for chats with tracking on; `withdraw` answers `ledger`. */
+  function trackingTracker(
+    ledger: () => Promise<"none" | "kept" | "deleted">,
+    withdraws: unknown[] = [],
+  ): IssueTracker {
+    return {
+      observe: () => {},
+      markWorking: () => {},
+      recordFor: () => null,
+      recordForTopic: () => null,
+      isConsultation: () => false,
+      openRecords: () => [],
+      withdraw: async (input: unknown) => {
+        withdraws.push(input);
+        return ledger();
+      },
+    } as unknown as IssueTracker;
+  }
+
+  function trackingValues(): BotValues {
+    const values = baseValues();
+    values.chats[0] = { ...values.chats[0]!, issueTracking: "auto" };
+    return values;
+  }
+
+  it("stops a running turn through reload and posts one notice instead of the answer", async () => {
+    const reloads: string[] = [];
+    const { paseo } = reloadablePaseo(reloads);
+    const h = recallHarness(baseValues({ progressCard: true, ackMode: "reaction" }), {
+      paseo,
+      progressIntervalMs: 5,
+    });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    assert.equal(h.cards.length, 1, "the progress card is up");
+    assert.equal(h.reactions.length, 1, "OnIt receipt on the trigger");
+
+    h.deleted.add("om_1");
+    const tick = h.dispatch.checkRecalls();
+    await flush();
+    assert.deepEqual(h.reads, ["om_1"]);
+    assert.deepEqual(reloads, ["reloaded"]);
+    assert.equal(h.replies.length, 0, "nothing is posted before the daemon confirms the stop");
+
+    h.dispatch.handleTurnEnded(turnCanceled(h.agentId));
+    assert.equal(await tick, 1);
+    await flush();
+    assert.deepEqual(
+      h.replies.map((reply) => [reply.messageId, reply.text, reply.format]),
+      [["om_1", RECALLED, "text"]],
+    );
+    const closed = JSON.stringify(h.cardUpdates.at(-1)?.card);
+    assert.match(closed, /⏹ 已取消/u);
+    assert.match(closed, /提出人撤回了消息，已停止处理/u);
+    assert.deepEqual(
+      h.removedReactions,
+      [],
+      "no API call on a message that is gone; the receipt is just forgotten",
+    );
+
+    // A completion the daemon still reports afterwards is nobody's turn.
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "迟到的回复"));
+    await flush();
+    assert.equal(h.replies.length, 1);
+  });
+
+  it("drops a queued trigger without a notice and never runs it", async () => {
+    const h = recallHarness();
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_2", root_id: "om_1", thread_id: "omt_1", content: "@_user_1 第二条" }),
+    );
+    await flush();
+    assert.ok(h.replies.some((reply) => reply.messageId === "om_2" && reply.text.includes("已排队")));
+
+    h.deleted.add("om_2");
+    assert.equal(await h.dispatch.checkRecalls(), 1);
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "第一轮答复"));
+    await flush();
+    assert.deepEqual(h.runCalls, [], "the recalled message never reaches the agent");
+    assert.ok(
+      !h.replies.some((reply) => reply.text.includes("撤回")),
+      "nothing had started, so the room is not told",
+    );
+    assert.deepEqual(h.dispatch.status().sessions, [
+      { chatId: "oc_group", topicKey: "om_1", agentId: "agent-1", busy: false, queued: 0 },
+    ]);
+  });
+
+  it("withdraws the ledger record of a recalled root and says so", async () => {
+    const withdraws: unknown[] = [];
+    const reloads: string[] = [];
+    const { paseo } = reloadablePaseo(reloads);
+    const values = trackingValues();
+    const h = recallHarness(values, {
+      paseo,
+      issueTracker: trackingTracker(async () => "deleted", withdraws),
+    });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+
+    h.deleted.add("om_1");
+    const tick = h.dispatch.checkRecalls();
+    await flush();
+    h.dispatch.handleTurnEnded(turnCanceled(h.agentId));
+    assert.equal(await tick, 1);
+    await flush();
+    assert.deepEqual(withdraws, [{ chatId: "oc_group", rootMessageId: "om_1", values }]);
+    assert.deepEqual(h.replies.map((reply) => reply.text), [RECALLED_LEDGER]);
+  });
+
+  it("keeps stopping the turn when the ledger side fails, and retries that side later", async () => {
+    let fail = true;
+    const withdraws: unknown[] = [];
+    const reloads: string[] = [];
+    const { paseo } = reloadablePaseo(reloads);
+    const h = recallHarness(trackingValues(), {
+      paseo,
+      issueTracker: trackingTracker(async () => {
+        if (fail) throw new Error("missing scope base:record:delete");
+        return "deleted";
+      }, withdraws),
+    });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+
+    h.deleted.add("om_1");
+    const tick = h.dispatch.checkRecalls();
+    await flush();
+    assert.deepEqual(reloads, ["reloaded"], "the turn is stopped regardless of the ledger");
+    h.dispatch.handleTurnEnded(turnCanceled(h.agentId));
+    assert.equal(await tick, 0, "the handler failed, so the watch keeps the message");
+    await flush();
+    assert.deepEqual(h.replies.map((reply) => reply.text), [RECALLED]);
+
+    fail = false;
+    assert.equal(await h.dispatch.checkRecalls(), 1, "the ledger side is retried on a later tick");
+    assert.equal(withdraws.length, 2);
+    assert.equal(h.replies.length, 1, "without a second notice");
+  });
+
+  it("posts the notice under the topic root when a recalled reply no longer takes replies", async () => {
+    const sent: ReplyCall[] = [];
+    const reloads: string[] = [];
+    const { paseo, runCalls } = reloadablePaseo(reloads);
+    const h = recallHarness(baseValues(), {
+      paseo,
+      reply: async (options) => {
+        if (options.messageId === "om_2") throw new Error("230001 message has been recalled");
+        sent.push({
+          messageId: options.messageId,
+          text: options.text,
+          format: options.format,
+          replyInThread: options.replyInThread,
+        });
+        return `om_sent_${sent.length}`;
+      },
+    });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "第一轮答复"));
+    await flush();
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_2", root_id: "om_1", thread_id: "omt_1", content: "@_user_1 第二条" }),
+    );
+    await flush();
+    assert.deepEqual(runCalls, ["第二条"]);
+
+    h.deleted.add("om_2");
+    const tick = h.dispatch.checkRecalls();
+    await flush();
+    h.dispatch.handleTurnEnded(turnCanceled(h.agentId));
+    assert.equal(await tick, 1);
+    await flush();
+    assert.deepEqual(
+      sent.map((reply) => [reply.messageId, reply.text]),
+      [
+        ["om_1", "第一轮答复"],
+        ["om_1", RECALLED],
+      ],
+    );
+  });
+
+  it("closes a pending question card so a late click is ignored", async () => {
+    const h = recallHarness(baseValues({ questionCards: true }));
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handlePermission(questionPermission(h.agentId));
+    await flush();
+    const card = h.cards[0]!;
+    assert.ok(card, "the question card was sent");
+
+    h.deleted.add("om_1");
+    assert.equal(await h.dispatch.checkRecalls(), 1);
+    await flush();
+    const closed = h.cardUpdates.find((entry) => entry.messageId === card.cardMessageId);
+    const closedText = JSON.stringify(closed?.card);
+    assert.match(closedText, /已失效 · 选择方案/u);
+    assert.doesNotMatch(closedText, /"tag":"button"/u);
+
+    h.dispatch.handleCardAction(
+      cardAction({
+        message_id: card.cardMessageId,
+        action_value: JSON.stringify({
+          requestId: "permission:paseo-question-q-1",
+          questionIndex: 0,
+          optionIndex: 1,
+        }),
+        event_id: "evt-late",
+      }),
+    );
+    await flush();
+    assert.equal(h.permissionResponses.length, 0, "the question is not answered anymore");
+    assert.equal(h.dispatch.status().pendingQuestions, 0);
+  });
+
+  it("does not read a card click as a trigger the recall watch could stop", async () => {
+    const record: IssueRecord = {
+      recordId: "rec_action",
+      chatId: "oc_group",
+      rootMessageId: "om_1",
+      threadId: "omt_1",
+      requesterOpenId: "ou_boss",
+      title: "发布",
+      status: "已修复",
+      baseToken: "bascnTest",
+      tableId: "tblTest",
+      lastActiveAt: 1,
+      messageCount: 1,
+      mediaSynced: [],
+      updatedAt: 1,
+    };
+    const tracker: IssueTracker = {
+      observe: () => {},
+      recordFor: () => record,
+      recordForTopic: () => record,
+      statusFor: async () => "已修复",
+      updateProgress: () => {},
+      openRecords: () => [],
+      withdraw: async () => "none",
+    } as unknown as IssueTracker;
+    const values = baseValues();
+    values.chats[0] = {
+      ...values.chats[0]!,
+      issueTracking: "auto",
+      issueBaseToken: "bascnTest",
+      issueTableId: "tblTest",
+      issueActions: [
+        {
+          id: "release",
+          label: "发布到生产",
+          prompt: "发布到生产",
+          from: ["已修复"],
+          confirm: "",
+          allowed: [{ openId: "ou_boss", name: "老板" }],
+          type: "primary",
+        },
+      ],
+    };
+    const h = recallHarness(values, { issueTracker: tracker });
+    h.dispatch.handleCardAction(
+      cardAction({
+        operator_id: "ou_boss",
+        action_value: JSON.stringify({
+          kind: "issue",
+          action: "run",
+          recordId: "rec_action",
+          chatId: "oc_group",
+          topicKey: "omt_1",
+          actionId: "release",
+        }),
+      }),
+    );
+    await flush();
+    assert.equal(h.created.length, 1, "the action started a turn");
+
+    h.deleted.add("om_card_1");
+    assert.equal(await h.dispatch.checkRecalls(), 0);
+    assert.deepEqual(h.reads, [], "the bot's own card is not a message a sender could recall");
+    assert.ok(!h.replies.some((reply) => reply.text.includes("撤回")));
+  });
+
+  it("ignores a recalled message of a chat without a binding", async () => {
+    const h = recallHarness();
+    await h.dispatch.handleRecalled("om_x", "oc_unknown");
+    assert.deepEqual(h.replies, []);
+    assert.deepEqual(h.dispatch.status().sessions, []);
+  });
+
+  it("sends the notice as a direct message when a p2p reply is not possible", async () => {
+    const reloads: string[] = [];
+    const { paseo } = reloadablePaseo(reloads);
+    const h = recallHarness(baseValues(), {
+      paseo,
+      reply: async () => {
+        throw new Error("230001 message has been recalled");
+      },
+    });
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ chat_type: "p2p", mentions: undefined, content: "你好" }),
+    );
+    await flush();
+
+    h.deleted.add("om_1");
+    const tick = h.dispatch.checkRecalls();
+    await flush();
+    h.dispatch.handleTurnEnded(turnCanceled(h.agentId));
+    assert.equal(await tick, 1);
+    await flush();
+    assert.deepEqual(h.chatMessages, [{ chatId: "oc_group", text: RECALLED }]);
+  });
+});

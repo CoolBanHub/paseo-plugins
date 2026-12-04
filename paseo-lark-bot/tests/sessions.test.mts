@@ -56,6 +56,8 @@ interface Harness {
   agentCounter: number;
   currentAgent: () => SessionAgentHandle;
   finishRun: (result: SessionRunResult) => void;
+  /** onTurnWithdrawn calls: turns closed because their trigger was recalled. */
+  withdrawn: { chatId: string; messageId: string; topicKey: string }[];
 }
 
 interface WorkspacesFakeOptions {
@@ -154,10 +156,14 @@ function makeHarness(
     workspacePerBinding?: boolean;
     getMemberDirectory?: (chatId: string, replyFormat: string) => Promise<string | null>;
     getLarkCliPath?: () => string | null;
+    reload?: SessionAgentHandle["reload"];
+    turnFallbackMs?: number;
+    withdrawGraceMs?: number;
   },
 ): Harness {
   const replies: ReplyCall[] = [];
   const notices: Harness["notices"] = [];
+  const withdrawn: Harness["withdrawn"] = [];
   const created: Harness["created"] = [];
   const wsAgentCreates: Harness["wsAgentCreates"] = [];
   const wsCreated: Harness["wsCreated"] = [];
@@ -175,6 +181,7 @@ function makeHarness(
       id: `agent-${agentCounter}`,
       send: async () => {},
       ...(options?.refresh ? { refresh: options.refresh } : {}),
+      ...(options?.reload ? { reload: options.reload } : {}),
       run: (text) => {
         runCalls.push({ agentId: current!.id, text });
         return new Promise<SessionRunResult>((resolve) => {
@@ -266,10 +273,13 @@ function makeHarness(
     turnRetryDelaysMs: options?.turnRetryDelaysMs,
     stuckBusyMs: options?.stuckBusyMs,
     fetchLastReply: options?.fetchLastReply,
+    ...(options?.turnFallbackMs !== undefined ? { turnFallbackMs: options.turnFallbackMs } : {}),
+    ...(options?.withdrawGraceMs !== undefined ? { withdrawGraceMs: options.withdrawGraceMs } : {}),
     callbacks: {
       onReply: (chatId, messageId, outcome) => replies.push({ chatId, messageId, outcome }),
       onNotice: (chatId, messageId, text) => notices.push({ chatId, messageId, text }),
       onAgentActivity: (agentId, topicKey, activity) => activities.push({ agentId, topicKey, activity }),
+      onTurnWithdrawn: (chatId, messageId, topicKey) => withdrawn.push({ chatId, messageId, topicKey }),
     },
   });
 
@@ -283,6 +293,7 @@ function makeHarness(
     wsRefs,
     runCalls,
     activities,
+    withdrawn,
     emitTimeline: (event) => timelineHandler?.(event),
     agentCounter,
     currentAgent: () => {
@@ -2240,5 +2251,217 @@ describe("guest sessions", () => {
     assert.equal(h.created.length, 2, "guest gets its own agent");
     assert.notEqual(h.currentAgent().id, ownerAgent);
     assert.equal(h.runCalls.length, 0, "both first turns run through create()");
+  });
+});
+
+describe("recalled trigger messages", () => {
+  const canceled = (): TurnOutcome => ({ outcome: "canceled", lastText: null, lastError: null });
+  const withdrawnIds = (h: Harness): string[] => h.withdrawn.map((entry) => entry.messageId);
+
+  it("lists the messages its queued and running turns still own", async () => {
+    const h = makeHarness();
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+    await flush();
+    assert.deepEqual(h.registry.pendingMessageIds(), [
+      { messageId: "om_1", chatId: "oc_group", topicKey: "om_1" },
+      { messageId: "om_2", chatId: "oc_group", topicKey: "om_1" },
+    ]);
+  });
+
+  it("is a no-op for a message no turn owns", () => {
+    const h = makeHarness();
+    assert.deepEqual(h.registry.withdrawMessage("om_x"), { action: "none" });
+    assert.deepEqual(h.withdrawn, []);
+  });
+
+  it("drops a recalled message from the queue without starting it", async () => {
+    const h = makeHarness();
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const agent = h.currentAgent();
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+    h.registry.enqueue("om_1", "oc_group", "om_3", "第三条", binding);
+
+    assert.deepEqual(h.registry.withdrawMessage("om_2"), {
+      action: "dequeued",
+      chatId: "oc_group",
+      topicKey: "om_1",
+    });
+    assert.equal(h.registry.status()[0].queued, 1);
+    assert.deepEqual(h.registry.withdrawMessage("om_2"), { action: "none" });
+
+    h.registry.handleTurnEnded(agent.id, completed("第一轮答复"));
+    await flush();
+    assert.deepEqual(h.runCalls.map((call) => call.text), ["第三条"]);
+    assert.deepEqual(h.withdrawn, [], "nothing had started, so nothing has to be closed");
+  });
+
+  it("stops a running turn through reload() and ends it without a reply", async () => {
+    const reloads: string[] = [];
+    const h = makeHarness({
+      reload: async () => {
+        reloads.push("reloaded");
+        return null;
+      },
+    });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const agent = h.currentAgent();
+
+    const result = h.registry.withdrawMessage("om_1");
+    assert.equal(result.action, "cancelling");
+    if (result.action !== "cancelling") return;
+    assert.deepEqual(reloads, ["reloaded"]);
+    assert.equal(h.registry.status()[0].busy, true, "busy until the daemon confirms the stop");
+    assert.deepEqual(h.registry.pendingMessageIds(), [], "a withdrawn trigger is not read again");
+    assert.deepEqual(h.registry.withdrawMessage("om_1"), { action: "none" });
+
+    h.registry.handleTurnEnded(agent.id, canceled());
+    await result.done;
+    assert.deepEqual(h.withdrawn, [{ chatId: "oc_group", messageId: "om_1", topicKey: "om_1" }]);
+    assert.deepEqual(h.replies, []);
+    assert.equal(h.registry.status()[0].busy, false);
+    assert.equal(h.registry.status()[0].agentId, agent.id, "the agent keeps its restored history");
+  });
+
+  it("keeps the agent for later messages and drops the recalled turn's reply", async () => {
+    const h = makeHarness({ reload: async () => null });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const agent = h.currentAgent();
+    h.registry.handleTurnEnded(agent.id, completed("第一轮答复"));
+    await flush();
+
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+    await flush();
+    assert.deepEqual(h.runCalls.map((call) => call.text), ["第二条"]);
+    h.registry.enqueue("om_1", "oc_group", "om_3", "第三条", binding);
+
+    const result = h.registry.withdrawMessage("om_2");
+    if (result.action !== "cancelling") throw new Error("expected a cancelling turn");
+    // run() resolving after the reload must not turn into a reply.
+    h.finishRun({ status: "idle", error: null, lastMessage: "被撤回那轮的半截回复" });
+    await flush();
+    assert.deepEqual(h.replies.map((reply) => reply.messageId), ["om_1"]);
+
+    h.registry.handleTurnEnded(agent.id, canceled());
+    await result.done;
+    await flush();
+    assert.deepEqual(h.replies.map((reply) => reply.messageId), ["om_1"]);
+    assert.deepEqual(h.runCalls.map((call) => call.text), ["第二条", "第三条"]);
+    assert.equal(h.created.length, 1, "the third message reuses the agent");
+  });
+
+  it("does not retry or requeue a withdrawn turn that fails instead of cancelling", async () => {
+    const h = makeHarness({
+      reload: async () => null,
+      turnRetryDelaysMs: [1, 1],
+    });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const agent = h.currentAgent();
+    const result = h.registry.withdrawMessage("om_1");
+    if (result.action !== "cancelling") throw new Error("expected a cancelling turn");
+
+    h.registry.handleTurnEnded(agent.id, {
+      outcome: "failed",
+      lastText: null,
+      lastError: "HTTP 503 provider overloaded",
+    });
+    await result.done;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(h.replies, [], "no failure notice for a message nobody can read anymore");
+    assert.equal(h.created.length, 1, "the recalled prompt is not rerun");
+  });
+
+  it("abandons the turn on a host without reload and starts the next message on a new agent", async () => {
+    const h = makeHarness();
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const first = h.currentAgent();
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+
+    const result = h.registry.withdrawMessage("om_1");
+    if (result.action !== "cancelling") throw new Error("expected a cancelling turn");
+    await result.done;
+    await flush();
+    assert.deepEqual(withdrawnIds(h), ["om_1"]);
+    assert.equal(h.created.length, 2, "the recalled prompt's agent is not reused");
+    assert.equal(h.registry.ownsAgent(first.id), false);
+
+    // The old agent finishing late must not pass for the new turn's end.
+    h.registry.handleTurnEnded(first.id, completed("旧轮次的迟到回复"));
+    await flush();
+    assert.deepEqual(h.replies, []);
+  });
+
+  it("releases at once when reload reports the agent is gone", async () => {
+    const h = makeHarness({
+      reload: async () => {
+        throw new Error("Agent agent-1 not found");
+      },
+    });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+
+    const result = h.registry.withdrawMessage("om_1");
+    if (result.action !== "cancelling") throw new Error("expected a cancelling turn");
+    await result.done;
+    assert.deepEqual(withdrawnIds(h), ["om_1"]);
+    assert.equal(h.registry.status().length, 0, "a vanished agent leaves no live topic behind");
+  });
+
+  it("abandons a withdrawn turn that never reports its end", async () => {
+    const h = makeHarness({ reload: async () => null, withdrawGraceMs: 20 });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const agent = h.currentAgent();
+
+    const result = h.registry.withdrawMessage("om_1");
+    if (result.action !== "cancelling") throw new Error("expected a cancelling turn");
+    // The grace timer is unref'ed like every registry timer; keep the loop up for it.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await result.done;
+    assert.deepEqual(withdrawnIds(h), ["om_1"]);
+    assert.equal(h.registry.ownsAgent(agent.id), false);
+    assert.deepEqual(h.replies, []);
+  });
+
+  it("stops a turn whose agent was still being created when the message was recalled", async () => {
+    const reloads: string[] = [];
+    const h = makeHarness({
+      reload: async () => {
+        reloads.push("reloaded");
+        return null;
+      },
+    });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    // No flush yet: ensureAgent() has not returned, so there is nothing to reload.
+    const result = h.registry.withdrawMessage("om_1");
+    if (result.action !== "cancelling") throw new Error("expected a cancelling turn");
+    assert.deepEqual(reloads, []);
+
+    await flush();
+    assert.equal(h.created.length, 1, "create() was already under way with the recalled prompt");
+    assert.deepEqual(reloads, ["reloaded"], "the fresh agent is stopped as soon as it exists");
+    assert.equal(h.registry.status()[0].busy, true);
+
+    h.registry.handleTurnEnded(h.currentAgent().id, canceled());
+    await result.done;
+    assert.deepEqual(h.replies, []);
+    assert.deepEqual(withdrawnIds(h), ["om_1"]);
+  });
+
+  it("lets a withdrawn turn's caller go when the topic is reset meanwhile", async () => {
+    const h = makeHarness({ reload: async () => null });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const result = h.registry.withdrawMessage("om_1");
+    if (result.action !== "cancelling") throw new Error("expected a cancelling turn");
+
+    h.registry.resetTopicForCommand("om_1", true);
+    await result.done;
+    assert.deepEqual(withdrawnIds(h), [], "/new closed the topic; nothing is left to report");
   });
 });

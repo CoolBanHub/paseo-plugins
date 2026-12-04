@@ -435,3 +435,33 @@ export function buildSubmittedQuestionCard(options: {
   };
 }
 
+/**
+ * Static replacement for a question whose turn is gone (the message behind it
+ * was recalled). As after a submit, the buttons are removed so nobody answers
+ * a question nobody is waiting for.
+ */
+export function buildWithdrawnQuestionCard(options: { title: string; note: string }): Record<string, unknown> {
+  return {
+    schema: "2.0",
+    config: { update_multi: true, width_mode: "default" },
+    header: {
+      title: {
+        tag: "plain_text",
+        content: clipButtonText(`已失效 · ${options.title || "需要你选择"}`),
+      },
+      template: "grey",
+    },
+    body: {
+      direction: "vertical",
+      padding: "12px 12px 20px 12px",
+      elements: [
+        { tag: "markdown", content: clipCardMarkdown(options.note) },
+        {
+          tag: "markdown",
+          content: "这个问题已不再需要回答；如仍需处理，请在话题里重新发消息。",
+        },
+      ],
+    },
+  };
+}
+

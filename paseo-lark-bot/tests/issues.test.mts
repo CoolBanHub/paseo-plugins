@@ -2067,3 +2067,252 @@ describe("issue media sync", () => {
     }
   });
 });
+
+describe("recalled topic roots", () => {
+  /** A tracker whose Base answers `row` to +record-get, with one topic registered. */
+  async function registeredTracker(
+    dir: string,
+    handler: (args: string[]) => LarkPayload | undefined,
+    now?: () => number,
+  ): Promise<{ tracker: ReturnType<typeof createIssueTracker>; fake: ReturnType<typeof fakeRun> }> {
+    const fake = fakeRun((args) => {
+      if (args.includes("+record-list")) {
+        return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+      }
+      if (args.includes("+record-batch-create")) {
+        return { ok: true, data: { record_id_list: ["rec_1"] } };
+      }
+      return handler(args) ?? { ok: true, data: {} };
+    });
+    const tracker = createIssueTracker({
+      readValues: async () => values(),
+      storePath: join(dir, "records.json"),
+      baseStorePath: join(dir, "base.json"),
+      run: fake.run,
+      ...(now ? { now } : {}),
+    });
+    tracker.observe(rootEvent(), binding(), values());
+    await waitFor(() => tracker.recordForTopic(CHAT, THREAD) !== null);
+    return { tracker, fake };
+  }
+
+  const row = (status: string, rootMessageId: string | null = ROOT): LarkPayload => ({
+    ok: true,
+    data: { fields: ["状态", "根消息ID"], data: [[status, rootMessageId]], record_id_list: ["rec_1"] },
+  });
+  const deletes = (calls: string[][]): string[][] => calls.filter((args) => args.includes("+record-delete"));
+
+  it("deletes the Base record of a recalled root and keeps the topic out of the ledger", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const { tracker, fake } = await registeredTracker(dir, (args) =>
+        args.includes("+record-get") ? row("处理中") : { ok: true, data: {} },
+      );
+      assert.equal(
+        await tracker.withdraw({ chatId: CHAT, rootMessageId: ROOT, values: values() }),
+        "deleted",
+      );
+      const remove = deletes(fake.calls)[0];
+      assert.ok(remove, "the row is deleted in the Base");
+      assert.equal(remove[remove.indexOf("--base-token") + 1], "bascnTest");
+      assert.equal(remove[remove.indexOf("--table-id") + 1], "tblTest");
+      assert.equal(remove[remove.indexOf("--record-id") + 1], "rec_1");
+      assert.ok(remove.includes("--yes"), "+record-delete is a high-risk write");
+      assert.equal(tracker.recordForTopic(CHAT, THREAD), null);
+      assert.equal(tracker.recordFor("rec_1"), null);
+      assert.deepEqual(tracker.openRecords(), []);
+
+      // A later reply in the topic must not have the record re-created.
+      tracker.observe(replyEvent(), binding(), values());
+      tracker.markWorking(replyEvent(), binding(), values());
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(tracker.recordForTopic(CHAT, THREAD), null);
+      assert.equal(fake.calls.filter((args) => args.includes("+record-batch-create")).length, 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a record the Base shows as finished and syncs the local status", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const { tracker, fake } = await registeredTracker(dir, (args) =>
+        args.includes("+record-get") ? row("已修复") : { ok: true, data: {} },
+      );
+      assert.equal(
+        await tracker.withdraw({ chatId: CHAT, rootMessageId: ROOT, values: values() }),
+        "kept",
+      );
+      assert.deepEqual(deletes(fake.calls), [], "finished work is not erased by a recall");
+      assert.equal(tracker.recordForTopic(CHAT, THREAD)?.status, "已修复");
+      assert.deepEqual(tracker.openRecords(), []);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("only forgets the local mapping when the row is already gone", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const { tracker, fake } = await registeredTracker(dir, () => ({
+        ok: true,
+        data: { fields: ["状态"], data: [], record_id_list: [] },
+      }));
+      assert.equal(
+        await tracker.withdraw({ chatId: CHAT, rootMessageId: ROOT, values: values() }),
+        "deleted",
+      );
+      assert.deepEqual(deletes(fake.calls), []);
+      assert.equal(tracker.recordForTopic(CHAT, THREAD), null);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to delete a row that is not the one the mapping created", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const { tracker, fake } = await registeredTracker(dir, (args) =>
+        args.includes("+record-get") ? row("处理中", "om_someone_elses_root") : { ok: true, data: {} },
+      );
+      await assert.rejects(
+        tracker.withdraw({ chatId: CHAT, rootMessageId: ROOT, values: values() }),
+        /不一致，未删除/,
+      );
+      assert.deepEqual(deletes(fake.calls), []);
+      assert.ok(tracker.recordFor("rec_1"), "the mapping stays so a human can look at it");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects when the Base delete fails, so the caller can retry", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      let fail = true;
+      const { tracker, fake } = await registeredTracker(dir, (args) => {
+        if (!args.includes("+record-get")) return { ok: true, data: {} };
+        if (fail) throw new Error("missing scope");
+        return row("处理中");
+      });
+      await assert.rejects(
+        tracker.withdraw({ chatId: CHAT, rootMessageId: ROOT, values: values() }),
+        undefined,
+      );
+      assert.ok(tracker.recordFor("rec_1"), "a failed delete leaves the mapping in place");
+
+      fail = false;
+      assert.equal(
+        await tracker.withdraw({ chatId: CHAT, rootMessageId: ROOT, values: values() }),
+        "deleted",
+      );
+      assert.equal(deletes(fake.calls).length, 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stops a registration that was still running its gate when the root was recalled", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const fake = fakeRun((args) =>
+        args.includes("+record-batch-create")
+          ? { ok: true, data: { record_id_list: ["rec_1"] } }
+          : { ok: true, data: { fields: [], data: [], record_id_list: [] } },
+      );
+      const tracker = createIssueTracker({
+        readValues: async () => values(),
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run: fake.run,
+        classify: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return { track: true, type: "问题", reason: "" };
+        },
+      });
+      tracker.observe(rootEvent(), binding(), values());
+      assert.equal(
+        await tracker.withdraw({ chatId: CHAT, rootMessageId: ROOT, values: values() }),
+        "none",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      assert.equal(tracker.recordForTopic(CHAT, THREAD), null);
+      assert.equal(fake.calls.filter((args) => args.includes("+record-batch-create")).length, 0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("removes what a registration lands when it was already past its gate", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const fake = fakeRun((args) => {
+        if (args.includes("+record-batch-create")) {
+          return { ok: true, data: { record_id_list: ["rec_1"] } };
+        }
+        if (args.includes("+record-get")) {
+          return { ok: true, data: { fields: ["状态"], data: [["待处理"]], record_id_list: ["rec_1"] } };
+        }
+        return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+      });
+      // The create request is slow: the recall arrives while it is in flight.
+      const run = async (cliPath: string, args: string[], label: string): Promise<LarkPayload> => {
+        const payload = await fake.run(cliPath, args, label);
+        if (args.includes("+record-batch-create")) {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        }
+        return payload;
+      };
+      const tracker = createIssueTracker({
+        readValues: async () => values(),
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run,
+        classify: async () => ({ track: true, type: "问题", reason: "" }),
+      });
+      tracker.observe(rootEvent(), binding(), values());
+      // Let the registration get past its gate and into the create request.
+      await waitFor(() => fake.calls.some((args) => args.includes("+record-batch-create")));
+      assert.equal(tracker.recordForTopic(CHAT, THREAD), null, "the record has not landed yet");
+      assert.equal(
+        await tracker.withdraw({ chatId: CHAT, rootMessageId: ROOT, values: values() }),
+        "deleted",
+      );
+      assert.equal(deletes(fake.calls).length, 1);
+      assert.equal(tracker.recordForTopic(CHAT, THREAD), null);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("is a no-op for a message that is not a tracked root", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const { tracker, fake } = await registeredTracker(dir, () => ({ ok: true, data: {} }));
+      assert.equal(
+        await tracker.withdraw({ chatId: CHAT, rootMessageId: "om_reply_1", values: values() }),
+        "none",
+      );
+      assert.equal(fake.calls.some((args) => args.includes("+record-get")), false);
+      assert.ok(tracker.recordForTopic(CHAT, THREAD), "the topic's own record is untouched");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("lists the open records with the time each was registered", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      let at = 1_700_000_000_000;
+      const { tracker } = await registeredTracker(dir, () => ({ ok: true, data: {} }), () => at);
+      assert.deepEqual(tracker.openRecords(), [
+        { chatId: CHAT, rootMessageId: ROOT, registeredAt: 1_700_000_000_000 },
+      ]);
+      at += 60_000;
+      await tracker.close("rec_1", USER, "重复问题", values());
+      assert.deepEqual(tracker.openRecords(), []);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

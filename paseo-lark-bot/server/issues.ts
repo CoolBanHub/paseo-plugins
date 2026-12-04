@@ -170,6 +170,8 @@ export function classifyIssueType(text: string): IssueType {
 export const ISSUE_TABLE_NAME = "问题与需求";
 const DEFAULT_BASE_NAME = "问题跟踪";
 const OPEN_STATUSES: IssueStatus[] = ["待处理", "处理中", "待验收", "已修复"];
+/** `skipped` reason for a topic whose root the sender recalled. */
+const WITHDRAWN_REASON = "话题根消息已撤回";
 
 function isTerminalStatus(
   status: IssueStatus | null | undefined,
@@ -275,6 +277,11 @@ const issueRecordSchema = z.object({
   /** Message ids whose media was already appended to the 附件 column. */
   mediaSynced: z.array(z.string()).default([]),
   updatedAt: z.number().default(0),
+  /**
+   * When the plugin registered the topic (ms); near the root's send time for
+   * topics recorded live. Unset for rows only rediscovered in the Base.
+   */
+  createdAt: z.number().optional(),
 });
 export type IssueRecord = z.output<typeof issueRecordSchema>;
 
@@ -391,6 +398,24 @@ export interface IssueTracker {
    */
   statusFor(recordId: string, values?: BotValues): Promise<IssueStatus | null>;
   close(recordId: string, operatorOpenId: string, reason: string | null, values?: BotValues): Promise<IssueRecord | null>;
+  /**
+   * The sender recalled a topic root: its record is deleted from the Base and
+   * the topic is set aside so nothing re-registers it. "none" when the topic
+   * has no record, "kept" when the Base shows the record as finished
+   * (已修复/已发布/已关闭): recalling a message must not erase finished work.
+   * Rejects when the Base cannot be read or the delete fails, so the caller
+   * can retry instead of leaving a half-removed record.
+   */
+  withdraw(input: {
+    chatId: string;
+    rootMessageId: string;
+    values?: BotValues;
+  }): Promise<"none" | "kept" | "deleted">;
+  /**
+   * Roots of the records that are still open, with the time each was
+   * registered: what the recall watch reads to notice a recalled root.
+   */
+  openRecords(): Array<{ chatId: string; rootMessageId: string; registeredAt: number }>;
   query(
     chatId: string,
     filter: "open" | "mine" | "pending" | "all",
@@ -714,6 +739,17 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     if (persist) scheduleSave();
   }
 
+  /** Drop one record from every in-memory index; the Base row is untouched. */
+  function forget(record: IssueRecord): void {
+    records.delete(record.recordId);
+    byRecord.delete(record.recordId);
+    // A re-created row may already own the root/thread index entries.
+    if (byRoot.get(record.rootMessageId) === record) byRoot.delete(record.rootMessageId);
+    if (record.threadId && byThread.get(record.threadId) === record) byThread.delete(record.threadId);
+    lastActivityWrite.delete(record.recordId);
+    scheduleSave();
+  }
+
   function scheduleSave(): void {
     if (!options.storePath || storeWriteBlocked || saveTimer) return;
     saveTimer = setTimeout(() => {
@@ -1012,6 +1048,7 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
       messageCount: 1,
       mediaSynced: [],
       updatedAt: now(),
+      createdAt: input.at,
     };
     register(record);
     log(`已登记话题到问题跟踪表：${input.title}`);
@@ -1130,6 +1167,8 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
               skipKeys: [rootMessageId, threadId],
             });
         if (gate.skip) return null;
+        // The gate is a model call: the root may have been recalled meanwhile.
+        if (!mode.force && isSkipped(event.chat_id, [threadId, rootMessageId, event.message_id])) return null;
         const config = await ensureBase(values, event.chat_id);
         if (!config) return null;
         const found = await findBaseRecord(values, config, rootMessageId, threadId);
@@ -1206,6 +1245,8 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
               skipKeys: [rootMessageId, threadId],
             });
         if (gate.skip) return null;
+        // The gate is a model call: the root may have been recalled meanwhile.
+        if (!mode.force && isSkipped(event.chat_id, [threadId, rootMessageId, event.message_id])) return null;
         const config = await ensureBase(values, event.chat_id);
         if (!config) return null;
         const found = await findBaseRecord(values, config, rootMessageId, threadId);
@@ -1533,6 +1574,51 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     const { fields, rows } = parseRecordMatrix(payload);
     if (!rows[0]) return null;
     return cellStatus(cell(rows[0], fields, "状态"));
+  }
+
+  /**
+   * Status and 根消息ID of the Base row a local mapping points at. Used
+   * before an irreversible delete: the status decides whether the row may go
+   * at all, and the root id proves the row is the one this mapping created.
+   * Null when the row is already gone.
+   */
+  async function readRecordIdentity(
+    values: BotValues,
+    record: IssueRecord,
+  ): Promise<{ status: IssueStatus; rootMessageId: string } | null> {
+    const config =
+      record.baseToken && record.tableId
+        ? { baseToken: record.baseToken, tableId: record.tableId }
+        : await loadConfig(values, record.chatId);
+    if (!config) throw new Error("问题跟踪表未配置");
+    const payload = await call(
+      values,
+      [
+        "base",
+        "+record-get",
+        "--base-token",
+        config.baseToken,
+        "--table-id",
+        config.tableId,
+        "--record-id",
+        record.recordId,
+        "--field-id",
+        "状态",
+        "--field-id",
+        "根消息ID",
+        "--as",
+        "bot",
+        "--format",
+        "json",
+      ],
+      "读取问题记录",
+    );
+    const { fields, rows } = parseRecordMatrix(payload);
+    if (!rows[0]) return null;
+    return {
+      status: cellStatus(cell(rows[0], fields, "状态")),
+      rootMessageId: cellText(cell(rows[0], fields, "根消息ID")).trim(),
+    };
   }
 
   async function setStatus(
@@ -2034,6 +2120,88 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     return record;
   }
 
+  /**
+   * A recalled topic root withdraws its record. The Base decides, as it does
+   * for every status change: the row is read back first, so a record a human
+   * already moved to 已修复/已发布/已关闭 is kept, and the root id on the row
+   * proves it is the one this mapping created before anything is deleted.
+   * The topic is set aside first, so a registration that was still running
+   * its AI gate, or a later reply, cannot bring the record back.
+   */
+  async function withdraw(input: {
+    chatId: string;
+    rootMessageId: string;
+    values?: BotValues;
+  }): Promise<"none" | "kept" | "deleted"> {
+    const current = await valuesFor(input.values);
+    markSkipped(input.chatId, [input.rootMessageId], WITHDRAWN_REASON);
+    // A registration that started before the recall may still land.
+    await (creating.get(`${input.chatId}:${input.rootMessageId}`) ?? Promise.resolve(null)).catch(
+      () => null,
+    );
+    const record = find(input.chatId, input.rootMessageId);
+    if (!record) return "none";
+    markSkipped(record.chatId, [record.rootMessageId, record.threadId], WITHDRAWN_REASON);
+    const row = await readRecordIdentity(current, record);
+    if (row === null) {
+      // Already removed in the Base; only the local mapping is left.
+      forget(record);
+      log("已撤回话题的问题记录在跟踪表中已不存在，已清理本地映射", record.recordId);
+      return "deleted";
+    }
+    if (isTerminalStatus(row.status)) {
+      record.status = row.status;
+      record.updatedAt = now();
+      clearSkipped(record.chatId, [record.rootMessageId, record.threadId]);
+      log(`话题根消息已撤回，但问题记录已是「${row.status}」，保留不删：${record.title}`);
+      return "kept";
+    }
+    if (row.rootMessageId && row.rootMessageId !== record.rootMessageId) {
+      throw new Error(
+        `跟踪表记录 ${record.recordId} 的根消息ID（${row.rootMessageId}）与本地映射（${record.rootMessageId}）不一致，未删除`,
+      );
+    }
+    const config =
+      record.baseToken && record.tableId
+        ? { baseToken: record.baseToken, tableId: record.tableId }
+        : await loadConfig(current, record.chatId);
+    if (!config) throw new Error("问题跟踪表未配置");
+    await call(
+      current,
+      [
+        "base",
+        "+record-delete",
+        "--base-token",
+        config.baseToken,
+        "--table-id",
+        config.tableId,
+        "--record-id",
+        record.recordId,
+        "--as",
+        "bot",
+        "--yes",
+      ],
+      "删除已撤回话题的问题记录",
+    );
+    forget(record);
+    log(`话题根消息已撤回，已从问题跟踪表删除：${record.title}`);
+    return "deleted";
+  }
+
+  /** Roots the recall watch has to read: one per record that is still open. */
+  function openRecords(): Array<{ chatId: string; rootMessageId: string; registeredAt: number }> {
+    const result: Array<{ chatId: string; rootMessageId: string; registeredAt: number }> = [];
+    for (const record of records.values()) {
+      if (isTerminalStatus(record.status)) continue;
+      result.push({
+        chatId: record.chatId,
+        rootMessageId: record.rootMessageId,
+        registeredAt: record.createdAt ?? record.lastActiveAt ?? record.updatedAt,
+      });
+    }
+    return result;
+  }
+
   async function query(
     chatId: string,
     filter: "open" | "mine" | "pending" | "all",
@@ -2113,6 +2281,8 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     release,
     statusFor,
     close,
+    withdraw,
+    openRecords,
     query,
     recordFor,
     recordForTopic,

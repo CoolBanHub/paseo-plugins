@@ -70,6 +70,7 @@ import { mentionsBot, routeMessage, extractPrompt, isSenderAllowed } from "./rou
 import {
   buildQuestionCard,
   buildSubmittedQuestionCard,
+  buildWithdrawnQuestionCard,
   parseFormActionName,
   parseFormAnswer,
   parseQuestionAction,
@@ -109,6 +110,7 @@ import { SlidingWindowLimiter, formatRetryAfter } from "./rate-limit.ts";
 import { parseCommand, runCommand } from "./commands.ts";
 import { createProgressTracker, type ProgressTracker } from "./progress.ts";
 import { createCronScheduler, type CronJob } from "./cron.ts";
+import { createRecallWatcher, type RecallLedgerTarget } from "./recall.ts";
 import {
   createOutboxWatcher,
   isInsideRoots,
@@ -267,6 +269,28 @@ export interface DispatcherOptions {
   issueOutboxDir?: string;
   /** Persisted scheduled-task store; omitted means in-memory only. */
   cronStorePath?: string;
+  /**
+   * Recall watch. lark-cli has no recall event, so the trigger messages of
+   * queued/running turns and the roots of open ledger records are re-read for
+   * `deleted`. On by default; false disables it (tests that need no
+   * background reads), otherwise the intervals and readers are injectable.
+   */
+  recallWatch?:
+    | false
+    | {
+        fastIntervalMs?: number;
+        slowIntervalMs?: number;
+        recallWindowMs?: number;
+        maxAttempts?: number;
+        readMessage?: (cliPath: string, messageId: string) => Promise<boolean | null>;
+        listChatMessages?: (
+          cliPath: string,
+          chatId: string,
+          sinceMs: number,
+          maxPages?: number,
+        ) => Promise<Array<{ messageId: string; deleted: boolean }>>;
+        schedule?: (callback: () => void, delayMs: number) => { clear: () => void };
+      };
   now?: () => number;
   /** Progress-card PATCH throttle (default 2.5s; tests shrink it). */
   progressIntervalMs?: number;
@@ -318,6 +342,8 @@ interface TopicFile {
 const BLOCKED_HINT = "当前会话仅允许指定成员 @ 我处理，请让指定成员发起请求，或联系会话管理员。";
 const ACK_TEXT = "✅ 收到，正在处理，完成后在本话题回复。";
 const EMPTY_PROMPT_HINT = "收到，但没有读到文字内容。";
+const RECALLED_NOTICE = "这条消息已被撤回，已停止处理，不会再回复。";
+const RECALLED_LEDGER_NOTICE = "这条消息已被撤回，已停止处理，并已从问题跟踪表删除对应的问题记录。";
 const QUESTION_DONE_NOTE = "✅ 已提交选择：";
 const QUESTION_UNAUTHORIZED_NOTE = "只有该会话白名单内的成员可以回答这个问题。";
 /**
@@ -444,6 +470,12 @@ export function createDispatcher(options: DispatcherOptions) {
   const chatTypes = new Map<string, "p2p" | "group">();
   /** Trigger message → sender, for "mention the person who asked" completion notes. */
   const triggerSenders = new Map<string, { openId: string; isBot: boolean }>();
+  /**
+   * Triggers the bot created itself (card clicks). A sender cannot recall
+   * them, so the recall watch does not read them: recalling a card must not
+   * stop the release it started.
+   */
+  const systemTriggers = new Map<string, true>();
   /** Topic root sender, for "mention the topic starter" completion notes. */
   const topicOwners = new Map<string, { openId: string; name: string | null }>();
   /** Resolved display names by open_id (needed inside <at> tags). */
@@ -666,6 +698,7 @@ export function createDispatcher(options: DispatcherOptions) {
       },
       onTurnStarted: (info) => startProgress(info.topicKey, info.chatId, info.messageId),
       onAgentActivity: (_agentId, topicKey, activity) => noteActivity(topicKey, activity),
+      onTurnWithdrawn: (_chatId, _messageId, topicKey) => void closeWithdrawnTurn(topicKey),
       log,
     },
   });
@@ -2303,6 +2336,8 @@ export function createDispatcher(options: DispatcherOptions) {
         }
         progressByTopic.get(sessionKey)?.setQueue(sessions.sessionInfo(sessionKey, event.chat_id).queued);
         void addReceipt(cliPath, event.message_id);
+        // Watch the new trigger right away instead of after the slow interval.
+        recallWatcher?.wake();
       }
     } catch (error) {
       log("处理消息失败", error instanceof Error ? error.message : String(error));
@@ -3044,6 +3079,8 @@ export function createDispatcher(options: DispatcherOptions) {
       issueReaskAfterRun.set(topicKey, configured.id);
       pruneMap(issueReaskAfterRun, MAX_TOPIC_HISTORY, topicKey);
     }
+    systemTriggers.set(event.message_id, true);
+    pruneMap(systemTriggers, MAX_TOPIC_HISTORY, event.message_id);
     // The synthetic click is a real turn trigger; keep it in history so the
     // next @ only receives what arrived after it.
     lastTriggerMessage.set(topicKey, event.message_id);
@@ -3638,7 +3675,11 @@ export function createDispatcher(options: DispatcherOptions) {
     tracker.step(icon, activity.tool ? `${activity.tool} · ${activity.text}` : activity.text);
   }
 
-  function finishProgress(topicKey: string | null | undefined, outcome: TurnOutcome): void {
+  function finishProgress(
+    topicKey: string | null | undefined,
+    outcome: TurnOutcome,
+    canceledDetail?: string,
+  ): void {
     if (!topicKey) return;
     const tracker = progressByTopic.get(topicKey);
     if (!tracker) return;
@@ -3649,7 +3690,7 @@ export function createDispatcher(options: DispatcherOptions) {
       outcome.outcome === "failed"
         ? formatTurnOutcome("failed", outcome.lastError, outcome.retries ?? 0)
         : outcome.outcome === "canceled"
-          ? "本轮处理已取消。"
+          ? (canceledDetail ?? "本轮处理已取消。")
           : null;
     void tracker.finish(phase, detail);
   }
@@ -4007,22 +4048,157 @@ export function createDispatcher(options: DispatcherOptions) {
   });
   cron.start();
 
+  // ── Recalled messages ─────────────────────────────────────────
+
+  /**
+   * Roots of the open ledger records in chats whose tracking is still on. A
+   * chat that was switched off is left alone: its ledger is no longer ours.
+   */
+  function recallLedgerTargets(): RecallLedgerTarget[] {
+    const tracker = options.issueTracker;
+    if (!tracker || typeof tracker.openRecords !== "function") return [];
+    return tracker
+      .openRecords()
+      .filter((record) =>
+        valuesCache.chats.some(
+          (chat) => chat.chatId === record.chatId && chat.issueTracking === "auto",
+        ),
+      )
+      .map((record) => ({
+        messageId: record.rootMessageId,
+        chatId: record.chatId,
+        registeredAt: record.registeredAt,
+      }));
+  }
+
+  /**
+   * A sender recalled a message: nothing of it may remain. The message's own
+   * queued or running turn is dropped — other turns in the topic are not
+   * touched — and when it is a tracked topic root its ledger record goes with
+   * it. The two are independent, so a ledger that cannot be written never
+   * keeps a recalled prompt running.
+   */
+  async function handleRecalled(messageId: string, chatId: string): Promise<void> {
+    const values = await currentValues();
+    const binding = values.chats.find((chat) => chat.chatId === chatId) ?? null;
+    if (!binding) return;
+    log(`会话 ${chatId} 的消息 ${messageId} 已撤回`);
+    const turn = sessions.withdrawMessage(messageId);
+    if (turn.action === "dequeued") {
+      progressByTopic
+        .get(turn.topicKey)
+        ?.setQueue(sessions.sessionInfo(turn.topicKey, turn.chatId).queued);
+    }
+    // The OnIt receipt sat on the recalled message; nothing is left to remove.
+    reactionByMessage.delete(messageId);
+    // Nor may its text and media keep feeding later turns as topic context.
+    threadRootCache.set(messageId, null);
+    pruneMap(threadRootCache, 100, messageId);
+    imagesByMessage.delete(messageId);
+    filesByMessage.delete(messageId);
+    for (const [key, entries] of topicHistory) {
+      if (!entries.some((entry) => entry.messageId === messageId)) continue;
+      topicHistory.set(
+        key,
+        entries.filter((entry) => entry.messageId !== messageId),
+      );
+    }
+
+    let ledgerError: unknown;
+    const tracker = options.issueTracker;
+    const ledgerDone: Promise<"none" | "kept" | "deleted"> =
+      tracker && binding.issueTracking === "auto" && typeof tracker.withdraw === "function"
+        ? tracker.withdraw({ chatId, rootMessageId: messageId, values }).catch((error: unknown) => {
+            ledgerError = error;
+            return "none";
+          })
+        : Promise.resolve("none");
+    if (turn.action === "cancelling") await turn.done;
+    const ledger = await ledgerDone;
+    if (turn.action === "cancelling") {
+      const cliPath = cliPathFor(values);
+      const text = ledger === "deleted" ? RECALLED_LEDGER_NOTICE : RECALLED_NOTICE;
+      // A recalled message may no longer accept replies: a p2p chat gets a
+      // direct message, a topic falls back to its root.
+      if (cliPath && !(await send(cliPath, messageId, text, values, "text"))) {
+        if (chatTypes.get(chatId) === "p2p") {
+          await sendToChat({ cliPath, chatId, text, format: "text" });
+        } else if (isGuestTopicKey(turn.topicKey)) {
+          await send(cliPath, turn.topicKey.slice(0, -"::guest".length), text, values, "text");
+        } else if (turn.topicKey !== messageId) {
+          await send(cliPath, turn.topicKey, text, values, "text");
+        }
+      }
+    }
+    if (ledgerError !== undefined) throw ledgerError;
+  }
+
+  /**
+   * The turn a recalled message started is over. The progress card is the
+   * only trace that would hang, and a pending question must stop taking
+   * answers; the notice itself is sent by handleRecalled once the ledger
+   * side has settled too.
+   */
+  async function closeWithdrawnTurn(topicKey: string): Promise<void> {
+    finishProgress(
+      topicKey,
+      { outcome: "canceled", lastText: null, lastError: null },
+      "提出人撤回了消息，已停止处理。",
+    );
+    const agentId = sessions.agentIdForTopic(topicKey);
+    const cliPath = cliPathFor(valuesCache);
+    for (const [requestId, pending] of [...pendingQuestions]) {
+      if (pending.topicKey !== topicKey && !(agentId && pending.agentId === agentId)) continue;
+      removePendingQuestion(requestId);
+      if (!pending.cardMessageId || !cliPath) continue;
+      try {
+        await patchCard({
+          cliPath,
+          messageId: pending.cardMessageId,
+          card: buildWithdrawnQuestionCard({
+            title: pending.title ?? pending.questions[0]?.header ?? "需要你选择",
+            note: "提出人撤回了消息，本轮已停止处理。",
+          }),
+        });
+      } catch (error) {
+        log("更新问题卡片失败", error instanceof Error ? error.message : String(error));
+      }
+    }
+  }
+
+  const recallWatcher =
+    options.recallWatch === false
+      ? null
+      : createRecallWatcher({
+          ...(options.recallWatch ?? {}),
+          cliPath: () => (valuesCache.enabled ? cliPathFor(valuesCache) : null),
+          turnTargets: () =>
+            sessions.pendingMessageIds().filter((target) => !systemTriggers.has(target.messageId)),
+          ledgerTargets: recallLedgerTargets,
+          onRecalled: (target) => handleRecalled(target.messageId, target.chatId),
+          log,
+        });
+  recallWatcher?.start();
+
   return {
     handleMessageEvent,
+    handleRecalled,
     handleTurnEnded,
     handlePermission,
     handlePermissionResolved,
     handleCardAction,
     handleReaction,
     resetIdentity,
-    /** Test hooks: drive the outbox and cron schedulers deterministically. */
+    /** Test hooks: drive the outbox, cron and recall schedulers deterministically. */
     drainOutbox: () => outboxWatcher?.tick() ?? Promise.resolve(),
     drainIssueOutbox: () => issueOutboxWatcher?.tick() ?? Promise.resolve(),
     runCronTick: () => cron.tick(),
+    checkRecalls: () => recallWatcher?.tick() ?? Promise.resolve(0),
     dispose: () => {
       persistPendingNow();
       outboxWatcher?.stop();
       issueOutboxWatcher?.stop();
+      recallWatcher?.stop();
       options.issueTracker?.flush();
       cron.stop();
       for (const tracker of progressByTopic.values()) tracker.dispose();
