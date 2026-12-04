@@ -14,8 +14,9 @@ require.extensions[".ts"] = (module, filename) => {
 
 const protocol = require("../server/zcode-protocol.ts");
 const accounts = require("../server/zcode-account.ts");
+const branch = require("../server/zcode-branch.ts");
 const taskIndex = require("../server/zcode-task-index.ts");
-const { createZcodeProvider, prepareZcodePrompt, subagentSyncTiming } = require("../server/zcode-provider.ts");
+const { createZcodeProvider, prepareZcodePrompt, rewindOutcome, subagentSyncTiming, zcodeHistoryTimelineItems } = require("../server/zcode-provider.ts");
 const { PROVIDER_PROTOCOL_VERSION } = require("@getpaseo/plugin/server/provider");
 
 const ACCOUNT = "account:bigmodel-individual-coding-plan";
@@ -81,6 +82,9 @@ async function fixture(t, options = {}) {
     return () => {};
   });
   t.mock.getter(taskIndex.ZcodeTaskIndex.prototype, "available", () => true);
+  // The active-branch record lives in the developer's real ZCode store; tests
+  // never read it and say what it holds instead.
+  t.mock.method(branch, "readZcodeRevert", async () => options.sessionRevert);
   const archived = new Set();
   const archiveCalls = [];
   let archiveError;
@@ -302,7 +306,7 @@ async function fixture(t, options = {}) {
     }
     return { result: {} };
   });
-  const connection = await createZcodeProvider().connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: ["prompt.message", "prompt.command", "prompt.image", "session.configure", "session.persistence", "session.archive", "session.unarchive", ...(options.subsessions === false ? [] : ["session.subsession"])] });
+  const connection = await createZcodeProvider().connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: ["prompt.message", "prompt.command", "prompt.image", "session.configure", "session.persistence", "session.archive", "session.unarchive", ...(options.revert === false ? [] : ["session.revert.conversation", "session.revert.files", "session.revert.both"]), ...(options.subsessions === false ? [] : ["session.subsession"])] });
   t.after(() => connection.close());
   const events = [];
   connection.onEvent((event) => events.push(structuredClone(event)));
@@ -321,8 +325,11 @@ async function fixture(t, options = {}) {
     type: "session.prompt", sessionId: "paseo-session",
     prompt: { clientMessageId, delivery: "auto", input: { type: "command", name, arguments: args } },
   });
+  const revert = (scope, token, sessionId = "paseo-session", requestId = "revert") => connection.send({
+    type: "session.revert", requestId, sessionId, token, scope,
+  });
   return {
-    events, open, close, configure, prompt, command, connection, archiveCalls,
+    events, open, close, configure, prompt, command, revert, connection, archiveCalls,
     session: (sessionId, patch) => {
       let state = states.get(sessionId);
       if (!state) { state = {}; states.set(sessionId, state); }
@@ -2848,3 +2855,240 @@ test("sessions listing degrades gracefully when task index fails", async (t) => 
 
 
 
+
+/** A transcript as session/read returns it: three exchanges. */
+const EXCHANGES = [
+  ["msg_u1", "First question"], ["msg_a1", "First answer"],
+  ["msg_u2", "Second question"], ["msg_a2", "Second answer"],
+  ["msg_u3", "Third question"], ["msg_a3", "Third answer"],
+];
+const transcript = () => EXCHANGES.map(([messageId, text]) => ({
+  info: { role: messageId.includes("_u") ? "user" : "assistant", messageId, semantics: { transcriptVisibility: "visible" } },
+  parts: [{ type: "text", partId: `${messageId}-part`, text }],
+}));
+
+/**
+ * Answer a `/rewind` send the way ZCode does: a turn of its own that names
+ * the command in its first event and reports through `rewind.triggered`.
+ */
+async function runRewind(f, sessionId, triggered, response, resultType = "success", turnId = "turn-rewind") {
+  await flush();
+  const send = f.calls("session/send").at(-1);
+  f.sessionEvent({ type: "turn.started", sessionId, turnId, payload: { turnNumber: 9, input: send.content, inputId: "rewind" } });
+  for (const payload of triggered) f.sessionEvent({ type: "rewind.triggered", sessionId, turnId, payload });
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId, payload: { response, tokenCount: 0, resultType } });
+}
+const zcodeSessionOf = (f) => f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+const userTexts = (f, sessionId) => f.events
+  .filter((event) => event.type === "timeline.item" && event.sessionId === sessionId && event.item.type === "user_message")
+  .map((event) => event.item.text);
+
+test("the three revert scopes are offered for Paseo's rewind entry point", async (t) => {
+  const offered = ["session.revert.conversation", "session.revert.files", "session.revert.both"];
+  const f = await fixture(t);
+  for (const capability of offered) assert.ok(f.connection.capabilities.includes(capability));
+  // A Paseo without the rewind protocol never sees them.
+  const older = await fixture(t, { revert: false });
+  for (const capability of offered) assert.ok(!older.connection.capabilities.includes(capability));
+});
+
+test("a prompt's ZCode message id is echoed as the revert token of the row Paseo shows", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  await f.prompt();
+  f.sessionEvent({
+    type: "turn.started", sessionId, turnId: "turn-1",
+    payload: { messageId: "msg_u1", input: "hello", inputId: "message" },
+  });
+  // Paseo folds the row into the prompt it already shows instead of adding one.
+  assert.deepEqual(f.events.filter((event) => event.type === "timeline.item" && event.item.type === "user_message").map((event) => event.item), [{
+    type: "user_message", id: "msg_u1", messageId: "msg_u1", clientMessageId: "message", text: "hello", revertToken: "msg_u1",
+  }]);
+  assert.ok(f.events.some((event) => event.type === "session.turn" && event.turnId === "turn-1" && event.state === "started"));
+  assert.ok(f.events.some((event) => event.type === "session.prompt_result" && event.result.turnId === "turn-1"));
+});
+
+test("a turn that reports no message id echoes nothing", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  await f.prompt();
+  f.sessionEvent({ type: "turn.started", sessionId: zcodeSessionOf(f), turnId: "turn-1", payload: {} });
+  assert.ok(!f.events.some((event) => event.type === "timeline.item" && event.item.type === "user_message"));
+});
+
+test("a replay offers every user message for rewinding and drops the rewound branch", async (t) => {
+  // Rewinds made in the ZCode client are only on record in its session store.
+  const settings = { historyMessages: transcript() };
+  const f = await fixture(t, settings);
+  const persistence = { version: 1, data: { zcodeSessionId: "sess_history" } };
+  await f.open({}, persistence, "replay");
+  const rows = f.events.filter((event) => event.type === "timeline.item" && event.item.type === "user_message").map((event) => event.item);
+  assert.deepEqual(rows.map((item) => [item.messageId, item.revertToken]), [["msg_u1", "msg_u1"], ["msg_u2", "msg_u2"], ["msg_u3", "msg_u3"]]);
+
+  settings.sessionRevert = {
+    keptMessageIDs: ["msg_u1", "msg_a1", "msg_u2", "msg_a2"], branchCutAfterMessageID: "msg_a3", branchGeneration: 1,
+    messageID: "msg_a2", kind: "conversation_rewind", scope: "conversation", targetMessageID: "msg_u3",
+  };
+  await f.open({}, persistence, "replay", "paseo-session-2");
+  assert.deepEqual(userTexts(f, "paseo-session-2"), ["First question", "Second question"]);
+});
+
+test("messages a rewind removed stay out of later replays without a session record", async (t) => {
+  const f = await fixture(t, { historyMessages: transcript() });
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  const pending = f.revert("conversation", "msg_u3");
+  await runRewind(f, sessionId, [{
+    scope: "conversation", strategy: "active_chain", targetMessageId: "msg_u3", removedMessageIds: ["msg_u3", "msg_a3"],
+  }], "Rewound conversation to before message msg_u3.");
+  await pending;
+  // Paseo reopens the session to rebuild its timeline; the store read fails.
+  await f.close();
+  await f.open({}, { version: 1, data: { zcodeSessionId: sessionId } }, "replay", "paseo-session-2");
+  assert.deepEqual(userTexts(f, "paseo-session-2"), ["First question", "Second question"]);
+});
+
+test("a conversation revert runs /rewind as a turn Paseo never hears", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  const before = f.events.length;
+  const pending = f.revert("conversation", "msg_u2");
+  await runRewind(f, sessionId, [{
+    scope: "conversation", strategy: "active_chain", targetMessageId: "msg_u2", branchCutAfterMessageID: "msg_a3",
+    removedMessageIds: ["msg_u2", "msg_a2", "msg_u3", "msg_a3"], reason: "target_in_active_chain",
+  }], "Rewound conversation to before message msg_u2.");
+  await pending;
+  assert.equal(f.calls("session/send").at(-1).content, "/rewind conversation msg_u2");
+  const fresh = f.events.slice(before);
+  assert.deepEqual(fresh.filter((event) => event.type.startsWith("request.")), [{ type: "request.completed", requestId: "revert" }]);
+  assert.ok(!fresh.some((event) => event.type === "session.turn"));
+  assert.ok(!fresh.some((event) => event.type === "timeline.item"));
+  assert.ok(!fresh.some((event) => event.type === "session.usage"));
+});
+
+test("a declined rewind fails the request with ZCode's reason and changes nothing", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  const before = f.events.length;
+  const pending = f.revert("files", "msg_u2");
+  await runRewind(f, sessionId, [{
+    scope: "workspace", strategy: "unavailable", targetMessageId: "msg_u2", reason: "target_checkpoint_not_found",
+  }], "No workspace checkpoint was found for message msg_u2.");
+  await pending;
+  assert.equal(f.calls("session/send").at(-1).content, "/rewind code msg_u2");
+  const fresh = f.events.slice(before);
+  assert.deepEqual(fresh.filter((event) => event.type.startsWith("request.")), [{
+    type: "request.failed", requestId: "revert",
+    error: { message: "ZCode 未能回退文件：该消息之前没有工作区检查点，无法回退文件（ZCode 只在 Write / Edit 等文件工具执行前创建检查点）" },
+  }]);
+  assert.ok(!fresh.some((event) => event.type === "timeline.item"));
+
+  // A message outside the active branch is declined without an event.
+  const missing = f.revert("conversation", "msg_gone", "paseo-session", "revert-missing");
+  await runRewind(f, sessionId, [], "Message msg_gone is not available in the active conversation branch.", "success", "turn-rewind-2");
+  await missing;
+  const failed = f.events.find((event) => event.type === "request.failed" && event.requestId === "revert-missing");
+  assert.match(failed.error.message, /该消息不在当前对话分支中/);
+
+  // A combined rewind that cannot restore files leaves the conversation alone.
+  const half = f.revert("both", "msg_u2", "paseo-session", "revert-half");
+  await runRewind(f, sessionId, [{ scope: "conversation", strategy: "active_chain", targetMessageId: "msg_u2" }], "Rewound conversation to before message msg_u2.", "success", "turn-rewind-3");
+  await half;
+  assert.ok(f.events.some((event) => event.type === "request.failed" && event.requestId === "revert-half"));
+});
+
+test("a files revert reports the restored files", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const pending = f.revert("files", "msg_u2");
+  await runRewind(f, zcodeSessionOf(f), [{
+    scope: "workspace", strategy: "active_chain", targetMessageId: "msg_u2", targetCheckpointId: "checkpoint_1", reason: "target_in_active_chain",
+  }], "Rewound workspace to checkpoint checkpoint_1: restored 1 file.");
+  await pending;
+  assert.deepEqual(f.notifications().map((event) => [event.item.level, event.item.message]), [
+    ["info", "Rewound workspace to checkpoint checkpoint_1: restored 1 file."],
+  ]);
+  assert.ok(f.events.some((event) => event.type === "request.completed" && event.requestId === "revert"));
+});
+
+test("a combined rewind reports its restored files once the timeline is rebuilt", async (t) => {
+  const f = await fixture(t, { historyMessages: transcript() });
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  const pending = f.revert("both", "msg_u3");
+  await runRewind(f, sessionId, [
+    { scope: "workspace", strategy: "active_chain", targetMessageId: "msg_u3", targetCheckpointId: "checkpoint_2", reason: "target_in_active_chain" },
+    { scope: "conversation", strategy: "active_chain", targetMessageId: "msg_u3", removedMessageIds: ["msg_u3", "msg_a3"], reason: "target_in_active_chain" },
+  ], "Rewound workspace to checkpoint checkpoint_2: restored 1 file.\nRewound conversation to before message msg_u3.");
+  await pending;
+  // Paseo replaces the timeline next; a row sent now would go with it.
+  assert.deepEqual(f.notifications(), []);
+  await f.close();
+  const persistence = { version: 1, data: { zcodeSessionId: sessionId } };
+  await f.open({}, persistence, "replay", "paseo-session-2");
+  assert.deepEqual(f.notifications().map((event) => event.item.message), ["Rewound workspace to checkpoint checkpoint_2: restored 1 file."]);
+  await f.close("paseo-session-2");
+  await f.open({}, persistence, "replay", "paseo-session-3");
+  assert.equal(f.notifications().length, 1);
+});
+
+test("a rewind ZCode never runs times out and frees the session", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  const pending = f.revert("conversation", "msg_u2");
+  await flush();
+  assert.equal(f.calls("session/send").at(-1).content, "/rewind conversation msg_u2");
+  t.mock.timers.tick(30_000);
+  await pending;
+  const failed = f.events.find((event) => event.type === "request.failed" && event.requestId === "revert");
+  assert.match(failed.error.message, /回退超时/);
+  // Later inputs were waiting on it and the next rewind starts clean.
+  const retry = f.revert("conversation", "msg_u2", "paseo-session", "revert-retry");
+  await runRewind(f, sessionId, [{ scope: "conversation", strategy: "active_chain", targetMessageId: "msg_u2" }], "Rewound conversation to before message msg_u2.", "success", "turn-rewind-retry");
+  await retry;
+  assert.ok(f.events.some((event) => event.type === "request.completed" && event.requestId === "revert-retry"));
+});
+
+test("an app-server exit fails a rewind in flight", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  const pending = f.revert("conversation", "msg_u2");
+  await flush();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-rewind", payload: { turnNumber: 9, input: "/rewind conversation msg_u2" } });
+  f.appServerExit();
+  await pending;
+  const failed = f.events.find((event) => event.type === "request.failed" && event.requestId === "revert");
+  assert.match(failed.error.message, /意外退出/);
+  // The rewind turn was never a Paseo turn, so it is not one that failed.
+  assert.ok(!f.events.some((event) => event.type === "session.turn" && event.turnId === "turn-rewind"));
+});
+
+test("rewindOutcome follows the scopes ZCode announced", () => {
+  const response = "Rewound conversation to before message msg_u2.";
+  const applied = [{ scope: "conversation", strategy: "active_chain", reason: "target_in_active_chain" }];
+  assert.deepEqual(rewindOutcome("conversation", applied, response, "success"), { ok: true, response });
+  assert.equal(rewindOutcome("both", applied, response, "success").ok, false);
+  assert.deepEqual(
+    rewindOutcome("conversation", [{ scope: "conversation", strategy: "unavailable", reason: "goal_rewind_requires_atomic_target_restore" }], "", "success"),
+    { ok: false, message: "ZCode 未能回退对话：被移除的回合设置过目标，当前存储无法原子还原，无法回退对话" },
+  );
+  assert.deepEqual(rewindOutcome("files", [], "", "cancelled"), { ok: false, message: "ZCode 回退文件失败：cancelled" });
+  // A refusal without a known reason is passed on in ZCode's words.
+  const unknown = "Workspace rewind is unavailable because artifact storage is not configured.";
+  assert.deepEqual(rewindOutcome("files", [], unknown, "success"), { ok: false, message: `ZCode 未能回退文件：${unknown}` });
+});
+
+test("history rows without a ZCode message id offer no rewind", () => {
+  const [withId, withoutId] = zcodeHistoryTimelineItems([
+    { info: { role: "user", messageId: "msg_u1", semantics: { transcriptVisibility: "visible" } }, parts: [{ type: "text", text: "One" }] },
+    { info: { role: "user", semantics: { transcriptVisibility: "visible" } }, parts: [{ type: "text", text: "Two" }] },
+  ], "sess_x");
+  assert.equal(withId.revertToken, "msg_u1");
+  assert.equal(withoutId.revertToken, undefined);
+});

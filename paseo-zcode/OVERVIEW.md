@@ -5,8 +5,9 @@
 Registers the local ZCode (GLM) coding agent as a native Paseo provider. ZCode
 sessions appear in Paseo alongside Claude Code and Codex: you can start
 sessions, send prompts, watch the timeline (reasoning, tool calls, replies),
-interrupt turns, switch models, modes and thinking levels, and answer
-permission prompts without leaving Paseo.
+interrupt turns, rewind to a sent message to withdraw and re-edit it, switch
+models, modes and thinking levels, and answer permission prompts without
+leaving Paseo.
 
 ## Coding plan quota
 
@@ -255,7 +256,8 @@ local ZCode sessions are listed in Paseo's session picker.
 - When Paseo reopens a persisted session with `history: replay`, the provider
   reads up to the latest 1,000 messages from the native ZCode snapshot and
   replays visible user, reasoning, assistant and tool rows before marking the
-  session ready. Hidden runtime context remains hidden. A `history: skip` open
+  session ready. Hidden runtime context remains hidden, and only the active
+  conversation branch is replayed (see rewinding below). A `history: skip` open
   still reconnects without rebuilding the old timeline.
 - The plugin runs unsandboxed as the Paseo daemon user and launches the ZCode
   CLI with your existing credentials. Official-plugin MCP servers that need
@@ -263,10 +265,40 @@ local ZCode sessions are listed in Paseo's session picker.
   provider sessions.
 - Steering a running turn is not implemented: the legacy `session/send` path
   rejects a second prompt while a turn is active, and Paseo only offers
-  steering when the provider declares `prompt.steer`. Rewind, session
-  lifecycle restart, MCP Apps/CUA/browser surfaces and workspace hook/MCP
-  trust reviews likewise remain ZCode-client features; their protocol
-  methods are not exposed by this provider.
+  steering when the provider declares `prompt.steer`. Session lifecycle
+  restart, MCP Apps/CUA/browser surfaces and workspace hook/MCP trust reviews
+  likewise remain ZCode-client features; their protocol methods are not
+  exposed by this provider.
+- Rewinding uses Paseo's own entry point: hover a user message → 回退到此消息
+  → 回退对话 / 回退文件 / 回退对话和文件 (`session.revert.conversation` /
+  `.files` / `.both`). 回退对话 withdraws the message and everything after it
+  and puts its text back in the composer for editing. Each user message
+  carries its ZCode message id as the revert token: a replayed one straight
+  from the snapshot, a just-sent one through a `user_message` echo that Paseo
+  folds into the prompt it already shows. ZCode has no rewind RPC, so the
+  provider sends `/rewind conversation|code|both <messageId>` through
+  `session/send`; ZCode runs it as a turn of its own that is never reported
+  as a Paseo turn, and the revert request settles on that turn's
+  `turn.completed` (30 s timeout). ZCode ends a declined rewind as a
+  successful turn too (no checkpoint covers the message, or the message is no
+  longer on the active branch), so the scopes announced on `rewind.triggered`
+  decide whether it took effect; a decline fails the request with a Chinese
+  reason and changes nothing. ZCode takes workspace checkpoints only before
+  file tools such as Write / Edit, never around shell commands, so 回退文件 is
+  unavailable for a message whose changes were made from a shell. A files-only
+  rewind keeps the timeline and reports the restored files as a notice. After
+  a conversation or combined rewind Paseo closes and replays the session; the
+  restored-file half of a combined rewind is reported after that replay,
+  which drops rows sent before it.
+- ZCode deletes nothing when it rewinds: the messages stay stored and the
+  session row records the active branch (`keptMessageIDs`,
+  `branchCutAfterMessageID`). The app-server still returns every persisted
+  message and does not expose that record over the stdio protocol, so a
+  replay selects the active branch the way ZCode itself does. The record is
+  read from `~/.zcode/cli/db/db.sqlite` (the session table the archive
+  feature already reads), read-only through `node:sqlite`; rewinds made in the
+  ZCode client therefore show up in Paseo too. When the record cannot be read,
+  the replay keeps every message except the rewinds this connection saw live.
 
 ## Development
 

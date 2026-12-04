@@ -41,6 +41,7 @@ import {
 import { resolveAccountRequestAuth } from "./zcode-account-oauth";
 import { ZcodeTaskIndex } from "./zcode-task-index";
 import { zcodeCatalogCacheKey } from "./zcode-catalog-key";
+import { readZcodeRevert, selectActiveBranch } from "./zcode-branch";
 
 const SUPPORTED_CAPABILITIES = [
   "prompt.message",
@@ -49,6 +50,9 @@ const SUPPORTED_CAPABILITIES = [
   "session.list",
   "session.persistence",
   "session.configure",
+  "session.revert.conversation",
+  "session.revert.files",
+  "session.revert.both",
   "session.archive",
   "session.unarchive",
   "permission",
@@ -303,6 +307,8 @@ interface TurnState {
   absorbed?: boolean;
   /** An absorbed turn that carries a Paseo prompt: it is the prompt's turn. */
   prompted?: boolean;
+  /** Runs the rewind Paseo asked for; it is not reported as a Paseo turn. */
+  revert?: boolean;
   text: string;
   reasoning: string;
   assistantMessageId?: string;
@@ -344,6 +350,26 @@ interface BackgroundRowRecord {
   turnId?: string;
 }
 
+type RevertScope = "conversation" | "files" | "both";
+
+/** How a rewind Paseo asked for ended: in ZCode's own report, or in a failure. */
+type RewindOutcome = { response: string; resultType: string } | { failed: string };
+
+/**
+ * A rewind Paseo asked for. ZCode runs `/rewind` as a turn of its own that
+ * changes the session but not the timeline; the request settles when that
+ * turn ends.
+ */
+interface PendingRevert {
+  /** The `/rewind …` line sent, which names the turn in its `turn.started`. */
+  command: string;
+  turnId?: string;
+  /** `rewind.triggered` payloads of the rewind turn, in order. */
+  triggered: Record<string, unknown>[];
+  settle: (outcome: RewindOutcome) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 interface SessionState {
   /** Session ID assigned by Paseo; all ProviderEvents must use this. */
   paseoSessionId: string;
@@ -353,6 +379,8 @@ interface SessionState {
   contextWindow?: number;
   contextUsed?: number;
   pendingClientMessageId?: string;
+  /** The rewind Paseo asked for, waiting for the ZCode turn that runs it. */
+  revert?: PendingRevert;
   modelSelection?: ZcodeModelSelection;
   mode?: string;
   /** Plan is an overlay on ZCode's permission mode, reported only by session.updated. */
@@ -410,6 +438,58 @@ interface SessionState {
   backgroundStopTimer?: ReturnType<typeof setTimeout>;
   backgroundReconcileRunning?: boolean;
   backgroundReconcileQueued?: boolean;
+}
+
+/** The `/rewind` argument that names each Paseo revert scope. */
+const REVERT_ARGUMENT: Record<RevertScope, string> = { conversation: "conversation", files: "code", both: "both" };
+
+/** The scopes ZCode announces on `rewind.triggered` for a revert to have taken effect. */
+const REVERT_EVENT_SCOPES: Record<RevertScope, string[]> = {
+  conversation: ["conversation"],
+  files: ["workspace"],
+  both: ["workspace", "conversation"],
+};
+
+/** Why ZCode declined a rewind, keyed by its `rewind.triggered` reason. */
+const REVERT_REASON_PRESENTATION: Record<string, string> = {
+  target_checkpoint_not_found: "该消息之前没有工作区检查点，无法回退文件（ZCode 只在 Write / Edit 等文件工具执行前创建检查点）",
+  no_checkpoint_available: "还没有可用的工作区检查点",
+  checkpoint_required_for_workspace_rewind: "该消息已被上下文压缩覆盖且没有检查点，无法回退文件",
+  target_message_not_found: "该消息不在当前对话分支中，可能已被更早的回退移除",
+  target_message_is_not_user_prompt: "只能回退到用户消息之前",
+  conversation_rewind_requires_session_store: "ZCode 会话存储不可用，无法回退对话",
+  goal_rewind_requires_atomic_target_restore: "被移除的回合设置过目标，当前存储无法原子还原，无法回退对话",
+};
+
+const REVERT_TIMEOUT_MS = 30_000;
+
+/**
+ * Whether a finished `/rewind` turn did what Paseo asked. ZCode ends a
+ * declined rewind as a successful turn whose only report is its response
+ * text, so the scopes it announced decide and the text explains a refusal.
+ */
+export function rewindOutcome(
+  scope: RevertScope,
+  triggered: readonly Record<string, unknown>[],
+  response: string,
+  resultType: string,
+): { ok: true; response: string } | { ok: false; message: string } {
+  const label = scope === "files" ? "回退文件" : scope === "both" ? "回退对话和文件" : "回退对话";
+  if (resultType !== "success") {
+    return { ok: false, message: `ZCode ${label}失败：${response.trim() || resultType}` };
+  }
+  const declined = triggered.filter((payload) => payload.strategy === "unavailable");
+  const missing = REVERT_EVENT_SCOPES[scope]
+    .filter((eventScope) => !triggered.some((payload) => payload.scope === eventScope && payload.strategy !== "unavailable"));
+  if (!missing.length) return { ok: true, response };
+  const reason = typeof declined[0]?.reason === "string" ? declined[0].reason : "";
+  const detail = (reason ? REVERT_REASON_PRESENTATION[reason] : undefined)
+    || (/not available in the active conversation branch/.test(response)
+      ? REVERT_REASON_PRESENTATION.target_message_not_found
+      : /not a rewindable user prompt/.test(response)
+        ? REVERT_REASON_PRESENTATION.target_message_is_not_user_prompt
+        : response.trim() || "ZCode 未执行回退");
+  return { ok: false, message: `ZCode 未能${label}：${detail}` };
 }
 
 function modelId(ref: { providerId: string; modelId: string }): string {
@@ -1140,6 +1220,12 @@ function historyOutput(value: unknown): string | undefined {
   return chunks.length ? chunks.join("\n") : undefined;
 }
 
+/** A snapshot message's ZCode id, which is what a rewind targets. */
+function historyMessageId(message: unknown): string | undefined {
+  const info = (message as { info?: { messageId?: unknown } } | null)?.info;
+  return typeof info?.messageId === "string" && info.messageId ? info.messageId : undefined;
+}
+
 /** Convert the native ZCode snapshot returned by session/read into Paseo timeline rows. */
 export function zcodeHistoryTimelineItems(
   messages: unknown,
@@ -1228,7 +1314,15 @@ export function zcodeHistoryTimelineItems(
           : part.type === "image" ? "[图片]" : part.type === "file" ? "[文件]" : "")
         .filter(Boolean)
         .join("");
-      if (text) items.push({ type: "user_message", id: messageId, messageId, text });
+      // ZCode rewinds to before a message by its id, so a row that has one
+      // carries it as the revert token for Paseo's rewind entry point.
+      if (text) items.push({
+        type: "user_message",
+        id: messageId,
+        messageId,
+        text,
+        ...(typeof info?.messageId === "string" ? { revertToken: messageId } : {}),
+      });
       continue;
     }
     if (role !== "assistant") continue;
@@ -1335,8 +1429,9 @@ export function createZcodeProvider(): ProviderRegistration {
           if (!state.ready || state.closed || state.child) continue;
           state.ready = false;
           state.pendingClientMessageId = undefined;
+          failRevert(state, `zcode app-server 意外退出${spawnError}，回退未完成`);
           for (const [turnId, turn] of state.turns) {
-            if (!turn.started) continue;
+            if (!turn.started || turn.revert) continue;
             emit({
               type: "session.turn",
               sessionId: state.paseoSessionId,
@@ -1371,6 +1466,13 @@ export function createZcodeProvider(): ProviderRegistration {
       const sessions = new Map<string, SessionState>();
       // Paseo session id -> zcode session id for input handling.
       const zcodeIdFor = new Map<string, string>();
+      // Message ids removed by rewinds this connection saw, keyed by zcode
+      // session id. They stay out of a replay even when the session store
+      // that records the active branch cannot be read.
+      const rewoundMessages = new Map<string, Set<string>>();
+      // Restored-file reports of rewinds whose timeline Paseo rebuilds next,
+      // keyed by zcode session id; the replay would drop a row sent earlier.
+      const postReplayNotices = new Map<string, string>();
       let backgroundTurnSeq = 0;
       const permissions = new Map<string, PendingPermission>();
       // Permissions that are never answered must not accumulate forever; at
@@ -1989,6 +2091,71 @@ export function createZcodeProvider(): ProviderRegistration {
       });
 
       /**
+       * End the rewind Paseo asked for. With a turn id only that turn's end
+       * counts; without one the rewind fails where it stands (a timeout, the
+       * session or the app-server going away).
+       */
+      const settleRevert = (state: SessionState, turnId: string | undefined, outcome: RewindOutcome): void => {
+        if (turnId) state.turns.delete(turnId);
+        const pending = state.revert;
+        if (!pending || (turnId && pending.turnId !== turnId)) return;
+        state.revert = undefined;
+        clearTimeout(pending.timer);
+        pending.settle(outcome);
+      };
+
+      const failRevert = (state: SessionState | undefined, message: string): void => {
+        if (state?.revert) settleRevert(state, undefined, { failed: message });
+      };
+
+      /**
+       * Tell Paseo which ZCode message a submitted prompt became. Paseo folds
+       * the row into the prompt it already shows, and its rewind entry point
+       * needs the message id as the revert token.
+       */
+      const echoPromptMessageId = (state: SessionState, clientMessageId: string, payload: Record<string, unknown>): void => {
+        const messageId = typeof payload.messageId === "string" ? payload.messageId : "";
+        // The turn's input is the prompt as sent.
+        const text = typeof payload.input === "string" ? payload.input : "";
+        if (!messageId || !text || state.child) return;
+        emit({
+          type: "timeline.item",
+          sessionId: state.paseoSessionId,
+          item: { type: "user_message", id: messageId, messageId, clientMessageId, text, revertToken: messageId },
+        });
+      };
+
+      /** Messages a rewind removed stay out of every later replay of the session. */
+      const rememberRewoundMessages = (state: SessionState, payload: Record<string, unknown>): void => {
+        const removed = Array.isArray(payload.removedMessageIds)
+          ? payload.removedMessageIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+          : [];
+        if (!removed.length) return;
+        const removedIds = rewoundMessages.get(state.zcodeSessionId) ?? new Set<string>();
+        for (const id of removed) removedIds.add(id);
+        rewoundMessages.set(state.zcodeSessionId, removedIds);
+      };
+
+      /**
+       * The messages of the session's active branch, for a replay. ZCode keeps
+       * the messages a rewind removed and records the branch in its session
+       * store, which its stdio protocol does not expose. A store that cannot
+       * be read leaves the replay whole, minus the rewinds this connection saw.
+       */
+      const activeBranchHistory = async (zcodeSessionId: string, messages: unknown[]): Promise<unknown[]> => {
+        const revert = await readZcodeRevert(zcodeSessionId);
+        const excluded = rewoundMessages.get(zcodeSessionId);
+        if (!revert && !excluded?.size) return messages;
+        log("history branch selected", {
+          zcodeSessionId,
+          kept: revert?.keptMessageIDs?.length,
+          branchCutAfterMessageID: revert?.branchCutAfterMessageID,
+          excluded: excluded?.size ?? 0,
+        });
+        return selectActiveBranch(messages, revert, historyMessageId, excluded);
+      };
+
+      /**
        * Report a failed turn once. ZCode 4.0 emits `turn.failed` on the session
        * stream; older builds report the same failure as a computer-use
        * operation event, and either can arrive after the other has settled it.
@@ -1996,6 +2163,11 @@ export function createZcodeProvider(): ProviderRegistration {
       const failTurn = (state: SessionState, turnId: string | undefined, rawReason: string): void => {
         const turn = turnId ? state.turns.get(turnId) : undefined;
         const clientMessageId = state.pendingClientMessageId;
+        // A rewind that fails is reported to the rewind request, not the timeline.
+        if (turn?.revert) {
+          settleRevert(state, turnId, { failed: zcodeFailurePresentation({ message: rawReason }) || rawReason });
+          return;
+        }
         if (!turn && !clientMessageId) return;
         const reason = zcodeFailurePresentation({ message: rawReason }) || rawReason;
         if (turn) {
@@ -2120,22 +2292,40 @@ export function createZcodeProvider(): ProviderRegistration {
 
         switch (event.type) {
           case "turn.started": {
-            // The user message is already recorded by Paseo itself; emitting a
-            // duplicate user_message here would show the prompt twice.
-            if (event.turnId) {
-              turn!.started = true;
-              turn!.requestAnchorAt ??= event.timestamp;
-              turn!.firstAnchorAt ??= event.timestamp;
-              const clientMessageId = state.pendingClientMessageId;
-              // Behind the background turn a new ZCode turn does not open a
-              // second Paseo turn, so Paseo never dips to idle between the two.
-              if (state.backgroundTurnId) {
-                turn!.absorbed = true;
-              } else {
-                emit({ type: "session.turn", sessionId: state.paseoSessionId, turnId: event.turnId, state: "started" });
-              }
-              if (clientMessageId) bindPrompt(state, turn!, clientMessageId);
+            // Paseo records the prompt itself. What it lacks is the ZCode
+            // message the prompt became, echoed under the prompt's
+            // clientMessageId so Paseo folds the row into the one it shows.
+            if (!event.turnId) break;
+            const starting = turn!;
+            starting.started = true;
+            starting.requestAnchorAt ??= event.timestamp;
+            starting.firstAnchorAt ??= event.timestamp;
+            // The rewind Paseo asked for names itself in the turn's input. It
+            // changes the session, not the timeline: Paseo hears nothing of
+            // the turn, and the replay that follows rebuilds the timeline.
+            if (state.revert && !state.revert.turnId && payload.input === state.revert.command) {
+              starting.revert = true;
+              state.revert.turnId = event.turnId;
+              break;
             }
+            const clientMessageId = state.pendingClientMessageId;
+            // Behind the background turn a new ZCode turn does not open a
+            // second Paseo turn, so Paseo never dips to idle between the two.
+            if (state.backgroundTurnId) {
+              starting.absorbed = true;
+            } else {
+              emit({ type: "session.turn", sessionId: state.paseoSessionId, turnId: event.turnId, state: "started" });
+            }
+            if (clientMessageId) {
+              echoPromptMessageId(state, clientMessageId, payload);
+              bindPrompt(state, starting, clientMessageId);
+            }
+            break;
+          }
+          case "rewind.triggered": {
+            if (!turn?.revert) break;
+            state.revert?.triggered.push(payload);
+            rememberRewoundMessages(state, payload);
             break;
           }
           case "model.streaming": {
@@ -2355,6 +2545,14 @@ export function createZcodeProvider(): ProviderRegistration {
           }
           case "turn.completed": {
             if (!turn || !event.turnId) break;
+            // ZCode's own report of the rewind is all the rewind request waits for.
+            if (turn.revert) {
+              settleRevert(state, turn.turnId, {
+                response: typeof payload.response === "string" ? payload.response : "",
+                resultType: String(payload.resultType ?? "success"),
+              });
+              break;
+            }
             flushReasoning(state, turn);
             const response = typeof payload.response === "string" ? payload.response : turn.text;
             emitAssistantOnce(state, turn, response);
@@ -3373,6 +3571,7 @@ export function createZcodeProvider(): ProviderRegistration {
                   error: error instanceof Error ? error.message : String(error),
                 });
               }
+              historyMessages = await activeBranchHistory(zcodeSessionId, historyMessages ?? []);
               if (subsessionsNegotiated()) {
                 // Map Agent tool calls to their child sessions so replayed
                 // cards link to the subsessions attached below.
@@ -3428,6 +3627,13 @@ export function createZcodeProvider(): ProviderRegistration {
               // totals below still seed the context meter once after open.
               for (const item of zcodeHistoryTimelineItems(historyMessages, input.sessionId, childSessionIds)) {
                 emit({ type: "timeline.item", sessionId: input.sessionId, item });
+              }
+              // A rewind that also restored files reported that before Paseo
+              // replaced the timeline; say it again now that the row can stay.
+              const carriedNotice = postReplayNotices.get(zcodeSessionId);
+              if (carriedNotice) {
+                postReplayNotices.delete(zcodeSessionId);
+                emitCommandNotice(emit, state, carriedNotice);
               }
               void (async () => {
                 try {
@@ -3512,6 +3718,62 @@ export function createZcodeProvider(): ProviderRegistration {
               state.backgroundTurnSuspended = true;
               if (state.backgroundTurnId) closeBackgroundTurn(state, "canceled");
               scheduleBackgroundStop(state);
+            }
+            emit({ type: "request.completed", requestId: input.requestId });
+            return;
+          }
+          case "session.revert": {
+            const zcodeSessionId = zcodeIdFor.get(input.sessionId) ?? input.sessionId;
+            const state = sessions.get(zcodeSessionId);
+            if (!state?.ready) throw new Error("ZCode session is not ready; reopen it before rewinding");
+            const targetMessageId = typeof input.token === "string" ? input.token.trim() : "";
+            if (!targetMessageId) throw new Error("ZCode rewind target is missing its message ID");
+            if (state.revert) throw new Error("ZCode is already rewinding this session");
+            await refreshSession(state);
+            // ZCode has no rewind RPC: `/rewind` runs as a turn of its own and
+            // the send's reply only accepts it, so the turn's end settles it.
+            const command = `/rewind ${REVERT_ARGUMENT[input.scope]} ${targetMessageId}`;
+            const triggered: Record<string, unknown>[] = [];
+            const outcome = await new Promise<RewindOutcome>((resolve) => {
+              const pending: PendingRevert = {
+                command,
+                triggered,
+                settle: resolve,
+                timer: setTimeout(() => failRevert(state, "ZCode 回退超时：30 秒内未完成"), REVERT_TIMEOUT_MS),
+              };
+              pending.timer.unref?.();
+              state.revert = pending;
+              void client.requestOk("session/send", {
+                sessionId: zcodeSessionId,
+                content: command,
+                expectedRevision: state.revision,
+              }).catch((error) => {
+                failRevert(
+                  state,
+                  zcodeFailurePresentation(error as Error & { code?: number })
+                    || (error instanceof Error ? error.message : String(error)),
+                );
+              });
+            });
+            const result = "failed" in outcome
+              ? { ok: false as const, message: outcome.failed }
+              : rewindOutcome(input.scope, triggered, outcome.response, outcome.resultType);
+            if (!result.ok) {
+              log("rewind declined", { sessionId: input.sessionId, scope: input.scope, targetMessageId, message: result.message });
+              emit({ type: "request.failed", requestId: input.requestId, error: { message: result.message } });
+              return;
+            }
+            log("rewound", { sessionId: input.sessionId, scope: input.scope, targetMessageId });
+            if (input.scope === "files") {
+              emitCommandNotice(emit, state, result.response);
+            } else if (input.scope === "both") {
+              // Paseo replaces the timeline to drop the rewound messages, so
+              // the restored-file half of the report waits for that replay.
+              const restoredFiles = result.response
+                .split("\n")
+                .filter((line) => line.trim() && !line.startsWith("Rewind conversation") && !line.startsWith("Rewound conversation"))
+                .join("\n");
+              postReplayNotices.set(zcodeSessionId, restoredFiles || result.response);
             }
             emit({ type: "request.completed", requestId: input.requestId });
             return;
