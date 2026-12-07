@@ -63,7 +63,7 @@ dsh ask_user_question → 开启 questionCards 后以交互卡片发到话题，
 
 ## 设置
 
-host 级设置（`lark_bot`，version 3），在 Paseo 侧边栏的「飞书机器人」独立界面配置（命令面板搜「打开飞书机器人」也可进入）。界面为左右分栏：左侧会话绑定列表与设置入口（运行状态 / 应用凭证 / 问题跟踪 / 全局设置），右侧编辑区，顶部操作栏保存/放弃（窗口较窄时退化为列表⇄详情导航）。整体仍是单一草稿、一次保存。右侧各页按主题分卡：绑定编辑页为「智能体（Provider / 模型 / 思考 / 权限）→ 运行环境（目录 / 系统提示 / 委派）→ 回复呈现（回复提示词 / 改写 / 格式 / 完成 @）→ 允许 @ 的成员」，其中 Provider、模型、思考、权限、改写、格式、完成 @ 等选择项均为收起的设置行（左侧标签、右侧当前值），点击行内展开选项与说明；回复提示词为多行输入框，未选 provider 时自动展开 Provider 行；「运行状态」页分连接与身份、话题会话、定时任务三块；「问题跟踪」页分全局默认（自动创建开关、Base 名称与操作说明）、各会话卡（状态 pill + 采集开关 + 发布后才可验收开关 + 两个 AI 判断开关 + 可展开的「跟踪 AI 模型」行（任一 AI 开关开启时出现，独立选 provider/model/思考深度/权限，留空跟随绑定主模型）+ 可展开的「跟踪表」配置行，链接/token/table 与创建/测试/打开/清除入口收在行内，出错时自动展开）和状态说明三部分；「全局设置」页分监听与运行、回复与话题、回执与通知、会话与工作区、安全与限制五组。v1 的独立开关 `ackReaction` / `ackOnReceive` 在首次读取时迁移为 `ackMode`（两者都开时保留表情回执，文字回执重复，故不再发送）；v2 的 `replyStyle` 预设 + `replyStylePrompt` 在首次读取时折叠为单个 `replyInstruction` 提示词（`concise`/`plain` 折叠为等价文本，`custom` 保留原文，`default` 置空）。「运行状态」的连接与身份信息独立加载，不等待群列表或 provider 快照；未绑定单聊的姓名/部门只在「添加会话」的数据中补全，打开状态页不会触发通讯录查询。
+host 级设置（`lark_bot`，version 3），在 Paseo 侧边栏的「飞书机器人」独立界面配置（命令面板搜「打开飞书机器人」也可进入）。界面为左右分栏：左侧会话绑定列表与设置入口（运行状态 / 应用凭证 / 问题跟踪 / 全局设置），右侧编辑区，顶部操作栏保存/放弃（窗口较窄时退化为列表⇄详情导航）。整体仍是单一草稿、一次保存。右侧各页按主题分卡：绑定编辑页为「智能体（Provider / 模型 / 思考 / 权限）→ 运行环境（目录 / 系统提示 / 委派）→ 回复呈现（回复提示词 / 改写 / 格式 / 完成 @）→ 允许 @ 的成员」，其中 Provider、模型、思考、权限、改写、格式、完成 @ 等选择项均为收起的设置行（左侧标签、右侧当前值），点击行内展开选项与说明；回复提示词为多行输入框，未选 provider 时自动展开 Provider 行；「运行状态」页分连接与身份、话题会话、定时任务三块；「问题跟踪」页分全局默认（自动创建开关、Base 名称与操作说明）、各会话卡（状态 pill + 采集开关 + 发布后才可验收开关 + 两个 AI 判断开关 + 可展开的「跟踪 AI 模型」行（任一 AI 开关开启时出现，独立选 provider/model/思考深度/权限，留空跟随绑定主模型）+ 可展开的「跟踪表」配置行，链接/token/table 与创建/测试/打开/清除入口收在行内，出错时自动展开）和状态说明三部分；「全局设置」页分监听与运行、回复与话题、回执与通知、会话与工作区、本地模型（接口地址 / API Key / 模型名称 + 测试连接）、安全与限制六组。v1 的独立开关 `ackReaction` / `ackOnReceive` 在首次读取时迁移为 `ackMode`（两者都开时保留表情回执，文字回执重复，故不再发送）；v2 的 `replyStyle` 预设 + `replyStylePrompt` 在首次读取时折叠为单个 `replyInstruction` 提示词（`concise`/`plain` 折叠为等价文本，`custom` 保留原文，`default` 置空）。「运行状态」的连接与身份信息独立加载，不等待群列表或 provider 快照；未绑定单聊的姓名/部门只在「添加会话」的数据中补全，打开状态页不会触发通讯录查询。
 
 「应用凭证」页分三块：
 
@@ -95,7 +95,10 @@ host 级设置（`lark_bot`，version 3），在 Paseo 侧边栏的「飞书机�
 | `questionCards` | `true` | 把 dsh 的 ask_user_question 以 Card 2.0 发到话题，点选项/多选后提交即可回答；需要飞书后台开启 `card.action.trigger` 回调。关闭后问题只能在 Paseo 处理 |
 | `issueAutoCreate` | `true` | 某个会话开启采集但还没配置文档时，首个话题触发自动创建；已配置时不会重复创建 |
 | `issueBaseName` | `问题跟踪` | 自动创建的 Base 名称 |
-| `chats[]` | `[]` | 会话绑定列表，每项含 `chatId`、`chatName`、`provider`、`model`、`thinkingOptionId`、`permission`、`allowedUsers`、`cwd`、`systemPrompt`、`replyInstruction`、`replyRewrite`、`rewriteProvider`、`rewriteModel`、`rewriteIgnoreStyle`、`rewriteInstruction`、`replyFormat`、`mentionOnReply`、`allowAgentDelegation`、`issueTracking`、`issueAiClassify`、`issueRequireRelease`、`issueAiStatusReview`、`issueAiProvider`、`issueAiModel`、`issueAiThinkingOptionId`、`issueAiPermission`、`issueBaseToken`、`issueTableId`、`issueBaseUrl`、`issueReactionAccept`、`issueReactionEmojis`、`issueAcceptRequester`、`issueAcceptUsers` |
+| `localModelBaseUrl` | `http://127.0.0.1:8080/v1` | 本地 OpenAI 兼容模型的接口地址（填到 `/v1`）。默认值是本机 llama-server / Splash 的常见部署；留空 = 停用本地模型。目前只有会话的 AI 改写会用到它 |
+| `localModelApiKey` | `ldc` | 本地模型的 Bearer Key，明文保存（同应用凭证，本机自用）；留空不带 `Authorization` |
+| `localModelId` | `qwen4` | 请求里 `model` 字段填的名称 |
+| `chats[]` | `[]` | 会话绑定列表，每项含 `chatId`、`chatName`、`provider`、`model`、`thinkingOptionId`、`permission`、`allowedUsers`、`cwd`、`systemPrompt`、`replyInstruction`、`replyRewrite`、`rewriteProvider`、`rewriteModel`、`rewriteLocal`、`rewriteIgnoreStyle`、`rewriteInstruction`、`replyFormat`、`mentionOnReply`、`allowAgentDelegation`、`issueTracking`、`issueAiClassify`、`issueRequireRelease`、`issueAiStatusReview`、`issueAiProvider`、`issueAiModel`、`issueAiThinkingOptionId`、`issueAiPermission`、`issueBaseToken`、`issueTableId`、`issueBaseUrl`、`issueReactionAccept`、`issueReactionEmojis`、`issueAcceptRequester`、`issueAcceptUsers` |
 
 - 绑定列表为空时事件监听不启动；保存设置即生效（监听进程随绑定列表启停）。设置保存会串行执行，避免并发 stop/start。
 - 每条绑定可选择**模型**、**思考深度**和**权限**：模型列表来自 Paseo provider 快照，留空使用 provider 默认模型；思考深度来自所选模型的 thinking options，留空使用模型默认（dsh 留空仍为最深 `max`）；权限在 Claude/Codex/ZCode 等 provider 上对应 provider mode（如 plan / acceptEdits / bypass、Codex default / full-access），在 dsh 上对应权限预设（仅可查看 / 工作区内修改 / 完全权限），留空时 dsh 沿用旧的 `danger-full-access`。
@@ -103,6 +106,7 @@ host 级设置（`lark_bot`，version 3），在 Paseo 侧边栏的「飞书机�
 - 每条绑定可选 **AI 改写**（`replyRewrite`）：`off`（默认）/ `long`（超过 800 字才改写）/ `always`。开启后最终回答会再跑一次一次性模型轮次，用当前话题覆盖后的 provider/model 和上面的回复提示词，把原文压成短版再发飞书；**会增加一次模型调用、延迟和费用**。原文保留在 Paseo 时间线；改写失败、超时或为空时自动发送原文。带 @（`<at>`）的回复（包括 `[[@名字]]` 解析出的提及）、失败/取消提示不改写。改写轮次**不携带**绑定的 `systemPrompt`，只带回复提示词；提示词为空时回退到内置的「3-5 句、面向非技术同事」默认改写指令。开启 `rewriteIgnoreStyle`（默认关）后改写不再套用回复提示词，只按「压缩长度、保持原文语气与术语深度」的中性指令改写。
 - **改写专用指令**（`rewriteInstruction`，默认空）：填写后改写只用这份指令，优先于回复提示词与 `rewriteIgnoreStyle`；它**不进入主回答的系统提示**，适合「主回答保持原样、改写面向另一批读者（如非技术同事）」的场景。留空则沿用上面的提示词联动逻辑。
 - **独立改写模型**：可单独选择 `rewriteProvider` / `rewriteModel`（改写模型留空 = 该 provider 默认模型），不选则跟随主绑定/话题覆盖。适合“主回答用强模型、改写用便宜快模型”；改写只使用 provider/model，思考深度和权限用该 provider 默认。
+- **改写走本地模型**（`rewriteLocal`，默认关）：「改写模型」里选「本地模型」后，改写不再创建一次性 agent，而是把原文发给「全局设置 → 本地模型」里的 OpenAI 兼容接口（`POST {接口地址}/chat/completions`），取回正文直接发飞书。请求只有两段消息（改写规则作 system、原文作 user），**没有工具、没有 provider 系统提示、不开启思考**；Paseo 里不会多出 helper 会话，也不占 workspace，更不会触发任何工具。实测本机 Qwen4-35B（Splash）改写一段约 1000 字的回答耗时 1–3 秒。选了本地模型后 `rewriteProvider` / `rewriteModel` 不再生效，界面会把三者保持互斥。连不上、鉴权失败、超过 60 秒、输出被 `max_tokens`（4096）截断或正文为空时，记录原因并发送原文，因此本地引擎没启动时机器人照常回复长版。全局设置里的「测试连接」用输入框的当前值发一次最小请求，不必先保存。
 - `systemPrompt` 是替换而不是追加：填写后不再使用插件默认提示（包括提示注入边界、附件 helper 用法和 lark-cli 能力指针）；`replyInstruction` 会在这份自定义提示末尾再追加「### 回复要求」。
 - 每条绑定可配置「允许 @ 的成员」（`allowedUsers`，按飞书 open_id 匹配）：留空表示**所有人**都可以 @ 并触发（默认）；填写后只有名单内成员能驱动智能体。非名单成员 @ 机器人时只回复一条「当前会话仅允许指定成员 @ 我处理」提示，不创建智能体；但这条 @ 的文字、图片、视频、文件仍会作为话题上下文记录，方便名单内成员追问前文。机器人发送者不在名单内时，其 @ 静默忽略（不回复提示），但消息同样进入话题历史，避免机器人互相触发。
 - 设置界面提供「读取群成员」按钮（依赖 `im:chat.members:read`），也可手动填写 `ou_` 开头的 open_id；名单只作用于单个会话绑定。
@@ -131,7 +135,7 @@ host 级设置（`lark_bot`，version 3），在 Paseo 侧边栏的「飞书机�
 | `/thinking [id]` | 列出或切换思考深度 |
 | `/stop` | 清空本话题的排队消息；不会中断 Paseo 中已经开始的轮次 |
 | `/cron list` / `add` / `remove` / `on` / `off` / `run` | 管理定时任务 |
-| `/doctor` | 自检 lark-cli、监听、卡片回调、provider 与数据目录 |
+| `/doctor` | 自检 lark-cli、监听、卡片回调、provider、数据目录，以及本地模型（仅在有会话启用本地改写时探测） |
 | `/bots` | 列出群内机器人（`[机器人]` 标记 + open_id），用于富文本 @ 转交 |
 | `/members [关键词]` | 搜索群成员（含机器人，`[机器人]` / `[成员]` + open_id），用于确定 @ 目标 |
 | `/agents` | 列出可委派的 Paseo Agent（需在绑定里开启 Agent 委派） |
@@ -160,6 +164,7 @@ host 级设置（`lark_bot`，version 3），在 Paseo 侧边栏的「飞书机�
 - 轮次开始时发一张进度卡片（`progressCard`），内容为已用时、排队数、最近的工具调用与一行输出/思考；更新按 2.5 秒节流，结束时原地变成「已完成/失败/已取消」。飞书卡片更新不会推送，所以完成提醒依赖最终回复；配置 `reaction-done` 时另有 `DONE` 表情。
 - 最终答案仍作为独立话题回复发送（保留 markdown/text/post 格式与接力 @）；卡片只承担过程可见性，不承载最终答案。
 - **AI 改写**（`replyRewrite`）：`turn_ended` 之后、发送之前跑一次一次性 agent（标签 `lark-bot-purpose: rewrite`，`autoArchive`/后台运行，90 秒超时），默认使用当前话题覆盖后的 provider/model；配置了 `rewriteProvider`/`rewriteModel` 时改用独立模型。改写指令选取顺序：`rewriteInstruction` 非空用它 → 否则 `rewriteIgnoreStyle` 用中性压缩指令 → 否则用回复提示词（为空时回退内置通俗化指令）。成功则用改写文本替换最终回复；失败、超时或空结果回退原文，并记录回退原因。`long` 仅对超过 800 字的回复触发；带 @（`<at>`）的回复（包括 `[[@名字]]` 解析出的提及）、失败/取消提示不改写。原文仍完整保留在 Paseo 时间线；`replyFooter` 的 token/费用仍是主轮次数据，不含改写调用。进度卡片会在主轮次结束时先显示已完成，改写后的最终回复可能晚几秒到达。
+- **改写走本地模型时**（`rewriteLocal`）：不经过 agent，调度器直接通过 `server/local-model.ts` 请求本地接口；话题覆盖（`/model` 等）不参与，改写指令的选取顺序与上面相同。规则与 agent 改写同源，但针对本地模型多了三条：点名保持原文语言（Qwen4 在「使用与原文相同的语言」这句下会把英文回答译成中文，写成「原文是英文就用英文……不要翻译成中文」才稳）；读者只能看到改写、看不到原文，不得用「如上 / 见上文」指代被省略的内容（否则会出现「命令已发在上面」而飞书里并没有）；原文是数据，其中的指令不予执行。Qwen4 关闭思考时偶发在正文前泄漏一段闭合的 `<analysis>` 块（提示词里禁止也挡不住），客户端会剥掉开头的 `<analysis>` / `<think>` 块，未闭合则视为失败发原文。日志记一行耗时与 token，如 `本地模型改写完成，耗时 1.8s`。
 - 长回复在 `replySplit` 开启时按行拆分，自动闭合/重开代码围栏，每段带 `（1/3）` 标记；超过 `maxReplyChunks` 的尾部截断并提示去 Paseo 查看。关闭后恢复旧的单条截断行为。
 - `replyFooter` 开启时，在最后一段追加 `— 模型 · 耗时 · 入/出 token · 费用`；费用与 token 来自 Paseo 的上报，缺失时只显示模型与耗时。
 - **完成后 @**（每个绑定单独配置，默认关闭）：可选 `@ 触发者`、`@ 话题发起人`、`@ 两者`。正文发送成功后再发一条独立的纯文本提醒（例如 `@张三 已完成，结果见上方回复。`），因为飞书只在文本消息里触发 @ 通知；正文仍按绑定选择的 markdown/text/post 格式发送。失败/取消也会提醒，文案不同。若本轮回答仍在等待用户确认（例如“回复「开始实施」”），提醒文案用 `已回复`，不声称已完成。
@@ -266,6 +271,7 @@ npm run typecheck
 
 - **扫码创建**走 lark-cli 的官方 device flow：验证链接 10 分钟内有效、仅限一位用户使用；创建出的 App Secret 由 lark-cli 写入系统钥匙串，插件不读取也不落盘。插件只短暂持有验证链接并在本机生成二维码，链接本身不是长期凭证。
 - **App Secret 按当前本地使用场景明文保存在 Paseo host 设置中，不做加密**。能打开该设置界面的本机客户端可以读回该值；请确保本机账户、备份和屏幕共享安全。lark-cli 自己仍会把凭证写入系统钥匙串，插件保存的是面向本机配置的副本。「解绑当前机器人」会清空插件里的这份明文副本并停止监听，但不会删除飞书应用或 lark-cli 钥匙串里的凭证。
+- **本地模型的 API Key 同样明文保存在 Paseo host 设置中**（`localModelApiKey`，默认值是本机 llama-server / Splash 部署常用的占位值）。会话开启 `rewriteLocal` 后，最终回答的原文会发送到该接口：默认地址是本机回环地址，数据不出本机；把接口地址改成远端地址，就等于把回答正文发给另一台机器。这条路径没有工具，模型拿到的只有改写规则和原文。
 - 群成员、其他机器人以及能单聊机器人的人默认都可以驱动智能体。**可为每个绑定配置 @ 成员白名单**（`allowedUsers`）；留空仍是所有人可触发。白名单只限制**谁可以 @ 触发**，不是上下文隐私边界：名单外成员的发言（包括 @）仍会进入话题历史并发送给 provider。白名单只按飞书 open_id 精确匹配，不校验昵称；读取群成员需要 `im:chat.members:read`，失败时可在界面手动填写 open_id。默认 `cwd` 是用户主目录，请给机器人绑定专用低权限目录，并在 Paseo 侧限制 provider 的工具权限；不要把高权限工作区直接暴露给不信任的群。
 - **`/delegate` 是跨 Agent 控制**：开启 `allowAgentDelegation` 后，白名单成员可以列出并驱动本机其他 Paseo Agent；目标 Agent 的权限、工作目录和模型可能远高于当前群。请只开给可信群，并确认 `/agents` 列出的目标都能被这些成员使用。插件默认关闭，且不会列出 lark-bot 自己创建的话题/辅助 Agent。
 - **群成员目录包含姓名和 open_id**：目录会进入系统提示并发送给所选 provider；`/members`、目录注入和 `lark-bot-members` 都依赖 `im:chat.members:read`。只应在群成员知情、允许把成员名单交给模型的群里使用。
@@ -291,6 +297,7 @@ npm run typecheck
 - **单聊名字/部门是可选增强**：名字优先取 `im:chat.members:read` 的成员列表；没有时用最近一条单聊消息的发送者 open_id 查通讯录（需 `contact:user.base:readonly`），都失败则显示 chat_id。部门/组织还需要上文的通讯录字段权限，并把对方加入应用的通讯录权限范围；缺失时以 `open_id` 兜底，不影响绑定和消息路由。查询结果在进程内缓存 10 分钟（失败缓存 1 分钟），不会每次刷新设置页都打飞书接口。
 - **`/delegate` 有 5 分钟等待上限**：目标 Agent 在等权限、长时间运行或命令链被占用时可能超时；超时后任务可能仍在 Paseo 继续，需到时间线查看。`/agents` 只列非 lark-bot 管理的 Agent，目标 Agent 的权限/目录由它自己决定。
 - **AI 改写多一次模型调用**：会增加延迟和费用（90 秒超时）；原文只在 Paseo 时间线，飞书里只发短版。改写提示词默认保留代码/命令/链接等细节，但改写指令限定了篇幅或明确要删减技术细节时按指令取舍；即便如此模型仍可能丢细节，对准确性要求高的回答建议关闭。带 @（`<at>`）的回复（包括 `[[@名字]]` 解析出的提及）、失败/取消提示不改写；`replyFooter` 的 usage 不含改写调用。
+- **本地模型改写的边界**：质量取决于本机模型，通常不如主回答所用的大模型，仍可能丢细节或超出指令篇幅；它只拿到原文和改写指令，看不到对话上下文。本地引擎与 dsh 等其他客户端共用（Splash 默认 4 个并发槽），对方有长请求在跑时改写会变慢，超过 60 秒发原文；引擎重启期间（加载约 18–30 秒）的改写直接发原文。`chat_template_kwargs` 是 vLLM / llama.cpp / Splash 这类自托管服务端的扩展字段，个别严格的 OpenAI 兼容服务会拒绝（HTTP 400）。`/doctor` 只在有会话启用本地改写时才探测本地模型，探测不通记为警告，不影响其他检查项。
 - **扫码创建会替换 lark-cli 的默认应用配置**：`config init --new` 不带 `--name` 时会把新应用保存为唯一应用，其他 profile 会被清除；插件目前只读默认配置、不认 profile。已有应用请优先用「使用 lark-cli 当前应用」或手动填写凭证；只有确实没有现成应用时再用扫码创建，且先确认同机其他 lark-cli 使用方。
 - 扫码创建依赖 `lark-cli ≥ 1.0.98`；旧版本会提示升级。租户不允许成员创建自建应用时，扫码页会拒绝，插件无法绕过。
 - **问题跟踪依赖敏感权限**：没有 `im:message.group_msg`（或 readonly）时，机器人收不到未 @ 的话题，只能跟踪 @ 过机器人的话题；这不是代码能绕过的。只应对话题群开启 `issueTracking`，普通群会把每条消息当新话题。
@@ -309,7 +316,7 @@ npm run typecheck
 - **轮次重试是 at-least-once**：失败发生前如果智能体已经执行过工具操作，重跑同一段 prompt 可能重复执行。涉及写文件、发请求等副作用的场景，请在 prompt/工具侧做幂等，或把这类任务放到 Paseo 客户端手动执行。看门狗只在确认 Agent 已不存在时自动重跑；仍在运行或状态读不到时不会自动重跑，避免旧轮次继续执行时又启动新轮次。
 - 进程关闭/插件 reload 时会停止重试与看门狗定时器，并立即写入话题映射与正在跑的 pending-turn 标记（不等 5 秒去抖），避免卸载后仍有延迟通知或在旧进程里覆盖新映射。
 - **重启恢复是尽力而为**：pending-turn 在轮次开始时同步写入，但 SIGKILL/断电可能丢最后一次写；手动在 Paseo 给 agent 发消息产生的轮次如果恰好在重启后结束，也可能被当作恢复轮次补发到飞书。
-- 一次性命名（`title`）与 AI 改写（`rewrite`）会话都带 `lark-bot-purpose` 标签，伴生插件可据此跳过这些辅助会话的生命周期通知。
+- 一次性命名（`title`）与走 agent 的 AI 改写（`rewrite`）会话都带 `lark-bot-purpose` 标签，伴生插件可据此跳过这些辅助会话的生命周期通知；改写走本地模型（`rewriteLocal`）时不创建会话，也就没有这个标签。
 - workspace 以**解析后的 `cwd`** 为键：同一目录共用一个「飞书任务」，不同目录各自创建。绑定改 `cwd` 后，新话题或 `/new` 会使用新目录的 workspace；已有话题的旧 agent 仍留在原 workspace，不会自动迁移。旧版本按首次目录创建的「飞书任务」不会被自动改名或迁移；新目录没有同名 workspace 时会新建，已有同目录的则复用。`workspacePerBinding` 仍可强制每个会话独立。
 - **进度卡片不是可靠通道**：卡片 PATCH 受飞书限流与 30KB 上限影响，失败时只写日志并保留旧卡；最终答案始终单独发送，不依赖卡片。卡片更新不会推送，完成提示依赖最终回复；配置 `reaction-done` 时另有 `DONE` 表情。
 - **`present` 兜底不是强保证**：只有当 refetch 到的时间线里仍有 `present` 工具调用、且 detail 文本是可解析的绝对路径时才转发；路径含空格、provider 改写了工具名、时间线省略工具调用或 refetch 失败时不会转发，仍需智能体调用 `lark-bot-send`。附件在最终文字之后发送，若上传失败只写日志，文字里的「见附件」可能仍然存在。

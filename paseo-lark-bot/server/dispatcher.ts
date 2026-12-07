@@ -96,15 +96,20 @@ import {
 import { createHelperAgent, ensureWorkspace, workspaceTitleFor } from "./workspace.ts";
 import {
   DEFAULT_BOT_VALUES,
-  DEFAULT_REWRITE_INSTRUCTION,
-  NEUTRAL_REWRITE_INSTRUCTION,
   REPLY_REWRITE_LONG_CHARS,
   type BotValues,
   type ChatBinding,
   type IssueAction,
   type ReplyFormat,
 } from "../shared/settings.ts";
-import { rewriteReplyWithModel, type RewriteReplyOptions } from "./rewrite.ts";
+import { localModelConfig } from "./local-model.ts";
+import {
+  rewriteInstructionFor,
+  rewriteReplyWithLocalModel,
+  rewriteReplyWithModel,
+  type LocalRewriteOptions,
+  type RewriteReplyOptions,
+} from "./rewrite.ts";
 import { splitReply } from "./split.ts";
 import { SlidingWindowLimiter, formatRetryAfter } from "./rate-limit.ts";
 import { parseCommand, runCommand } from "./commands.ts";
@@ -214,6 +219,8 @@ export interface DispatcherOptions {
   }) => Promise<string | null>;
   /** Injectable one-shot rewriter for tests; defaults to rewriteReplyWithModel. */
   rewriteReply?: (options: RewriteReplyOptions) => Promise<string | null>;
+  /** Injectable local-model rewriter for tests; defaults to rewriteReplyWithLocalModel. */
+  rewriteReplyLocal?: (options: LocalRewriteOptions) => Promise<string | null>;
   /** Injectable interactive-card sender for tests. */
   replyCard?: (options: {
     cliPath: string;
@@ -427,6 +434,7 @@ export function createDispatcher(options: DispatcherOptions) {
   const readOpenId = options.readOpenId || readBotOpenId;
   const reply = options.reply || replyMessage;
   const rewrite = options.rewriteReply || rewriteReplyWithModel;
+  const rewriteLocal = options.rewriteReplyLocal || rewriteReplyWithLocalModel;
   const sendCard = options.replyCard || replyCard;
   const readThreadRootDetail = options.readThreadRootDetail || readMessageDetail;
   const readRaw = options.readRaw || readRawContent;
@@ -3517,34 +3525,44 @@ export function createDispatcher(options: DispatcherOptions) {
     }
     if (guestTopic) body = stripMentionTags(body);
     if (binding && meta && !guestTopic && shouldRewriteReply(binding, body, meta.outcome)) {
-      const overrides = meta.topicKey ? sessions.overridesFor(meta.topicKey) : {};
-      const rewriteProvider = binding.rewriteProvider.trim();
-      const provider = rewriteProvider || overrides.provider || binding.provider;
-      const model = rewriteProvider ? binding.rewriteModel.trim() : (overrides.model ?? binding.model);
-      const cwd = resolveCwd(overrides.cwd ?? binding.cwd);
+      const instruction = rewriteInstructionFor(binding);
       try {
-        const resolvedProvider = options.resolveProvider
-          ? await options.resolveProvider(provider, model)
-          : provider;
-        const workspace =
-          (meta.topicKey ? sessions.workspaceForTopic(meta.topicKey) : null) ??
-          (await helperWorkspace(chatId, binding.chatName, cwd, "回复改写"));
-        const rewritten = await rewrite({
-          paseo: options.paseo,
-          workspace,
-          provider: resolvedProvider,
-          cwd,
-          chatId,
-          topicKey: meta.topicKey ?? topicKey ?? "",
-          text: body,
-          instruction: binding.rewriteInstruction.trim()
-            ? binding.rewriteInstruction
-            : binding.rewriteIgnoreStyle
-              ? NEUTRAL_REWRITE_INSTRUCTION
-              : binding.replyInstruction.trim() || DEFAULT_REWRITE_INSTRUCTION,
-          log,
-        });
-        if (rewritten) body = rewritten;
+        if (binding.rewriteLocal) {
+          // One plain request to the local endpoint: no agent to resolve a
+          // provider or workspace for, so the topic overrides do not apply.
+          const rewritten = await rewriteLocal({
+            config: localModelConfig(values),
+            text: body,
+            instruction,
+            log,
+          });
+          // Whitespace is no rewrite: sending it would post an empty reply.
+          if (rewritten?.trim()) body = rewritten;
+        } else {
+          const overrides = meta.topicKey ? sessions.overridesFor(meta.topicKey) : {};
+          const rewriteProvider = binding.rewriteProvider.trim();
+          const provider = rewriteProvider || overrides.provider || binding.provider;
+          const model = rewriteProvider ? binding.rewriteModel.trim() : (overrides.model ?? binding.model);
+          const cwd = resolveCwd(overrides.cwd ?? binding.cwd);
+          const resolvedProvider = options.resolveProvider
+            ? await options.resolveProvider(provider, model)
+            : provider;
+          const workspace =
+            (meta.topicKey ? sessions.workspaceForTopic(meta.topicKey) : null) ??
+            (await helperWorkspace(chatId, binding.chatName, cwd, "回复改写"));
+          const rewritten = await rewrite({
+            paseo: options.paseo,
+            workspace,
+            provider: resolvedProvider,
+            cwd,
+            chatId,
+            topicKey: meta.topicKey ?? topicKey ?? "",
+            text: body,
+            instruction,
+            log,
+          });
+          if (rewritten) body = rewritten;
+        }
       } catch (error) {
         log("改写回复失败，发送原文", error instanceof Error ? error.message : String(error));
       }

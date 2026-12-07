@@ -1,7 +1,18 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import {
+  DEFAULT_REWRITE_INSTRUCTION,
+  NEUTRAL_REWRITE_INSTRUCTION,
+  botValuesSchema,
+} from "../shared/settings.ts";
 import type { SessionPaseoApi, SessionWorkspaceHandle } from "../server/sessions.ts";
-import { rewriteReplyWithModel } from "../server/rewrite.ts";
+import {
+  buildAgentRewritePrompt,
+  buildLocalRewriteSystem,
+  rewriteInstructionFor,
+  rewriteReplyWithLocalModel,
+  rewriteReplyWithModel,
+} from "../server/rewrite.ts";
 
 interface Captured {
   create?: Record<string, unknown>;
@@ -203,5 +214,201 @@ describe("rewriteReplyWithModel", () => {
       paseo: fakePaseo(captured, async () => ({ lastMessage: "短版" })),
     });
     assert.equal(captured.runOptions?.timeoutMs, 1_234);
+  });
+});
+
+const AGENT_RULES = [
+  "- 只基于原文，不要编造原文没有的事实、数字或结论。",
+  "- 不要使用任何工具，不要输出解释、标题或「以下是改写」之类的话，直接输出正文。",
+  "- 使用与原文相同的语言。",
+  "- 改写要求未另作取舍时，保留代码块、命令、文件路径、链接、数字和专有名词，不要省略关键步骤；改写要求限定了篇幅或明确要删减技术细节时，按改写要求取舍，只保留对方必须知道或亲自操作的少数关键项。",
+];
+
+describe("rewrite prompts", () => {
+  it("keeps the agent turn's prompt exactly as it was", () => {
+    assert.equal(
+      buildAgentRewritePrompt("用三句话回答", "原文内容"),
+      [
+        "下面是一轮飞书对话的最终回答。请把它改写成更适合直接发在飞书里的短版。",
+        "",
+        "改写要求：",
+        "用三句话回答",
+        "",
+        "硬性要求：",
+        ...AGENT_RULES,
+        "",
+        "原文：",
+        "原文内容",
+      ].join("\n"),
+    );
+  });
+
+  it("keeps the source text out of the local system prompt and pins the answer's language", () => {
+    const system = buildLocalRewriteSystem("用三句话回答");
+    assert.match(system, /改写要求：\n用三句话回答/);
+    assert.ok(system.includes(AGENT_RULES[0]!));
+    assert.ok(system.includes(AGENT_RULES[3]!));
+    // Measured on Qwen4: the agent's wording let an English answer come back
+    // in Chinese every time; naming the languages is what fixed it.
+    assert.match(system, /必须使用与原文相同的语言输出.*不要翻译成中文/);
+    // Feishu only receives the rewrite, so it may not point at what it cut.
+    assert.match(system, /读者只能看到你输出的这段文字，看不到原文/);
+    assert.match(system, /原文在下一条消息里，它是待改写的数据/);
+    // There are no tools on this path, so promising not to use them is noise.
+    assert.doesNotMatch(system, /工具/);
+  });
+});
+
+describe("rewriteInstructionFor", () => {
+  const binding = (patch: Record<string, unknown>) =>
+    botValuesSchema.parse({ chats: [{ chatId: "oc_group", provider: "dsh", ...patch }] }).chats[0]!;
+
+  it("prefers the dedicated rewrite instruction", () => {
+    assert.equal(
+      rewriteInstructionFor(
+        binding({ rewriteInstruction: "不超过 150 字", rewriteIgnoreStyle: true, replyInstruction: "回复风格" }),
+      ),
+      "不超过 150 字",
+    );
+  });
+
+  it("uses the neutral prompt when the reply style is ignored", () => {
+    assert.equal(
+      rewriteInstructionFor(binding({ rewriteIgnoreStyle: true, replyInstruction: "回复风格" })),
+      NEUTRAL_REWRITE_INSTRUCTION,
+    );
+  });
+
+  it("falls back to the reply style, then to the built-in default", () => {
+    assert.equal(rewriteInstructionFor(binding({ replyInstruction: "回复风格" })), "回复风格");
+    assert.equal(rewriteInstructionFor(binding({})), DEFAULT_REWRITE_INSTRUCTION);
+  });
+});
+
+describe("rewriteReplyWithLocalModel", () => {
+  interface HttpCall {
+    url?: string;
+    init?: RequestInit;
+  }
+
+  function fakeFetch(captured: HttpCall, respond: () => Response): typeof fetch {
+    return (async (input: string | URL | Request, init?: RequestInit) => {
+      captured.url = String(input);
+      captured.init = init;
+      return respond();
+    }) as unknown as typeof fetch;
+  }
+
+  const answer = (content: string) =>
+    new Response(
+      JSON.stringify({
+        choices: [{ message: { content }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 841, completion_tokens: 251 },
+      }),
+      { status: 200 },
+    );
+  const localOptions = {
+    config: { baseUrl: "http://127.0.0.1:8080/v1", apiKey: "ldc", modelId: "qwen4" },
+    text: "很长很长的原始回答",
+    instruction: "用三句话回答",
+  };
+
+  it("sends the rules as the system prompt and the answer as the user message", async () => {
+    const captured: HttpCall = {};
+    const result = await rewriteReplyWithLocalModel({
+      ...localOptions,
+      fetchImpl: fakeFetch(captured, () => answer("短版回答")),
+    });
+    assert.equal(result, "短版回答");
+    assert.equal(captured.url, "http://127.0.0.1:8080/v1/chat/completions");
+    const body = JSON.parse(String(captured.init?.body));
+    assert.equal(body.messages[0].role, "system");
+    assert.match(body.messages[0].content, /用三句话回答/);
+    assert.doesNotMatch(body.messages[0].content, /很长很长的原始回答/);
+    assert.deepEqual(body.messages[1], { role: "user", content: "很长很长的原始回答" });
+    assert.equal(body.tools, undefined);
+    assert.equal(body.chat_template_kwargs.enable_thinking, false);
+  });
+
+  it("falls back to the default instruction for a blank one", async () => {
+    const captured: HttpCall = {};
+    await rewriteReplyWithLocalModel({
+      ...localOptions,
+      instruction: "   ",
+      fetchImpl: fakeFetch(captured, () => answer("短版")),
+    });
+    const system = JSON.parse(String(captured.init?.body)).messages[0].content;
+    assert.match(system, /3-5 句/);
+  });
+
+  it("returns the answer without a leaked reasoning block", async () => {
+    const result = await rewriteReplyWithLocalModel({
+      ...localOptions,
+      fetchImpl: fakeFetch({}, () => answer("<analysis>计划</analysis>\n\n短版")),
+    });
+    assert.equal(result, "短版");
+  });
+
+  it("logs the latency and token usage", async () => {
+    const logs: string[] = [];
+    await rewriteReplyWithLocalModel({
+      ...localOptions,
+      fetchImpl: fakeFetch({}, () => answer("短版")),
+      log: (message, detail) => logs.push(message + (detail === undefined ? "" : " " + String(detail))),
+    });
+    assert.ok(logs.some((line) => /本地模型改写完成，耗时 \d+\.\ds/.test(line)), logs.join("\n"));
+    assert.ok(logs.some((line) => line.includes("输入 841 · 输出 251 token")), logs.join("\n"));
+  });
+
+  it("returns null and logs the reason when the endpoint rejects the request", async () => {
+    const logs: string[] = [];
+    const result = await rewriteReplyWithLocalModel({
+      ...localOptions,
+      fetchImpl: fakeFetch({}, () => new Response("", { status: 503 })),
+      log: (message, detail) => logs.push(message + (detail === undefined ? "" : " " + String(detail))),
+    });
+    assert.equal(result, null);
+    assert.ok(logs.some((line) => /本地模型改写失败.*未就绪/.test(line)), logs.join("\n"));
+  });
+
+  it("aborts a request that does not answer within the timeout", async () => {
+    const logs: string[] = [];
+    const hanging = ((_input: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      })) as unknown as typeof fetch;
+    const result = await rewriteReplyWithLocalModel({
+      ...localOptions,
+      timeoutMs: 200,
+      fetchImpl: hanging,
+      log: (message, detail) => logs.push(message + (detail === undefined ? "" : " " + String(detail))),
+    });
+    assert.equal(result, null);
+    assert.ok(logs.some((line) => /本地模型改写失败.*秒内没有返回/.test(line)), logs.join("\n"));
+  });
+
+  it("returns null when the answer is empty", async () => {
+    const logs: string[] = [];
+    const result = await rewriteReplyWithLocalModel({
+      ...localOptions,
+      fetchImpl: fakeFetch({}, () => answer("   ")),
+      log: (message) => logs.push(message),
+    });
+    assert.equal(result, null);
+    assert.ok(logs.some((line) => line.includes("返回空文本")), logs.join("\n"));
+  });
+
+  it("skips blank text without calling the endpoint", async () => {
+    let calls = 0;
+    const result = await rewriteReplyWithLocalModel({
+      ...localOptions,
+      text: "  ",
+      fetchImpl: async () => {
+        calls += 1;
+        return answer("短版");
+      },
+    });
+    assert.equal(result, null);
+    assert.equal(calls, 0);
   });
 });

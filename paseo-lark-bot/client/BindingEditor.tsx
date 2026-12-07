@@ -69,12 +69,14 @@ export function permissionLabel(provider: LarkBotProviderInfo | undefined, value
 }
 
 export function BindingEditor({
-  binding, providers, memberCatalog, allowedText,
+  binding, providers, localModelId, memberCatalog, allowedText,
   onPatch, onSelectProvider, onSelectModel, onRemove,
   onAllowedTextChange, onAddAllowedFromText, onAddAllowedUser, onRemoveAllowedUser, onLoadMembers,
 }: {
   binding: ChatBinding;
   providers: LarkBotProviderInfo[];
+  /** Model id of the global local-model endpoint; shown beside the「本地模型」choice. */
+  localModelId: string;
   memberCatalog: MemberCatalogState | undefined;
   /** Free-text open_id entry; owned by the parent so it survives pane switches. */
   allowedText: string;
@@ -149,14 +151,17 @@ export function BindingEditor({
     ? thinkingOptions.find((option) => option.id === binding.thinkingOptionId)?.label ?? `${unknownThinking}（未在列表）`
     : thinkingDefaultLabel;
   const rewriteValue = REPLY_REWRITE_OPTIONS.find((option) => option.value === binding.replyRewrite)?.label ?? binding.replyRewrite;
-  const rewriteModelTone: "default" | "warning" = unknownRewriteProvider || unknownRewriteModel ? "warning" : "default";
-  const rewriteModelValue = !binding.rewriteProvider
-    ? "跟随当前绑定"
-    : `${rewriteProviderInfo?.label ?? binding.rewriteProvider} · ${
-        binding.rewriteModel
-          ? rewriteProviderInfo?.models.find((model) => model.id === binding.rewriteModel)?.label ?? `${unknownRewriteModel}（未在列表）`
-          : "默认模型"
-      }`;
+  const rewriteModelTone: "default" | "warning" =
+    binding.rewriteLocal || (!unknownRewriteProvider && !unknownRewriteModel) ? "default" : "warning";
+  const rewriteModelValue = binding.rewriteLocal
+    ? `本地模型${localModelId ? ` · ${localModelId}` : ""}`
+    : !binding.rewriteProvider
+      ? "跟随当前绑定"
+      : `${rewriteProviderInfo?.label ?? binding.rewriteProvider} · ${
+          binding.rewriteModel
+            ? rewriteProviderInfo?.models.find((model) => model.id === binding.rewriteModel)?.label ?? `${unknownRewriteModel}（未在列表）`
+            : "默认模型"
+        }`;
   const formatValue = REPLY_FORMATS.find((format) => format.value === binding.replyFormat)?.label ?? binding.replyFormat;
   const mentionValue = MENTION_ON_REPLY_OPTIONS.find((option) => option.value === binding.mentionOnReply)?.label ?? binding.mentionOnReply;
 
@@ -393,34 +398,38 @@ export function BindingEditor({
               expanded={openField === "rewriteModel"}
               onPress={() => toggleField("rewriteModel")}
             >
-              {providers.length > 0 ? (
-                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                <ChoicePill
+                  label="跟随当前绑定"
+                  active={!binding.rewriteProvider && !binding.rewriteLocal}
+                  onPress={() => onPatch({ rewriteProvider: "", rewriteModel: "", rewriteLocal: false })}
+                />
+                <ChoicePill
+                  label="本地模型"
+                  active={binding.rewriteLocal}
+                  onPress={() => onPatch({ rewriteLocal: true, rewriteProvider: "", rewriteModel: "" })}
+                />
+                {providers.map((candidate) => (
                   <ChoicePill
-                    label="跟随当前绑定"
-                    active={!binding.rewriteProvider}
-                    onPress={() => onPatch({ rewriteProvider: "", rewriteModel: "" })}
+                    key={candidate.id}
+                    label={candidate.label}
+                    active={binding.rewriteProvider === candidate.id}
+                    onPress={() => onPatch({ rewriteProvider: candidate.id, rewriteModel: "", rewriteLocal: false })}
                   />
-                  {providers.map((candidate) => (
-                    <ChoicePill
-                      key={candidate.id}
-                      label={candidate.label}
-                      active={binding.rewriteProvider === candidate.id}
-                      onPress={() => onPatch({ rewriteProvider: candidate.id, rewriteModel: "" })}
-                    />
-                  ))}
-                  {unknownRewriteProvider ? (
-                    <ChoicePill
-                      label={`${unknownRewriteProvider}（未在列表）`}
-                      active
-                      onPress={() => onPatch({ rewriteProvider: "", rewriteModel: "" })}
-                    />
-                  ) : null}
-                </View>
-              ) : (
+                ))}
+                {unknownRewriteProvider ? (
+                  <ChoicePill
+                    label={`${unknownRewriteProvider}（未在列表）`}
+                    active
+                    onPress={() => onPatch({ rewriteProvider: "", rewriteModel: "", rewriteLocal: false })}
+                  />
+                ) : null}
+              </View>
+              {providers.length === 0 ? (
                 <Text style={{ fontSize: 12, color: colors().foregroundMuted }}>
-                  未获取到 provider 列表；留空跟随当前绑定。
+                  未获取到 provider 列表；可选本地模型，或留空跟随当前绑定。
                 </Text>
-              )}
+              ) : null}
               {binding.rewriteProvider && ((rewriteProviderInfo?.models.length ?? 0) > 0 || unknownRewriteModel) ? (
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                   <ChoicePill
@@ -446,7 +455,9 @@ export function BindingEditor({
                 </View>
               ) : null}
               <Text style={{ fontSize: 11, color: colors().foregroundMuted }}>
-                适合「主回答用强模型、改写用便宜快模型」；不选则跟随主绑定/话题覆盖。
+                {binding.rewriteLocal
+                  ? "改写直接发给「全局设置 → 本地模型」里的接口：不创建一次性智能体，不带工具、不思考，通常 2–3 秒；连不上或超时自动发原文。"
+                  : "适合「主回答用强模型、改写用便宜快模型」；不选则跟随主绑定/话题覆盖，也可以选本地模型。"}
               </Text>
             </SelectRow>
             <FieldLabel text="改写专用指令" />
@@ -468,7 +479,7 @@ export function BindingEditor({
               onChange={(value) => onPatch({ rewriteIgnoreStyle: value })}
             />
             <Text style={{ fontSize: 11, color: colors().statusWarning, lineHeight: 17 }}>
-              会额外调用一次模型，增加延迟和费用；原文保留在 Paseo，失败/超时自动发原文。带 @ 接力的回复不改写。
+              会额外调用一次模型并增加延迟（选本地模型不产生 API 费用）；原文保留在 Paseo，失败/超时自动发原文。带 @ 接力的回复不改写。
             </Text>
           </>
         ) : null}

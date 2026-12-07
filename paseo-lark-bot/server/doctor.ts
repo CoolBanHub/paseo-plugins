@@ -88,6 +88,12 @@ export interface DoctorDeps {
   pluginDataDir: string;
   cronJobs: { expression: string; nextRunAt: number | null; enabled: boolean; lastError: string | null }[];
   pendingQuestions: number;
+  /**
+   * Reachability of the local model. The caller probes it only while some
+   * chat relies on it (a rewrite that silently falls back to the original
+   * reply is otherwise invisible in the chat); null adds no line.
+   */
+  localModel: DoctorCheck | null;
 }
 
 export function runDoctorChecks(deps: DoctorDeps): DoctorCheck[] {
@@ -153,6 +159,7 @@ export function runDoctorChecks(deps: DoctorDeps): DoctorCheck[] {
       ? { level: "pass", label: "Provider", detail: `${deps.providerCount} 个可用` }
       : { level: "warn", label: "Provider", detail: "Paseo 没有返回可用 provider" },
   );
+  if (deps.localModel) checks.push(deps.localModel);
 
   checks.push(checkFfmpeg(deps.ffmpegPath));
   checks.push(checkDataDir(deps.pluginDataDir));

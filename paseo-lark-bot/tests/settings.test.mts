@@ -27,6 +27,7 @@ describe("chat binding schema", () => {
     assert.equal(binding.replyRewrite, "off");
     assert.equal(binding.rewriteProvider, "");
     assert.equal(binding.rewriteModel, "");
+    assert.equal(binding.rewriteLocal, false);
     assert.equal(binding.rewriteIgnoreStyle, false);
     assert.equal(binding.rewriteInstruction, "");
     assert.equal(binding.allowAgentDelegation, false);
@@ -64,6 +65,25 @@ describe("chat binding schema", () => {
     }).chats[0];
     assert.equal(binding.rewriteProvider, "codex");
     assert.equal(binding.rewriteModel, "gpt-5-mini");
+  });
+
+  it("lets a binding send its rewrite to the local model", () => {
+    const binding = botValuesSchema.parse({
+      chats: [{ chatId: "oc_group", provider: "dsh", rewriteLocal: true }],
+    }).chats[0];
+    assert.equal(binding.rewriteLocal, true);
+  });
+
+  it("defaults the local endpoint to a loopback llama-server and lets an empty address disable it", () => {
+    const defaults = botValuesSchema.parse({});
+    assert.equal(defaults.localModelBaseUrl, "http://127.0.0.1:8080/v1");
+    assert.equal(defaults.localModelApiKey, "ldc");
+    assert.equal(defaults.localModelId, "qwen4");
+
+    const cleared = botValuesSchema.parse({ localModelBaseUrl: "", localModelApiKey: "", localModelId: "" });
+    assert.equal(cleared.localModelBaseUrl, "");
+    assert.equal(cleared.localModelApiKey, "");
+    assert.equal(cleared.localModelId, "");
   });
 
   it("accepts an independent model for the issue AI passes", () => {

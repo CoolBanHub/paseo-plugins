@@ -39,6 +39,7 @@ function binding(overrides: Partial<ChatBinding> = {}): ChatBinding {
     replyRewrite: "off",
     rewriteProvider: "",
     rewriteModel: "",
+    rewriteLocal: false,
     replyFormat: "markdown",
     mentionOnReply: "off",
     allowAgentDelegation: false,

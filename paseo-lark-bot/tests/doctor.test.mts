@@ -22,6 +22,7 @@ function deps(overrides: Partial<DoctorDeps> = {}): DoctorDeps {
     pluginDataDir: "/tmp/lark-bot-data",
     cronJobs: [],
     pendingQuestions: 0,
+    localModel: null,
     ...overrides,
   };
 }
@@ -57,6 +58,19 @@ describe("doctor", () => {
     assert.match(report, /卡片回调/);
     assert.match(report, /还没有绑定/);
     assert.match(report, /ffmpeg/);
+  });
+
+  it("lists the local model only when the caller probed it, right after the providers", () => {
+    assert.equal(runDoctorChecks(deps()).some((check) => check.label === "本地模型"), false);
+
+    const probed = runDoctorChecks(
+      deps({
+        localModel: { level: "warn", label: "本地模型", detail: "连接被拒绝；1 个会话的回复改写会直接发原文" },
+      }),
+    );
+    const labels = probed.map((check) => check.label);
+    assert.equal(labels[labels.indexOf("Provider") + 1], "本地模型");
+    assert.match(renderDoctorReport(probed), /本地模型.*连接被拒绝/);
   });
 
   it("detects an unwritable or missing data directory", () => {

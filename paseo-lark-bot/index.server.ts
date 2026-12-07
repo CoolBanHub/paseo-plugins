@@ -7,6 +7,7 @@ import {
   larkBotChatMembersRpc,
   larkBotChatsRpc,
   larkBotIssueBaseRpc,
+  larkBotLocalModelRpc,
   larkBotProvidersRpc,
   larkBotStatusRpc,
 } from "./shared/contracts.ts";
@@ -42,7 +43,8 @@ import { resolveCwd, type SessionPaseoApi } from "./server/sessions.ts";
 import { lastAssistantText } from "./server/timeline.ts";
 import { resolveFfmpeg } from "./server/media.ts";
 import { installMembersHelper, installOutboxHelper, presentedFilesFromTimeline } from "./server/attachments.ts";
-import { renderDoctorReport, runDoctorChecks } from "./server/doctor.ts";
+import { renderDoctorReport, runDoctorChecks, type DoctorCheck } from "./server/doctor.ts";
+import { localModelConfig, probeLocalModel } from "./server/local-model.ts";
 import {
   DSH_DEFAULT_PERMISSION,
   DSH_PERMISSION_OPTIONS,
@@ -319,6 +321,19 @@ export default function contribute(server: PluginServerContext) {
         providerCount = 0;
       }
     }
+    // The local rewrite degrades to "send the original" without a word in
+    // the chat, so surface the endpoint's reachability whenever a chat relies on it.
+    const localModelChats = values.chats.filter((chat) => chat.rewriteLocal && chat.replyRewrite !== "off").length;
+    let localModelCheck: DoctorCheck | null = null;if (localModelChats > 0) {
+      const probe = await probeLocalModel(localModelConfig(values), { timeoutMs: 8_000 });
+      localModelCheck = {
+        level: probe.ok ? "pass" : "warn",
+        label: "本地模型",
+        detail: probe.ok
+          ? `${probe.detail}；${localModelChats} 个会话的回复改写走本地模型`
+          : `${probe.detail}；${localModelChats} 个会话的回复改写会直接发原文`,
+      };
+    }
     return renderDoctorReport(
       runDoctorChecks({
         cliPath,
@@ -331,6 +346,7 @@ export default function contribute(server: PluginServerContext) {
         cardConsumerError: cardConsumer?.status().lastError ?? null,
         bindingCount: values.chats.length,
         providerCount,
+        localModel: localModelCheck,
         ffmpegPath: resolveFfmpeg(),
         pluginDataDir: PLUGIN_DATA_ROOT,
         cronJobs: status?.cron ?? [],
@@ -626,6 +642,11 @@ export default function contribute(server: PluginServerContext) {
       return { members: [], error: error instanceof Error ? error.message : String(error) };
     }
   });
+
+  // Tests the values typed on the screen, not the saved ones.
+  server.handle(larkBotLocalModelRpc, async (input) =>
+    probeLocalModel({ baseUrl: input.baseUrl, apiKey: input.apiKey, modelId: input.modelId }),
+  );
 
   server.handle(larkBotStatusRpc, async (_input, context) => {
     capture(context.paseo);

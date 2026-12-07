@@ -326,6 +326,13 @@ export const chatBindingSchema = z.object({
   /** Model used only for the rewrite; empty means that provider's default. */
   rewriteModel: z.string().default(""),
   /**
+   * Run the rewrite on the local OpenAI-compatible model from the global
+   * settings instead of a one-shot Paseo agent. When true it wins over
+   * `rewriteProvider` / `rewriteModel`; the settings UI keeps the three
+   * choices mutually exclusive.
+   */
+  rewriteLocal: z.boolean().default(false),
+  /**
    * Rewrite without any style instruction: compress length only, keeping the
    * original tone and terminology (NEUTRAL_REWRITE_INSTRUCTION). When false
    * (default) the rewrite carries the binding's reply-style instruction,
@@ -504,6 +511,17 @@ export const botValuesSchema = z.object({
   issueAutoCreate: z.boolean().default(true),
   /** Display name for a bot-created ledger. */
   issueBaseName: z.string().default("问题跟踪"),
+  /**
+   * Local OpenAI-compatible endpoint for binding features that opt into the
+   * local model (today only the reply rewrite). The defaults match a plain
+   * llama-server / Splash setup on the host; an empty base URL disables the
+   * endpoint and those features fall back to sending the original reply.
+   */
+  localModelBaseUrl: z.string().default("http://127.0.0.1:8080/v1"),
+  /** Bearer key for the local endpoint; empty sends no Authorization header. */
+  localModelApiKey: z.string().default("ldc"),
+  /** Model id sent as `model` in the request. */
+  localModelId: z.string().default("qwen4"),
   chats: z.array(chatBindingSchema).default([]),
 });
 

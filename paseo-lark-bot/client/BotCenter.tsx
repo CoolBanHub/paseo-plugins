@@ -6,6 +6,7 @@ import {
   larkBotChatMembersRpc,
   larkBotChatsRpc,
   larkBotIssueBaseRpc,
+  larkBotLocalModelRpc,
   larkBotProvidersRpc,
   larkBotStatusRpc,
   type LarkBotChatMember,
@@ -122,6 +123,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
   const chatMembersRpc = useRpc(larkBotChatMembersRpc);
   const statusRpc = useRpc(larkBotStatusRpc);
   const issueBaseRpc = useRpc(larkBotIssueBaseRpc);
+  const localModelRpc = useRpc(larkBotLocalModelRpc);
 
   const [revision, setRevision] = useState<string | null>(null);
   const [loaded, setLoaded] = useState<BotValues | null>(null);
@@ -144,6 +146,13 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
   /** Which chat's issue-base row is expanded; error states start expanded. */
   const [openIssueFields, setOpenIssueFields] = useState<Record<string, boolean>>({});
   const [openIssueModelFields, setOpenIssueModelFields] = useState<Record<string, boolean>>({});
+  const [localModelBusy, setLocalModelBusy] = useState(false);
+  /** Last 「测试连接」 result; shown only while the three fields still hold what was tested. */
+  const [localModelResult, setLocalModelResult] = useState<{
+    signature: string;
+    ok: boolean;
+    detail: string;
+  } | null>(null);
   const [selection, setSelection] = useState<Selection>({ kind: "none" });
   const wide = useWindowDimensions().width >= WIDE_MIN_WIDTH;
 
@@ -194,6 +203,21 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
       toast.error(err instanceof Error ? err.message : String(err));
     }
   }, [providersRpc, toast]);
+
+  /** 「测试连接」 checks what is typed on the screen, so an unsaved endpoint can be verified. */
+  const testLocalModel = useCallback(async () => {
+    if (!draft) return;
+    const { localModelBaseUrl: baseUrl, localModelApiKey: apiKey, localModelId: modelId } = draft;
+    const signature = localModelSignature(baseUrl, apiKey, modelId);
+    setLocalModelBusy(true);
+    try {
+      setLocalModelResult({ signature, ...(await localModelRpc({ action: "test", baseUrl, apiKey, modelId })) });
+    } catch (err) {
+      setLocalModelResult({ signature, ok: false, detail: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setLocalModelBusy(false);
+    }
+  }, [draft, localModelRpc]);
 
   const refreshAll = useCallback(() => {
     // Load independently: the status card must not wait for the group list or
@@ -309,6 +333,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
               replyRewrite: "off",
               rewriteProvider: "",
               rewriteModel: "",
+              rewriteLocal: false,
               replyFormat: "markdown",
               mentionOnReply: "off",
               allowAgentDelegation: false,
@@ -792,7 +817,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
           selection.kind === "credentials",
           () => setSelection({ kind: "credentials" }),
         )}
-        {navRow("global", "全局设置", "回复、通知、会话与限制", selection.kind === "global", () => setSelection({ kind: "global" }))}
+        {navRow("global", "全局设置", "回复、通知、会话、本地模型与限制", selection.kind === "global", () => setSelection({ kind: "global" }))}
         {navRow(
           "issues",
           "问题跟踪",
@@ -814,6 +839,15 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
     : selection.kind === "issues" ? "问题跟踪"
     : selection.kind === "global" ? "全局设置"
     : "飞书机器人";
+
+  // A result only describes the values it was produced for; editing any of
+  // the three fields hides it until the endpoint is tested again.
+  const localModelOutcome =
+    localModelResult &&
+    localModelResult.signature ===
+      localModelSignature(draft?.localModelBaseUrl ?? "", draft?.localModelApiKey ?? "", draft?.localModelId ?? "")
+      ? localModelResult
+      : null;
 
   const detailPane = (
     <View style={{ flex: 1, backgroundColor: colors().surface0 }}>
@@ -861,6 +895,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
           key={selectedBinding.chatId}
           binding={selectedBinding}
           providers={providers}
+          localModelId={draft.localModelId}
           memberCatalog={memberCatalogs[selectedBinding.chatId]}
           allowedText={allowedDrafts[selectedBinding.chatId] ?? ""}
           onPatch={(patch) => patchBinding(selectedBinding.chatId, patch)}
@@ -1853,6 +1888,61 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
             />
           </Card>
           <Card>
+            <CardTitle text="本地模型" hint="本机的 OpenAI 兼容模型；会话里把「改写模型」选成「本地模型」时，用它改写回复" />
+            <FieldLabel text="接口地址（填到 /v1；留空 = 停用本地模型）" />
+            <TextInput
+              value={draft.localModelBaseUrl}
+              placeholder="http://127.0.0.1:8080/v1"
+              placeholderTextColor={colors().foregroundMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              onChangeText={(text) => patchDraft({ localModelBaseUrl: text })}
+              style={inputStyle()}
+            />
+            <FieldLabel text="API Key（留空 = 不带鉴权）" />
+            <TextInput
+              value={draft.localModelApiKey}
+              placeholder="留空则不带 Authorization"
+              placeholderTextColor={colors().foregroundMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              onChangeText={(text) => patchDraft({ localModelApiKey: text })}
+              style={inputStyle()}
+            />
+            <FieldLabel text="模型名称（请求里的 model）" />
+            <TextInput
+              value={draft.localModelId}
+              placeholder="qwen4"
+              placeholderTextColor={colors().foregroundMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              onChangeText={(text) => patchDraft({ localModelId: text })}
+              style={inputStyle()}
+            />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              <PrimaryButton
+                label={localModelBusy ? "测试中…" : "测试连接"}
+                onPress={() => void testLocalModel()}
+                disabled={localModelBusy || !draft.localModelBaseUrl.trim()}
+                subtle
+              />
+              {localModelOutcome ? (
+                <Text
+                  style={{
+                    fontSize: 12,
+                    flex: 1,
+                    color: localModelOutcome.ok ? colors().statusSuccess : colors().statusDanger,
+                  }}
+                >
+                  {localModelOutcome.detail}
+                </Text>
+              ) : null}
+            </View>
+            <Text style={{ fontSize: 11, color: colors().foregroundMuted, lineHeight: 17 }}>
+              「测试连接」用的是输入框里的当前值，不必先保存。改写不创建一次性智能体，不带工具、不思考，通常 2–3 秒；本地模型连不上或超时会自动发原文。
+            </Text>
+          </Card>
+          <Card>
             <CardTitle text="安全与限制" hint="谁能用、能用多少、能发什么文件" />
             <NumberField
               label="每人每小时请求上限"
@@ -1955,6 +2045,11 @@ function CronJobRow({ job }: { job: StatusState["cron"][number] }) {
   );
 }
 
+/** Identifies the endpoint values a 「测试连接」 result was produced for. */
+function localModelSignature(baseUrl: string, apiKey: string, modelId: string): string {
+  return JSON.stringify([baseUrl.trim(), apiKey.trim(), modelId.trim()]);
+}
+
 /** Trim strings so cosmetic edits do not mark the form dirty. */
 function normalize(values: BotValues): BotValues {
   return {
@@ -1963,6 +2058,9 @@ function normalize(values: BotValues): BotValues {
     appSecret: values.appSecret.trim(),
     larkCliPath: values.larkCliPath.trim(),
     issueBaseName: values.issueBaseName.trim(),
+    localModelBaseUrl: values.localModelBaseUrl.trim(),
+    localModelApiKey: values.localModelApiKey.trim(),
+    localModelId: values.localModelId.trim(),
     chats: values.chats.map((chat) => ({
       ...chat,
       chatName: chat.chatName.trim(),

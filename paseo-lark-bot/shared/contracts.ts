@@ -132,6 +132,28 @@ export const larkBotIssueBaseRpc = defineRpc({
 
 export type LarkBotIssueBase = z.output<typeof larkBotIssueBaseRpc.output>;
 
+/**
+ * Connectivity check for the local OpenAI-compatible model, from the global
+ * settings card. The screen sends what is currently typed, so an unsaved
+ * address or key can be verified before saving.
+ */
+export const larkBotLocalModelRpc = defineRpc({
+  name: "lark-bot.local-model",
+  input: z
+    .object({
+      action: z.enum(["test"]),
+      baseUrl: z.string(),
+      apiKey: z.string(),
+      modelId: z.string(),
+    })
+    .strict(),
+  output: z.object({
+    ok: z.boolean(),
+    /** Latency on success; the reason otherwise. */
+    detail: z.string(),
+  }),
+});
+
 /** Runtime status for the settings screen. */
 export const larkBotStatusRpc = defineRpc({
   name: "lark-bot.status",

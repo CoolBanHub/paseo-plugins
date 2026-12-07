@@ -1,0 +1,243 @@
+import type { BotValues } from "../shared/settings.ts";
+
+/**
+ * Minimal client for an OpenAI Chat Completions endpoint served on this
+ * machine (llama-server, Splash, vLLM, Ollama, …). Binding features that are
+ * a plain text pass — the reply rewrite today — call it directly instead of
+ * spinning up a one-shot Paseo agent: no provider system prompt, no tools,
+ * no workspace entry, and typically a couple of seconds.
+ */
+
+export interface LocalModelConfig {
+  /** Base URL up to and including `/v1`; empty disables local-model features. */
+  baseUrl: string;
+  /** Bearer key; empty sends no Authorization header. */
+  apiKey: string;
+  /** Model id sent as `model`. */
+  modelId: string;
+}
+
+/** Read the endpoint from the saved host settings. */
+export function localModelConfig(
+  values: Pick<BotValues, "localModelBaseUrl" | "localModelApiKey" | "localModelId">,
+): LocalModelConfig {
+  return {
+    baseUrl: values.localModelBaseUrl,
+    apiKey: values.localModelApiKey,
+    modelId: values.localModelId,
+  };
+}
+
+const REASONING_OPENERS = ["<analysis>", "<think>"];
+
+/**
+ * Qwen-family templates with thinking switched off now and then open the
+ * answer with a finished `<analysis>` / `<think>` block anyway (seen on
+ * Qwen4-35B in roughly 1 of 3 rewrites of a code-heavy answer; forbidding it
+ * in the prompt did not help). The block always leads and the clean answer
+ * follows, so only a leading block is removed — the same words inside the
+ * body are left alone. An unclosed leading block means the answer never
+ * started, hence "".
+ */
+export function stripLeadingReasoning(text: string): string {
+  let rest = text.trimStart();
+  for (let guard = 0; guard < 4; guard += 1) {
+    const opener = REASONING_OPENERS.find((tag) => rest.startsWith(tag));
+    if (!opener) break;
+    const closer = opener.replace("<", "</");
+    const end = rest.indexOf(closer);
+    if (end === -1) return "";
+    rest = rest.slice(end + closer.length).trimStart();
+  }
+  return rest.trim();
+}
+
+export interface LocalChatRequest {
+  config: LocalModelConfig;
+  /** Instructions; sent as the `system` message. */
+  system: string;
+  /** Content to transform; the only `user` message, so instructions and data stay apart. */
+  user: string;
+  /** Output cap in tokens; an answer cut off by it is reported as a failure. */
+  maxTokens: number;
+  timeoutMs: number;
+  /** Injectable for tests; defaults to the global fetch. */
+  fetchImpl?: typeof fetch;
+}
+
+export type LocalChatResult =
+  | {
+      ok: true;
+      /** Answer text with a leading reasoning block already removed; may be empty. */
+      text: string;
+      promptTokens: number | null;
+      completionTokens: number | null;
+      durationMs: number;
+    }
+  | { ok: false; reason: string };
+
+interface CompletionPayload {
+  choices?: { message?: { content?: unknown }; finish_reason?: unknown }[];
+  usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
+  error?: unknown;
+}
+
+type TransportResult =
+  | { ok: true; payload: CompletionPayload; durationMs: number }
+  | { ok: false; reason: string };
+
+/** Low sampling keeps the pass close to the source text. */
+const TEMPERATURE = 0.3;
+
+export async function chatWithLocalModel(request: LocalChatRequest): Promise<LocalChatResult> {
+  const transport = await sendCompletion(request);
+  if (!transport.ok) return transport;
+  const choice = transport.payload.choices?.[0];
+  if (!choice) return { ok: false, reason: "本地模型返回里没有 choices" };
+  const finish = typeof choice.finish_reason === "string" ? choice.finish_reason : "";
+  if (finish === "length") return { ok: false, reason: "输出被截断（达到 max_tokens），发送原文" };
+  if (finish === "content_filter") return { ok: false, reason: "输出被本地模型过滤" };
+  if (typeof choice.message?.content !== "string") {
+    return { ok: false, reason: "本地模型返回里没有文本" };
+  }
+  return {
+    ok: true,
+    text: stripLeadingReasoning(choice.message.content),
+    promptTokens: tokenCount(transport.payload.usage?.prompt_tokens),
+    completionTokens: tokenCount(transport.payload.usage?.completion_tokens),
+    durationMs: transport.durationMs,
+  };
+}
+
+/**
+ * One request, judged only by transport and HTTP status: a 200 means the
+ * endpoint is up, the key is accepted and the model id is served — even if
+ * the tiny answer itself was cut off. Backs the settings screen's
+ * 「测试连接」 and the `/doctor` check.
+ */
+export async function probeLocalModel(
+  config: LocalModelConfig,
+  options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+): Promise<{ ok: boolean; detail: string }> {
+  const transport = await sendCompletion({
+    config,
+    system: "你是连通性测试的应答器。",
+    user: "只回复两个字母：OK",
+    maxTokens: 8,
+    timeoutMs: options.timeoutMs ?? 10_000,
+    fetchImpl: options.fetchImpl,
+  });
+  if (!transport.ok) return { ok: false, detail: transport.reason };
+  return {
+    ok: true,
+    detail: `连接正常，模型 ${config.modelId}，耗时 ${(transport.durationMs / 1000).toFixed(1)} 秒`,
+  };
+}
+
+async function sendCompletion(request: LocalChatRequest): Promise<TransportResult> {
+  // Trimmed here because callers hand over raw settings text: a stray space
+  // around an address must read as the address, and a blank one as "unset".
+  const baseUrl = request.config.baseUrl.trim();
+  const apiKey = request.config.apiKey.trim();
+  const modelId = request.config.modelId.trim();
+  if (!baseUrl) return { ok: false, reason: "未配置本地模型接口地址（全局设置 → 本地模型）" };
+  if (!modelId) return { ok: false, reason: "未配置本地模型名称（全局设置 → 本地模型）" };
+  let endpoint: URL;
+  try {
+    endpoint = new URL(baseUrl.replace(/\/+$/, "") + "/chat/completions");
+  } catch {
+    return { ok: false, reason: `本地模型接口地址不是合法的 URL：${baseUrl}` };
+  }
+  if (endpoint.protocol !== "http:" && endpoint.protocol !== "https:") {
+    return { ok: false, reason: `本地模型接口地址只支持 http / https：${baseUrl}` };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), request.timeoutMs);
+  const started = Date.now();
+  try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const response = await (request.fetchImpl ?? fetch)(endpoint, {
+      method: "POST",
+      headers,
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: modelId,
+        messages: [
+          { role: "system", content: request.system },
+          { role: "user", content: request.user },
+        ],
+        max_tokens: request.maxTokens,
+        temperature: TEMPERATURE,
+        stream: false,
+        // Text passes never need thinking; say so explicitly so a server
+        // whose default is "think" cannot spend the budget on it.
+        chat_template_kwargs: { enable_thinking: false },
+      }),
+    });
+    const raw = await response.text();
+    if (!response.ok) return { ok: false, reason: describeHttpFailure(response.status, raw) };
+    const payload = parsePayload(raw);
+    if (!payload) return { ok: false, reason: "本地模型返回的不是合法 JSON" };
+    return { ok: true, payload, durationMs: Date.now() - started };
+  } catch (error) {
+    return { ok: false, reason: describeTransportFailure(error, request.timeoutMs) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parsePayload(raw: string): CompletionPayload | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as CompletionPayload) : null;
+  } catch {
+    return null;
+  }
+}
+
+const HTTP_FAILURES: Record<number, string> = {
+  400: "本地模型拒绝了请求（HTTP 400）",
+  401: "鉴权失败（HTTP 401），请检查全局设置里的本地模型 API Key",
+  403: "鉴权失败（HTTP 403），请检查全局设置里的本地模型 API Key",
+  404: "接口不存在（HTTP 404），接口地址应填到 /v1 为止",
+  413: "原文过长，被本地模型拒绝（HTTP 413）",
+  429: "被本地模型限流（HTTP 429）",
+  503: "本地模型未就绪或队列已满（HTTP 503），引擎可能正在加载",
+};
+
+/** One line a chat owner can act on; the server's own message is appended when it has one. */
+function describeHttpFailure(status: number, raw: string): string {
+  if (raw.includes("context_length_exceeded")) {
+    return `原文超出本地模型的上下文长度（HTTP ${status}）`;
+  }
+  const base = HTTP_FAILURES[status] ?? `本地模型返回 HTTP ${status}`;
+  const excerpt = raw.replace(/\s+/g, " ").trim().slice(0, 160);
+  return excerpt ? `${base}：${excerpt}` : base;
+}
+
+function describeTransportFailure(error: unknown, timeoutMs: number): string {
+  const name = error && typeof error === "object" ? (error as { name?: unknown }).name : undefined;
+  if (name === "AbortError") return `本地模型 ${Math.round(timeoutMs / 1000)} 秒内没有返回`;
+  const code = transportCode(error);
+  if (code === "ECONNREFUSED") return "连接被拒绝：本地模型服务没有启动，或接口地址的端口不对";
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN") return "本地模型接口地址的主机名无法解析";
+  if (code === "ECONNRESET") return "连接被本地模型重置";
+  return `请求本地模型失败：${error instanceof Error ? error.message : String(error)}`;
+}
+
+/** fetch reports connect failures as `TypeError: fetch failed` with the socket code on `cause`. */
+function transportCode(error: unknown): string | null {
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 4 && cursor && typeof cursor === "object"; depth += 1) {
+    const code = (cursor as { code?: unknown }).code;
+    if (typeof code === "string") return code;
+    cursor = (cursor as { cause?: unknown }).cause;
+  }
+  return null;
+}
+
+function tokenCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}

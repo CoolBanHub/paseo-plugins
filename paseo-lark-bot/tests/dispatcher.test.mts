@@ -11,7 +11,7 @@ import type {
   SessionPermissionResponse,
 } from "../server/sessions.ts";
 import { questionCardToken } from "../server/question-card.ts";
-import type { RewriteReplyOptions } from "../server/rewrite.ts";
+import type { LocalRewriteOptions, RewriteReplyOptions } from "../server/rewrite.ts";
 import { DEFAULT_BOT_VALUES, NEUTRAL_REWRITE_INSTRUCTION, type BotValues, type ChatBinding } from "../shared/settings.ts";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -49,6 +49,7 @@ function baseValues(overrides: Partial<BotValues> = {}): BotValues {
         replyRewrite: "off",
         rewriteProvider: "",
         rewriteModel: "",
+        rewriteLocal: false,
         replyFormat: "markdown",
         mentionOnReply: "off",
         allowAgentDelegation: false,
@@ -502,6 +503,105 @@ describe("createDispatcher", () => {
     h.dispatch.handleTurnEnded(turnEnded(h.agentId, "原始回答"));
     await flush();
     assert.equal(h.replies[0].text, "原始回答");
+  });
+
+  it("rewrites on the local model when the binding opts in, without an agent", async () => {
+    const values = baseValues({
+      localModelBaseUrl: "http://127.0.0.1:9000/v1",
+      localModelApiKey: "k",
+      localModelId: "m",
+    });
+    values.chats[0] = {
+      ...values.chats[0],
+      replyRewrite: "always",
+      rewriteLocal: true,
+      replyInstruction: "用三句话回答",
+    };
+    const seen: LocalRewriteOptions[] = [];
+    const h = makeHarness(values, {
+      rewriteReply: async () => {
+        throw new Error("the agent rewrite must not run");
+      },
+      rewriteReplyLocal: async (options) => {
+        seen.push(options);
+        return "本地精简版";
+      },
+    });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "原始长回答"));
+    await flush();
+    assert.equal(h.replies.length, 1);
+    assert.equal(h.replies[0].text, "本地精简版");
+    // Only the main turn's agent exists: the rewrite added no helper session.
+    assert.equal(h.created.length, 1);
+    assert.equal(seen.length, 1);
+    assert.deepEqual(seen[0].config, { baseUrl: "http://127.0.0.1:9000/v1", apiKey: "k", modelId: "m" });
+    assert.equal(seen[0].text, "原始长回答");
+    assert.match(seen[0].instruction, /用三句话回答/);
+  });
+
+  it("lets the local model win over an independent rewrite provider", async () => {
+    const values = baseValues();
+    values.chats[0] = { ...values.chats[0], replyRewrite: "always", rewriteLocal: true, rewriteProvider: "codex" };
+    const h = makeHarness(values, {
+      rewriteReply: async () => {
+        throw new Error("the agent rewrite must not run");
+      },
+      rewriteReplyLocal: async () => "本地精简版",
+    });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "原始回答"));
+    await flush();
+    assert.equal(h.replies[0].text, "本地精简版");
+  });
+
+  it("sends the original answer when the local rewrite has nothing to offer", async () => {
+    for (const rewriteReplyLocal of [async () => null, async () => "   "]) {
+      const values = baseValues();
+      values.chats[0] = { ...values.chats[0], replyRewrite: "always", rewriteLocal: true };
+      const h = makeHarness(values, { rewriteReplyLocal });
+      await h.dispatch.handleMessageEvent(groupEvent());
+      await flush();
+      h.dispatch.handleTurnEnded(turnEnded(h.agentId, "原始回答"));
+      await flush();
+      assert.equal(h.replies[0].text, "原始回答");
+    }
+  });
+
+  it("sends the original answer and logs when the local rewrite throws", async () => {
+    const values = baseValues();
+    values.chats[0] = { ...values.chats[0], replyRewrite: "always", rewriteLocal: true };
+    const logs: string[] = [];
+    const h = makeHarness(values, {
+      rewriteReplyLocal: async () => {
+        throw new Error("local endpoint down");
+      },
+      log: (...args: unknown[]) => logs.push(args.join(" ")),
+    });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "原始回答"));
+    await flush();
+    assert.equal(h.replies[0].text, "原始回答");
+    assert.ok(logs.some((line) => line.includes("改写回复失败") && line.includes("local endpoint down")), logs.join("\n"));
+  });
+
+  it("keeps using the agent rewrite for bindings that did not opt in", async () => {
+    const values = baseValues();
+    values.chats[0] = { ...values.chats[0], replyRewrite: "always" };
+    const h = makeHarness(values, {
+      rewriteReply: async () => "智能体精简版",
+      rewriteReplyLocal: async () => {
+        throw new Error("the local rewrite must not run");
+      },
+    });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "原始回答"));
+    await flush();
+    assert.equal(h.replies[0].text, "智能体精简版");
   });
 
   it("wires /agents and /delegate to the Paseo agent API", async () => {
@@ -1670,6 +1770,7 @@ describe("p2p and delivery hygiene", () => {
         replyRewrite: "off",
         rewriteProvider: "",
         rewriteModel: "",
+        rewriteLocal: false,
         replyFormat: "markdown",
         mentionOnReply: "off",
         allowAgentDelegation: false,

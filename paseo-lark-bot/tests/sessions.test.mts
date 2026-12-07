@@ -85,6 +85,7 @@ const binding: ChatBinding = {
   replyRewrite: "off",
   rewriteProvider: "",
   rewriteModel: "",
+  rewriteLocal: false,
   replyFormat: "markdown",
   mentionOnReply: "off",
   allowAgentDelegation: false,
