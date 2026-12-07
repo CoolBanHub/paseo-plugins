@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
+import { readLocalModelCaptures } from "../server/local-capture.ts";
 import {
   mentionsRelease,
   parseIssueStatusReview,
@@ -310,6 +314,45 @@ describe("reviewIssueStatusWithModel on the local model", () => {
       user.content,
       /^当前状态：处理中\n话题根消息：\n修复登录闪退\n\n本轮最终回答：\n修复已上测试环境，可以验证了。$/u,
     );
+  });
+
+  it("records each review with its mode and the options it was made with", async () => {
+    const dir = join(mkdtempSync(join(tmpdir(), "lark-bot-reviewer-capture-")), "local-model-captures");
+    try {
+      await reviewIssueStatusWithModel({
+        local: { ...local, captureDir: dir },
+        chatId: "oc_group",
+        topicKey: "omt_topic_1",
+        rootText: "登录后偶发闪退",
+        currentStatus: "处理中",
+        comments: [{ sender: "开发", text: "已上测试环境" }],
+        requireRelease: true,
+        fetchImpl: localFetch({}, () =>
+          answer('{"done":true,"summary":"已上测试","reason":"开发说已上测试"}'),
+        ),
+      });
+      await reviewIssueStatusWithModel({
+        local: { ...local, captureDir: dir },
+        mode: "turn",
+        chatId: "oc_group",
+        topicKey: "omt_topic_1",
+        rootText: "修复登录闪退",
+        currentStatus: "待处理",
+        comments: [],
+        finalAnswer: "修复已上测试环境，可以验证了。",
+        fetchImpl: localFetch({}, () =>
+          answer('{"done":true,"summary":"已上测试","reason":"回答说明已发布"}'),
+        ),
+      });
+      const records = readLocalModelCaptures(join(dir, "status-review.jsonl"));
+      assert.deepEqual(records.map((entry) => entry.meta), [
+        { mode: "comment", requireRelease: true, currentStatus: "处理中", chatId: "oc_group", topicKey: "omt_topic_1" },
+        { mode: "turn", requireRelease: false, currentStatus: "待处理", chatId: "oc_group", topicKey: "omt_topic_1" },
+      ]);
+      assert.match(records[1]?.request.user ?? "", /本轮最终回答：\n修复已上测试环境/u);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("logs a local failure as a call failure, not as unparseable output", async () => {

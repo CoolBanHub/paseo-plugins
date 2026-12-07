@@ -223,6 +223,9 @@ export interface LocalRewriteOptions {
   text: string;
   /** Style/rewrite instruction; falls back to DEFAULT_REWRITE_INSTRUCTION. */
   instruction: string;
+  /** Chat and topic of the answer, for the captured record only. */
+  chatId?: string;
+  topicKey?: string | null;
   timeoutMs?: number;
   /** Injectable for tests; defaults to the global fetch. */
   fetchImpl?: typeof fetch;
@@ -246,6 +249,14 @@ export async function rewriteReplyWithLocalModel(options: LocalRewriteOptions): 
     maxTokens: thinking === "off" ? LOCAL_REWRITE_MAX_TOKENS : LOCAL_REWRITE_THINKING_MAX_TOKENS,
     timeoutMs: options.timeoutMs ?? (thinking === "off" ? LOCAL_REWRITE_TIMEOUT_MS : LOCAL_REWRITE_THINKING_TIMEOUT_MS),
     thinking,
+    capture: {
+      kind: "rewrite",
+      meta: {
+        instruction,
+        ...(options.chatId ? { chatId: options.chatId } : {}),
+        ...(options.topicKey ? { topicKey: options.topicKey } : {}),
+      },
+    },
     fetchImpl: options.fetchImpl,
   });
   if (!result.ok) {

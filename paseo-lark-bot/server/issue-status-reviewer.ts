@@ -176,6 +176,16 @@ export async function reviewIssueStatusWithModel(
         system,
         user,
         label: "问题状态判断",
+        capture: {
+          kind: "status-review",
+          meta: {
+            mode,
+            requireRelease,
+            currentStatus: options.currentStatus,
+            chatId: options.chatId,
+            topicKey: options.topicKey,
+          },
+        },
         timeoutMs: options.timeoutMs,
         fetchImpl: options.fetchImpl,
         log: options.log,

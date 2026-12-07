@@ -23,6 +23,7 @@ function deps(overrides: Partial<DoctorDeps> = {}): DoctorDeps {
     cronJobs: [],
     pendingQuestions: 0,
     localModel: null,
+    localModelCapture: null,
     ...overrides,
   };
 }
@@ -71,6 +72,24 @@ describe("doctor", () => {
     const labels = probed.map((check) => check.label);
     assert.equal(labels[labels.indexOf("Provider") + 1], "本地模型");
     assert.match(renderDoctorReport(probed), /本地模型.*连接被拒绝/);
+  });
+
+  it("lists the capture only when the caller checked it, right after the local model", () => {
+    assert.equal(runDoctorChecks(deps()).some((check) => check.label === "调用数据采集"), false);
+
+    const checked = runDoctorChecks(
+      deps({
+        localModel: { level: "pass", label: "本地模型", detail: "连接正常，模型 qwen4" },
+        localModelCapture: { level: "fail", label: "调用数据采集", detail: "无法写入 /tmp/x：EACCES" },
+      }),
+    );
+    const labels = checked.map((check) => check.label);
+    assert.deepEqual(labels.slice(labels.indexOf("Provider"), labels.indexOf("Provider") + 3), [
+      "Provider",
+      "本地模型",
+      "调用数据采集",
+    ]);
+    assert.match(renderDoctorReport(checked), /调用数据采集.*无法写入/);
   });
 
   it("detects an unwritable or missing data directory", () => {

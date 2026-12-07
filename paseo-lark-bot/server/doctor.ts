@@ -1,11 +1,17 @@
-import { accessSync, constants, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { formatCronTime } from "./cron.ts";
+import {
+  LOCAL_CAPTURE_KEEP,
+  localCaptureLabel,
+  readLocalModelCaptureCounts,
+} from "./local-capture.ts";
 
 /**
  * `/doctor`: a chat-side self check for the failure modes that otherwise
  * degrade silently — missing lark-cli, stopped event consumers, no card
- * callback subscription, absent bot identity, no provider snapshot.
+ * callback subscription, absent bot identity, no provider snapshot, a capture
+ * directory that cannot be written.
  */
 
 export type DoctorLevel = "pass" | "warn" | "fail";
@@ -57,6 +63,38 @@ export function checkDataDir(dir: string): DoctorCheck {
   }
 }
 
+/**
+ * Whether local-model calls can be recorded in `dir`, and how many are there.
+ * The directory is created on the way, so a capture that was just switched on
+ * and has not seen a call yet still proves it is writable.
+ */
+export function checkLocalModelCapture(dir: string): DoctorCheck {
+  const label = "调用数据采集";
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const probe = join(dir, `.doctor-${process.pid}`);
+    writeFileSync(probe, "ok", { mode: 0o600 });
+    rmSync(probe, { force: true });
+  } catch (error) {
+    return {
+      level: "fail",
+      label,
+      detail: `无法写入 ${dir}：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  const entries = Object.entries(readLocalModelCaptureCounts(dir));
+  return {
+    level: "pass",
+    label,
+    detail:
+      entries.length === 0
+        ? "已开启，还没有本地模型调用可记录"
+        : `${dir}：` +
+          entries.map(([kind, count]) => `${localCaptureLabel(kind)} ${count}`).join(" · ") +
+          `（每类最多保留 ${LOCAL_CAPTURE_KEEP} 条）`,
+  };
+}
+
 export function checkFfmpeg(path: string | null): DoctorCheck {
   if (!path) {
     return {
@@ -94,6 +132,11 @@ export interface DoctorDeps {
    * reply is otherwise invisible in the chat); null adds no line.
    */
   localModel: DoctorCheck | null;
+  /**
+   * The capture of local-model calls. The caller checks it only while the
+   * host switched it on; null adds no line.
+   */
+  localModelCapture: DoctorCheck | null;
 }
 
 export function runDoctorChecks(deps: DoctorDeps): DoctorCheck[] {
@@ -160,6 +203,7 @@ export function runDoctorChecks(deps: DoctorDeps): DoctorCheck[] {
       : { level: "warn", label: "Provider", detail: "Paseo 没有返回可用 provider" },
   );
   if (deps.localModel) checks.push(deps.localModel);
+  if (deps.localModelCapture) checks.push(deps.localModelCapture);
 
   checks.push(checkFfmpeg(deps.ffmpegPath));
   checks.push(checkDataDir(deps.pluginDataDir));

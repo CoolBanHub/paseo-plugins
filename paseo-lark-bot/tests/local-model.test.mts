@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
+import { LOCAL_CAPTURE_DIRNAME, readLocalModelCaptures } from "../server/local-capture.ts";
 import {
   chatWithLocalModel,
   localModelConfig,
@@ -337,6 +341,180 @@ describe("requestLocalJson", () => {
   });
 });
 
+describe("call capture", () => {
+  /** A capture directory that does not exist yet, under a fresh temporary root. */
+  function captureDir(): string {
+    return join(mkdtempSync(join(tmpdir(), "lark-bot-local-capture-")), "local-model-captures");
+  }
+
+  function cleanup(dir: string): void {
+    rmSync(dirname(dir), { recursive: true, force: true });
+  }
+
+  const TAG = { kind: "rewrite", meta: { chatId: "oc_1", topicKey: "om_1" } } as const;
+  const refused = () =>
+    Promise.reject(
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+      }),
+    );
+
+  it("records the request and both forms of the answer of a tagged call", async () => {
+    const dir = captureDir();
+    try {
+      const result = await chatWithLocalModel({
+        ...REQUEST,
+        config: { ...CONFIG, captureDir: dir },
+        capture: TAG,
+        fetchImpl: fakeFetch({ calls: 0 }, () => completion("<analysis>计划</analysis>\n\n短版")),
+      });
+      assert.ok(result.ok);
+      assert.equal(result.text, "短版");
+      const records = readLocalModelCaptures(join(dir, "rewrite.jsonl"));
+      assert.equal(records.length, 1);
+      const record = records[0]!;
+      assert.deepEqual(record.meta, { chatId: "oc_1", topicKey: "om_1" });
+      assert.ok(record.at <= Date.now());
+      assert.deepEqual(record.request, {
+        model: "qwen4",
+        system: "把回答改短。",
+        user: "很长很长的原始回答",
+        maxTokens: 4096,
+        temperature: 0.3,
+        json: false,
+        thinking: "off",
+      });
+      // The leaked reasoning block is what the pass dropped, and what an
+      // evaluation of the prompt must still be able to count.
+      assert.deepEqual(record.response, {
+        ok: true,
+        text: "短版",
+        raw: "<analysis>计划</analysis>\n\n短版",
+        finishReason: "stop",
+        promptTokens: 841,
+        completionTokens: 251,
+        durationMs: result.durationMs,
+      });
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("records a failure with its reason, and the output a truncated answer had", async () => {
+    const dir = captureDir();
+    try {
+      const unreachable = await chatWithLocalModel({
+        ...REQUEST,
+        config: { ...CONFIG, captureDir: dir },
+        capture: TAG,
+        fetchImpl: refused,
+      });
+      assert.ok(!unreachable.ok);
+      const [refusedRecord] = readLocalModelCaptures(join(dir, "rewrite.jsonl"));
+      assert.deepEqual(refusedRecord?.response, {
+        ok: false,
+        reason: unreachable.reason,
+        finishReason: null,
+        promptTokens: null,
+        completionTokens: null,
+        durationMs: refusedRecord?.response.durationMs,
+      });
+      assert.equal(typeof refusedRecord?.response.durationMs, "number");
+
+      const truncated = await chatWithLocalModel({
+        ...REQUEST,
+        json: true,
+        thinking: "low",
+        config: { ...CONFIG, captureDir: dir },
+        capture: { kind: "classify", meta: {} },
+        fetchImpl: fakeFetch({ calls: 0 }, () =>
+          completion("写到一半", {
+            choices: [{ message: { content: "写到一半" }, finish_reason: "length" }],
+          }),
+        ),
+      });
+      assert.ok(!truncated.ok);
+      const [cut] = readLocalModelCaptures(join(dir, "classify.jsonl"));
+      assert.deepEqual(cut?.response, {
+        ok: false,
+        raw: "写到一半",
+        finishReason: "length",
+        promptTokens: 841,
+        completionTokens: 251,
+        durationMs: cut?.response.durationMs,
+        reason: truncated.reason,
+      });
+      assert.deepEqual([cut?.request.json, cut?.request.thinking, cut?.request.maxTokens], [true, "low", 4096]);
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("leaves nothing behind without a tag, as for the reachability probe", async () => {
+    const dir = captureDir();
+    try {
+      const config = { ...CONFIG, captureDir: dir };
+      const fetchImpl = fakeFetch({ calls: 0 }, () => completion("ok"));
+      await probeLocalModel(config, { fetchImpl });
+      await chatWithLocalModel({ ...REQUEST, config, fetchImpl });
+      // A tag without a directory is the other half of the switch.
+      await chatWithLocalModel({ ...REQUEST, capture: TAG, fetchImpl });
+      assert.equal(existsSync(dir), false);
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("carries the tag through the JSON pass", async () => {
+    const dir = captureDir();
+    try {
+      await requestLocalJson({
+        config: { ...CONFIG, captureDir: dir },
+        system: "规则",
+        user: "内容",
+        label: "咨询复核",
+        capture: { kind: "consult-review", meta: { chatId: "oc_1", topicKey: "om_1" } },
+        fetchImpl: fakeFetch({ calls: 0 }, () => completion('{"track":true}')),
+      });
+      const [record] = readLocalModelCaptures(join(dir, "consult-review.jsonl"));
+      assert.deepEqual(record?.meta, { chatId: "oc_1", topicKey: "om_1" });
+      assert.deepEqual([record?.request.json, record?.request.maxTokens, record?.request.user], [
+        true,
+        1024,
+        "内容",
+      ]);
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("never fails the call when the record cannot be written", async () => {
+    const dir = captureDir();
+    const original = console.warn;
+    const warnings: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+    try {
+      // The directory's place is taken by a file.
+      writeFileSync(dir, "not a directory");
+      const result = await chatWithLocalModel({
+        ...REQUEST,
+        config: { ...CONFIG, captureDir: dir },
+        capture: TAG,
+        fetchImpl: fakeFetch({ calls: 0 }, () => completion("短版")),
+      });
+      assert.ok(result.ok);
+      assert.equal(result.text, "短版");
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0] ?? "", /没有记录下来/);
+    } finally {
+      console.warn = original;
+      cleanup(dir);
+    }
+  });
+});
+
 describe("probeLocalModel", () => {
   it("never asks for thinking, whatever the config says", async () => {
     const captured: Captured = { calls: 0 };
@@ -379,5 +557,27 @@ describe("localModelConfig", () => {
     assert.equal(thinkingOf(config), "low");
     // Configs built by hand need not name an effort.
     assert.equal(thinkingOf(CONFIG), "off");
+  });
+
+  it("points the capture at the plugin data directory only while the host switched it on", () => {
+    const values = {
+      localModelBaseUrl: CONFIG.baseUrl,
+      localModelApiKey: CONFIG.apiKey,
+      localModelId: CONFIG.modelId,
+      localModelThinking: "off" as const,
+    };
+    const dataDir = "/tmp/lark-bot-data";
+    // Settings saved before v5 carry no capture switch at all.
+    assert.deepEqual(localModelConfig(values, { pluginDataDir: dataDir }), { ...CONFIG, thinking: "off" });
+    assert.deepEqual(localModelConfig({ ...values, localModelCapture: false }, { pluginDataDir: dataDir }), {
+      ...CONFIG,
+      thinking: "off",
+    });
+    assert.deepEqual(localModelConfig({ ...values, localModelCapture: true }), { ...CONFIG, thinking: "off" });
+    assert.deepEqual(localModelConfig({ ...values, localModelCapture: true }, { pluginDataDir: dataDir }), {
+      ...CONFIG,
+      thinking: "off",
+      captureDir: join(dataDir, LOCAL_CAPTURE_DIRNAME),
+    });
   });
 });

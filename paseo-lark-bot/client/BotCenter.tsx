@@ -2001,6 +2001,12 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                 <Text style={{ fontSize: 11, color: colors().foregroundMuted, lineHeight: 17 }}>
                   「测试连接」用的是输入框里的当前值，不必先保存，也不受思考深度影响。改写和跟踪判断都不创建一次性智能体、不带工具。本地模型连不上、超时或接口地址留空时自动回退：改写发原文，跟踪判断回退关键词或保持处理中。
                 </Text>
+                <ToggleRow
+                  label="采集调用数据（用于评测）"
+                  hint="把每次回复改写、跟踪判断发给本地模型的内容和模型的回答保存在本机插件数据目录（lark-bot/local-model-captures/），每类最多保留最近 2000 条，不上传；换模型、换量化或调提示词时拿同一批真实输入做对比。记录包含群聊原文，关闭开关只停止新增，已有文件需手动删除"
+                  value={draft.localModelCapture}
+                  onChange={(value) => patchDraft({ localModelCapture: value })}
+                />
               </>
             ) : null}
           </Card>

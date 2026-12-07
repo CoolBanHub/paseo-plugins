@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
+import { readLocalModelCaptures } from "../server/local-capture.ts";
 import {
   classifyIssueWithModel,
   reviewConsultationWithModel,
@@ -283,6 +287,44 @@ describe("tracking AI passes on the local model", () => {
     assert.equal(logs.length, 1);
     assert.match(logs[0]!.message, /^问题分类（本地模型）：\d+\.\d+s$/u);
     assert.equal(logs[0]!.detail, "输入 412 · 输出 38 token");
+  });
+
+  it("records each pass under its own kind, with the chat and the topic", async () => {
+    const dir = join(mkdtempSync(join(tmpdir(), "lark-bot-classifier-capture-")), "local-model-captures");
+    try {
+      await classifyIssueWithModel({
+        local: { ...local, captureDir: dir },
+        chatId: "oc_group",
+        topicKey: "om_root",
+        text: "邀请码能不能改成一次性的？",
+        fetchImpl: localFetch({}, () =>
+          answer('{"track":true,"type":"需求","reason":"要求改成一次性"}'),
+        ),
+      });
+      await reviewConsultationWithModel({
+        local: { ...local, captureDir: dir },
+        chatId: "oc_group",
+        topicKey: "om_root",
+        rootText: "邀请码会被破解吗",
+        comments: [{ sender: "提出人", text: "那改成一次性的" }],
+        fetchImpl: localFetch({}, () =>
+          answer('{"track":true,"type":"需求","reason":"提出人要求改成一次性"}'),
+        ),
+      });
+      const classified = readLocalModelCaptures(join(dir, "classify.jsonl"));
+      assert.deepEqual(
+        [classified.length, classified[0]?.meta, classified[0]?.request.user],
+        [1, { chatId: "oc_group", topicKey: "om_root" }, "邀请码能不能改成一次性的？"],
+      );
+      const reviewed = readLocalModelCaptures(join(dir, "consult-review.jsonl"));
+      assert.deepEqual([reviewed.length, reviewed[0]?.meta], [
+        1,
+        { chatId: "oc_group", topicKey: "om_root" },
+      ]);
+      assert.match(reviewed[0]?.request.user ?? "", /后续讨论（从旧到新）：\n- 提出人: 那改成一次性的$/u);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("reviews a consultation with the root and the labeled discussion as data", async () => {
