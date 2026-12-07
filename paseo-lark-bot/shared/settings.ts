@@ -369,6 +369,14 @@ export const chatBindingSchema = z.object({
   /** Model for the issue AI passes; empty means that provider's default. */
   issueAiModel: z.string().default(""),
   /**
+   * Run the issue AI passes (topic classification, consultation review,
+   * acceptance review) on the local OpenAI-compatible model from the global
+   * settings instead of one-shot Paseo agents. When true it wins over the
+   * other `issueAi*` fields; the settings UI keeps the choices mutually
+   * exclusive.
+   */
+  issueAiLocal: z.boolean().default(false),
+  /**
    * Reasoning effort for the issue AI passes. Empty follows the binding's
    * main agent (dsh falls back to `max` when that is unset too).
    */

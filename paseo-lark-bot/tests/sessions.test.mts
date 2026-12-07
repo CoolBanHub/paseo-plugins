@@ -95,6 +95,7 @@ const binding: ChatBinding = {
     issueRequireRelease: true,
     issueAiProvider: "",
     issueAiModel: "",
+    issueAiLocal: false,
     issueAiThinkingOptionId: "",
     issueAiPermission: "",
   issueBaseToken: "",

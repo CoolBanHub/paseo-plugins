@@ -345,6 +345,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
               issueRequireRelease: true,
               issueAiProvider: "",
               issueAiModel: "",
+              issueAiLocal: false,
               issueAiThinkingOptionId: "",
               issueAiPermission: "",
               issueBaseToken: "",
@@ -1202,14 +1203,16 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
               const issueAiPermissionLabel = issueAiPermissionId
                 ? permissionLabel(issueAiProviderInfo, issueAiPermissionId)
                 : "默认";
-              const issueAiModelValue = !chat.issueAiProvider
-                ? "跟随绑定主模型"
-                : `${issueAiProviderInfo?.label ?? chat.issueAiProvider} · ${
-                    !chat.issueAiModel
-                      ? "默认"
-                      : issueAiProviderInfo?.models.find((model) => model.id === chat.issueAiModel)?.label ??
-                        `${unknownIssueAiModel}（未在列表）`
-                  } · ${issueAiThinkingLabel} · ${issueAiPermissionLabel}`;
+              const issueAiModelValue = chat.issueAiLocal
+                ? `本地模型${draft.localModelId.trim() ? ` · ${draft.localModelId.trim()}` : ""}`
+                : !chat.issueAiProvider
+                  ? "跟随绑定主模型"
+                  : `${issueAiProviderInfo?.label ?? chat.issueAiProvider} · ${
+                      !chat.issueAiModel
+                        ? "默认"
+                        : issueAiProviderInfo?.models.find((model) => model.id === chat.issueAiModel)?.label ??
+                          `${unknownIssueAiModel}（未在列表）`
+                    } · ${issueAiThinkingLabel} · ${issueAiPermissionLabel}`;
               const memberCatalog = memberCatalogs[chat.chatId];
               const addableAcceptUsers = (memberCatalog?.members ?? []).filter(
                 (member) => !chat.issueAcceptUsers.some((user) => user.openId === member.openId),
@@ -1279,10 +1282,11 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                           label="跟踪 AI 模型"
                           value={issueAiModelValue}
                           tone={
-                            unknownIssueAiProvider ||
-                            unknownIssueAiModel ||
-                            unknownIssueAiThinking ||
-                            unknownIssueAiPermission
+                            !chat.issueAiLocal &&
+                            (unknownIssueAiProvider ||
+                              unknownIssueAiModel ||
+                              unknownIssueAiThinking ||
+                              unknownIssueAiPermission)
                               ? "warning"
                               : "default"
                           }
@@ -1294,56 +1298,72 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                             }))
                           }
                         >
-                          {providers.length > 0 ? (
-                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                            <ChoicePill
+                              label="跟随绑定主模型"
+                              active={!chat.issueAiProvider && !chat.issueAiLocal}
+                              onPress={() =>
+                                patchBinding(chat.chatId, {
+                                  issueAiProvider: "",
+                                  issueAiModel: "",
+                                  issueAiLocal: false,
+                                  issueAiThinkingOptionId: "",
+                                  issueAiPermission: "",
+                                })
+                              }
+                            />
+                            <ChoicePill
+                              label="本地模型"
+                              active={chat.issueAiLocal}
+                              onPress={() =>
+                                patchBinding(chat.chatId, {
+                                  issueAiLocal: true,
+                                  issueAiProvider: "",
+                                  issueAiModel: "",
+                                  issueAiThinkingOptionId: "",
+                                  issueAiPermission: "",
+                                })
+                              }
+                            />
+                            {providers.map((candidate) => (
                               <ChoicePill
-                                label="跟随绑定主模型"
-                                active={!chat.issueAiProvider}
+                                key={candidate.id}
+                                label={candidate.label}
+                                active={chat.issueAiProvider === candidate.id}
                                 onPress={() =>
                                   patchBinding(chat.chatId, {
-                                    issueAiProvider: "",
+                                    issueAiProvider: candidate.id,
                                     issueAiModel: "",
+                                    issueAiLocal: false,
                                     issueAiThinkingOptionId: "",
                                     issueAiPermission: "",
                                   })
                                 }
                               />
-                              {providers.map((candidate) => (
-                                <ChoicePill
-                                  key={candidate.id}
-                                  label={candidate.label}
-                                  active={chat.issueAiProvider === candidate.id}
-                                  onPress={() =>
-                                    patchBinding(chat.chatId, {
-                                      issueAiProvider: candidate.id,
-                                      issueAiModel: "",
-                                      issueAiThinkingOptionId: "",
-                                      issueAiPermission: "",
-                                    })
-                                  }
-                                />
-                              ))}
-                              {unknownIssueAiProvider ? (
-                                <ChoicePill
-                                  label={`${unknownIssueAiProvider}（未在列表）`}
-                                  active
-                                  onPress={() =>
-                                    patchBinding(chat.chatId, {
-                                      issueAiProvider: "",
-                                      issueAiModel: "",
-                                      issueAiThinkingOptionId: "",
-                                      issueAiPermission: "",
-                                    })
-                                  }
-                                />
-                              ) : null}
-                            </View>
-                          ) : (
+                            ))}
+                            {unknownIssueAiProvider ? (
+                              <ChoicePill
+                                label={`${unknownIssueAiProvider}（未在列表）`}
+                                active
+                                onPress={() =>
+                                  patchBinding(chat.chatId, {
+                                    issueAiProvider: "",
+                                    issueAiModel: "",
+                                    issueAiLocal: false,
+                                    issueAiThinkingOptionId: "",
+                                    issueAiPermission: "",
+                                  })
+                                }
+                              />
+                            ) : null}
+                          </View>
+                          {providers.length === 0 ? (
                             <Text style={{ fontSize: 12, color: colors().foregroundMuted }}>
-                              未获取到 provider 列表；留空跟随绑定主模型。
+                              未获取到 provider 列表；可选本地模型，或留空跟随绑定主模型。
                             </Text>
-                          )}
-                          {chat.issueAiProvider &&
+                          ) : null}
+                          {!chat.issueAiLocal &&
+                          chat.issueAiProvider &&
                           ((issueAiProviderInfo?.models.length ?? 0) > 0 || unknownIssueAiModel) ? (
                             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                               <ChoicePill
@@ -1383,7 +1403,8 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                               ) : null}
                             </View>
                           ) : null}
-                          {issueAiThinkingOptions.length > 0 || unknownIssueAiThinking ? (
+                          {!chat.issueAiLocal &&
+                          (issueAiThinkingOptions.length > 0 || unknownIssueAiThinking) ? (
                             <View style={{ gap: 6 }}>
                               <Text
                                 style={{
@@ -1430,7 +1451,8 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                               </View>
                             </View>
                           ) : null}
-                          {issueAiPermissionOptions.length > 0 || unknownIssueAiPermission ? (
+                          {!chat.issueAiLocal &&
+                          (issueAiPermissionOptions.length > 0 || unknownIssueAiPermission) ? (
                             <View style={{ gap: 6 }}>
                               <Text
                                 style={{
@@ -1474,7 +1496,9 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                             </View>
                           ) : null}
                           <Text style={{ fontSize: 11, color: colors().foregroundMuted }}>
-                            上面两个 AI 判断都用这个模型；分类只是取舍与打标，适合选便宜快的小模型。思考深度和权限留空时跟随绑定主模型（dsh 未选时为 Max / 完全权限）。
+                            {chat.issueAiLocal
+                              ? "两个 AI 判断都直接发给「全局设置 → 本地模型」里的接口：不创建一次性智能体，不带工具、不思考，要求输出 JSON，通常 1–3 秒。判断失败时分类回退关键词，可验收判断保持处理中。"
+                              : "上面两个 AI 判断都用这个模型；分类只是取舍与打标，适合选便宜快的小模型。思考深度和权限留空时跟随绑定主模型（dsh 未选时为 Max / 完全权限）。"}
                           </Text>
                         </SelectRow>
                       ) : null}

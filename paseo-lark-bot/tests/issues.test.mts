@@ -51,6 +51,7 @@ function binding(overrides: Partial<ChatBinding> = {}): ChatBinding {
     issueRequireRelease: true,
     issueAiProvider: "",
     issueAiModel: "",
+    issueAiLocal: false,
     issueAiThinkingOptionId: "",
     issueAiPermission: "",
     issueBaseToken: "bascnTest",

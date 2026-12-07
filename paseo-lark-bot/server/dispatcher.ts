@@ -138,6 +138,7 @@ import {
   issueAiHelperConfig,
   issueAiModelChoice,
   issueRecordUrl,
+  type IssueAiTarget,
   type IssueHelperRequest,
   type IssueRecord,
   type IssueStatus,
@@ -221,6 +222,8 @@ export interface DispatcherOptions {
   rewriteReply?: (options: RewriteReplyOptions) => Promise<string | null>;
   /** Injectable local-model rewriter for tests; defaults to rewriteReplyWithLocalModel. */
   rewriteReplyLocal?: (options: LocalRewriteOptions) => Promise<string | null>;
+  /** Injectable fetch for the local-model tracking AI passes; defaults to the global fetch. */
+  localModelFetch?: typeof fetch;
   /** Injectable interactive-card sender for tests. */
   replyCard?: (options: {
     cliPath: string;
@@ -749,6 +752,36 @@ export function createDispatcher(options: DispatcherOptions) {
       failureMessage: `workspace 不可用，跳过${purpose}：`,
       log,
     });
+  }
+
+  /**
+   * Where a tracking AI pass runs: one request to the local endpoint when
+   * the binding opts in, otherwise a throwaway agent on the resolved
+   * provider inside the chat's helper workspace.
+   */
+  async function issueAiTarget(
+    binding: ChatBinding,
+    cwd: string,
+    purpose: string,
+  ): Promise<IssueAiTarget> {
+    if (binding.issueAiLocal) {
+      return {
+        local: localModelConfig(await options.readValues()),
+        fetchImpl: options.localModelFetch,
+      };
+    }
+    const issueAi = issueAiModelChoice(binding);
+    const provider = options.resolveProvider
+      ? await options.resolveProvider(issueAi.provider, issueAi.model)
+      : issueAi.provider;
+    const workspace = await helperWorkspace(binding.chatId, binding.chatName, cwd, purpose);
+    return {
+      ...issueAiHelperConfig(binding, provider),
+      paseo: options.paseo,
+      workspace,
+      provider,
+      cwd,
+    };
   }
 
   /** Returns false when this message was already delivered. Bounded LRU. */
@@ -1361,21 +1394,9 @@ export function createDispatcher(options: DispatcherOptions) {
       const comments = recentIssueComments(topicKey, rootDetail?.senderOpenId ?? null);
       let type: IssueType;
       if (binding.issueAiClassify) {
-        const cwd = resolveCwd(binding.cwd);
-        const issueAi = issueAiModelChoice(binding);
-        const provider = options.resolveProvider
-          ? await options.resolveProvider(issueAi.provider, issueAi.model)
-          : issueAi.provider;
-        const helperConfig = issueAiHelperConfig(binding, provider);
-        const workspace = await helperWorkspace(binding.chatId, binding.chatName, cwd, "咨询话题复核");
+        const target = await issueAiTarget(binding, resolveCwd(binding.cwd), "咨询话题复核");
         const result = await reviewConsultationWithModel({
-          paseo: options.paseo,
-          workspace,
-          provider,
-          thinkingOptionId: helperConfig.thinkingOptionId,
-          modeId: helperConfig.modeId,
-          providerOptions: helperConfig.providerOptions,
-          cwd,
+          ...target,
           chatId: binding.chatId,
           topicKey,
           rootText,
@@ -1450,25 +1471,14 @@ export function createDispatcher(options: DispatcherOptions) {
     issueStatusReviewing.add(record.recordId);
     try {
       const cwd = resolveCwd(binding.cwd);
-      const issueAi = issueAiModelChoice(binding);
-      const provider = options.resolveProvider
-        ? await options.resolveProvider(issueAi.provider, issueAi.model)
-        : issueAi.provider;
-      const workspace = await helperWorkspace(binding.chatId, binding.chatName, cwd, "问题状态判断");
+      const target = await issueAiTarget(binding, cwd, "问题状态判断");
       const rootDetail = await readThreadRootDetail(cliPath, record.rootMessageId).catch(
         () => null,
       );
       const comments = recentIssueComments(topicKey, record.requesterOpenId);
       if (comments.length === 0) return;
-      const helperConfig = issueAiHelperConfig(binding, provider);
       const review = await reviewIssueStatusWithModel({
-        paseo: options.paseo,
-        workspace,
-        provider,
-        thinkingOptionId: helperConfig.thinkingOptionId,
-        modeId: helperConfig.modeId,
-        providerOptions: helperConfig.providerOptions,
-        cwd,
+        ...target,
         chatId: binding.chatId,
         topicKey,
         rootText: rootDetail?.text ?? record.title,
@@ -1682,27 +1692,10 @@ export function createDispatcher(options: DispatcherOptions) {
       }
       issueStatusReviewing.add(current.recordId);
       try {
-        const cwd = resolveCwd(binding.cwd);
-        const issueAi = issueAiModelChoice(binding);
-        const provider = options.resolveProvider
-          ? await options.resolveProvider(issueAi.provider, issueAi.model)
-          : issueAi.provider;
-        const workspace = await helperWorkspace(
-          binding.chatId,
-          binding.chatName,
-          cwd,
-          "问题验收判断",
-        );
-        const helperConfig = issueAiHelperConfig(binding, provider);
+        const target = await issueAiTarget(binding, resolveCwd(binding.cwd), "问题验收判断");
         const review = await reviewIssueStatusWithModel({
           mode: "turn",
-          paseo: options.paseo,
-          workspace,
-          provider,
-          thinkingOptionId: helperConfig.thinkingOptionId,
-          modeId: helperConfig.modeId,
-          providerOptions: helperConfig.providerOptions,
-          cwd,
+          ...target,
           chatId,
           topicKey,
           rootText: current.title,

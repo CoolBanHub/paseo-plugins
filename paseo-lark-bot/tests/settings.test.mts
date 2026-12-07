@@ -36,6 +36,7 @@ describe("chat binding schema", () => {
     assert.equal(binding.issueAiStatusReview, true);
     assert.equal(binding.issueAiProvider, "");
     assert.equal(binding.issueAiModel, "");
+    assert.equal(binding.issueAiLocal, false);
     assert.equal(binding.issueAiThinkingOptionId, "");
     assert.equal(binding.issueAiPermission, "");
     assert.equal(binding.issueReactionAccept, true);
@@ -84,6 +85,13 @@ describe("chat binding schema", () => {
     assert.equal(cleared.localModelBaseUrl, "");
     assert.equal(cleared.localModelApiKey, "");
     assert.equal(cleared.localModelId, "");
+  });
+
+  it("lets a binding send its tracking AI to the local model", () => {
+    const binding = botValuesSchema.parse({
+      chats: [{ chatId: "oc_group", provider: "dsh", issueAiLocal: true }],
+    }).chats[0];
+    assert.equal(binding.issueAiLocal, true);
   });
 
   it("accepts an independent model for the issue AI passes", () => {

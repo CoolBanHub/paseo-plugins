@@ -59,6 +59,7 @@ function baseValues(overrides: Partial<BotValues> = {}): BotValues {
     issueRequireRelease: true,
     issueAiProvider: "",
     issueAiModel: "",
+    issueAiLocal: false,
     issueAiThinkingOptionId: "",
     issueAiPermission: "",
         issueBaseToken: "",
@@ -328,6 +329,28 @@ async function flush(): Promise<void> {
   for (let i = 0; i < 8; i += 1) {
     await new Promise((resolve) => setImmediate(resolve));
   }
+}
+
+/**
+ * Stands in for the local endpoint: records the request's user message and
+ * answers with `content`, or with a bare `status` when one is given.
+ */
+function localModelFetch(
+  content: string | null,
+  prompts: string[],
+  status = 200,
+): typeof fetch {
+  return (async (_input: unknown, init?: RequestInit) => {
+    prompts.push(JSON.parse(String(init?.body)).messages[1].content);
+    if (status !== 200) return new Response("", { status });
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 400, completion_tokens: 30 },
+      }),
+      { status: 200 },
+    );
+  }) as unknown as typeof fetch;
 }
 
 describe("createDispatcher", () => {
@@ -1780,6 +1803,7 @@ describe("p2p and delivery hygiene", () => {
     issueRequireRelease: true,
     issueAiProvider: "",
     issueAiModel: "",
+    issueAiLocal: false,
     issueAiThinkingOptionId: "",
     issueAiPermission: "",
         issueBaseToken: "",
@@ -2599,10 +2623,15 @@ describe("issue acceptance card ordering", () => {
       throwOnRun?: boolean;
       requireRelease?: boolean;
       aiReview?: boolean;
+      /** Send the review to the local model instead of a helper agent. */
+      local?: boolean;
+      /** With `local`: answer with this HTTP status instead of `lastMessage`. */
+      localStatus?: number;
     } = {},
-  ): { h: Harness; order: string[]; prompts: string[] } {
+  ): { h: Harness; order: string[]; prompts: string[]; agentTitles: string[] } {
     const order: string[] = [];
     const prompts: string[] = [];
+    const agentTitles: string[] = [];
     const record: IssueRecord = {
       recordId: "rec_turn_review",
       chatId: "oc_group",
@@ -2622,7 +2651,9 @@ describe("issue acceptance card ordering", () => {
     const paseo = {
       agents: {
         create: async (request: { title?: string | null }) => {
+          agentTitles.push(request.title ?? "");
           if (request.title === "问题状态判断") {
+            if (options.local) throw new Error("a local review must not create an agent");
             return {
               id: "helper-review",
               send: async () => {},
@@ -2664,10 +2695,14 @@ describe("issue acceptance card ordering", () => {
       // has its own cases below.
       issueRequireRelease: options.requireRelease ?? false,
       ...(options.aiReview === undefined ? {} : { issueAiStatusReview: options.aiReview }),
+      ...(options.local ? { issueAiLocal: true } : {}),
     };
     const h = makeHarness(values, {
       paseo,
       issueTracker: tracker,
+      ...(options.local
+        ? { localModelFetch: localModelFetch(lastMessage, prompts, options.localStatus) }
+        : {}),
       reply: async () => {
         order.push("reply");
         return null;
@@ -2677,8 +2712,36 @@ describe("issue acceptance card ordering", () => {
         return "om_card_1";
       },
     });
-    return { h, order, prompts };
+    return { h, order, prompts, agentTitles };
   }
+
+  it("reviews the turn on the local model without creating a helper agent", async () => {
+    const { h, order, prompts, agentTitles } = turnReviewHarness(
+      '{"done":true,"summary":"已部署到 TEST 并验证","reason":"有构建与接口验证"}',
+      { local: true },
+    );
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded("agent-1", "已完成并部署到 TEST，构建通过。"));
+    await flush();
+    assert.equal(prompts.length, 1);
+    // Only the data travels in the user message; the rules are the system prompt.
+    assert.match(prompts[0]!, /^当前状态：处理中\n话题根消息：/u);
+    assert.match(prompts[0]!, /本轮最终回答：\n已完成并部署到 TEST，构建通过。$/u);
+    assert.doesNotMatch(prompts[0]!, /只输出一个 JSON 对象/u);
+    assert.equal(agentTitles.length, 1, "only the main turn's agent exists");
+    assert.deepEqual(order, ["reply", "markDone", "card"]);
+  });
+
+  it("keeps 处理中 when the local review cannot be reached", async () => {
+    const { h, order, prompts } = turnReviewHarness(null, { local: true, localStatus: 503 });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded("agent-1", "已完成并部署到 TEST，构建通过。"));
+    await flush();
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(order, ["reply", "progress"]);
+  });
 
   it("sends the card only when the AI confirms the turn is really done", async () => {
     const { h, order, prompts } = turnReviewHarness(
@@ -2882,20 +2945,29 @@ describe("ambient issue status review", () => {
     status?: IssueRecord["status"];
     lastMessage: string;
     requireRelease?: boolean;
+    /** Send the review to the local model instead of a helper agent. */
+    local?: boolean;
+    /** With `local`: answer with this HTTP status instead of `lastMessage`. */
+    localStatus?: number;
   }) {
     const record = issueRecord(options.status ?? "待处理");
     const prompts: string[] = [];
+    const agentTitles: string[] = [];
     let markDoneCalls = 0;
     const paseo = {
       agents: {
-        create: async () => ({
-          id: "helper-1",
-          send: async () => {},
-          run: async (text: string) => {
-            prompts.push(text);
-            return { status: "idle" as const, error: null, lastMessage: options.lastMessage };
-          },
-        }),
+        create: async (request: { title?: string | null }) => {
+          agentTitles.push(request.title ?? "");
+          if (options.local) throw new Error("a local review must not create an agent");
+          return ({
+            id: "helper-1",
+            send: async () => {},
+            run: async (text: string) => {
+              prompts.push(text);
+              return { status: "idle" as const, error: null, lastMessage: options.lastMessage };
+            },
+          });
+        },
         ref: () => {
           throw new Error("unexpected agent ref");
         },
@@ -2910,17 +2982,69 @@ describe("ambient issue status review", () => {
         return { ...record, status: "待验收" as const };
       },
     } as unknown as IssueTracker;
-    const h = makeHarness(ambientValues(options.requireRelease), {
+    const values = ambientValues(options.requireRelease);
+    if (options.local) values.chats[0] = { ...values.chats[0]!, issueAiLocal: true };
+    const h = makeHarness(values, {
       paseo,
       issueTracker: tracker,
+      ...(options.local
+        ? { localModelFetch: localModelFetch(options.lastMessage, prompts, options.localStatus) }
+        : {}),
       readThreadRootDetail: async () => ({
         text: "打赏鸡腿后老板和打手的订单详细页面加提示，可以参考以下例图",
         senderOpenId: "ou_requester",
         senderName: "李丁",
       }),
     });
-    return { h, prompts, markDoneCalls: () => markDoneCalls };
+    return { h, prompts, agentTitles, markDoneCalls: () => markDoneCalls };
   }
+
+  it("moves a 待处理 record to 待验收 from a local review of a release comment", async () => {
+    const { h, prompts, agentTitles, markDoneCalls } = statusReviewHarness({
+      local: true,
+      requireRelease: true,
+      lastMessage: '{"done":true,"summary":"提示已上测试环境","reason":"成员回复已上测试"}',
+    });
+    await h.dispatch.handleMessageEvent(
+      groupEvent({
+        message_id: "om_released_local",
+        root_id: "om_root",
+        sender_id: "ou_dev",
+        content: "订单头部的提示已上测试环境，麻烦验证",
+        mentions: [],
+      }),
+    );
+    await flush();
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0]!, /^当前状态：待处理\n话题根消息：/u);
+    assert.match(prompts[0]!, /最近评论（从旧到新）：\n- .*订单头部的提示已上测试环境/u);
+    assert.deepEqual(agentTitles, [], "a local review creates no agent at all");
+    assert.equal(markDoneCalls(), 1);
+    assert.equal(h.cards.length, 1);
+    assert.match(JSON.stringify(h.cards[0]?.card), /待验收/u);
+  });
+
+  it("leaves the record alone when the local review cannot be reached", async () => {
+    const { h, prompts, markDoneCalls } = statusReviewHarness({
+      local: true,
+      localStatus: 401,
+      requireRelease: true,
+      lastMessage: '{"done":true,"summary":"x","reason":"y"}',
+    });
+    await h.dispatch.handleMessageEvent(
+      groupEvent({
+        message_id: "om_released_local",
+        root_id: "om_root",
+        sender_id: "ou_dev",
+        content: "订单头部的提示已上测试环境，麻烦验证",
+        mentions: [],
+      }),
+    );
+    await flush();
+    assert.equal(prompts.length, 1);
+    assert.equal(markDoneCalls(), 0);
+    assert.equal(h.cards.length, 0);
+  });
 
   it("moves a 待处理 record to 待验收 when an ambient reply says 已新增", async () => {
     const { h, prompts, markDoneCalls } = statusReviewHarness({
@@ -3077,6 +3201,10 @@ describe("consultation promotion", () => {
     binding?: Partial<ChatBinding>;
     /** Held promise: the review's model call only returns once it resolves. */
     holdRun?: Promise<void>;
+    /** Send the review to the local model instead of a helper agent. */
+    local?: boolean;
+    /** With `local`: answer with this HTTP status instead of `lastMessage`. */
+    localStatus?: number;
   }) {
     const record: IssueRecord = {
       recordId: "rec_promoted",
@@ -3102,6 +3230,7 @@ describe("consultation promotion", () => {
       agents: {
         create: async (request: { title?: string | null }) => {
           if (request.title === "咨询话题复核") {
+            if (options.local) throw new Error("a local review must not create an agent");
             return {
               id: "helper-consultation",
               send: async () => {},
@@ -3146,17 +3275,54 @@ describe("consultation promotion", () => {
         return { ...record, status: "待验收" as const };
       },
     } as unknown as IssueTracker;
-    const h = makeHarness(consultationValues(options.binding), {
-      paseo,
-      issueTracker: tracker,
-      readThreadRootDetail: async () => ({
-        text: ROOT_TEXT,
-        senderOpenId: "ou_user",
-        senderName: "赖大昌",
+    const h = makeHarness(
+      consultationValues({
+        ...options.binding,
+        ...(options.local ? { issueAiLocal: true } : {}),
       }),
-    });
+      {
+        paseo,
+        issueTracker: tracker,
+        ...(options.local
+          ? { localModelFetch: localModelFetch(options.lastMessage, prompts, options.localStatus) }
+          : {}),
+        readThreadRootDetail: async () => ({
+          text: ROOT_TEXT,
+          senderOpenId: "ou_user",
+          senderName: "赖大昌",
+        }),
+      },
+    );
     return { h, order, prompts, registrations };
   }
+
+  it("registers a consultation from a local review, with the discussion as data", async () => {
+    const { h, order, prompts, registrations } = promotionHarness({
+      local: true,
+      lastMessage: '{"track":true,"type":"需求","reason":"提出人要求改成一次性"}',
+    });
+    await h.dispatch.handleMessageEvent(followUp("om_follow_local", "那改成一次性的"));
+    await flush();
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0]!, /^话题内容：\n.*邀请码会被人破解拿去用吗/u, "the root reaches the review");
+    assert.match(prompts[0]!, /后续讨论（从旧到新）：\n- .*那改成一次性的$/u);
+    assert.doesNotMatch(prompts[0]!, /只输出一个 JSON 对象/u);
+    assert.deepEqual(registrations, ["需求"]);
+    assert.deepEqual(order, ["register", "markWorking"]);
+  });
+
+  it("keeps the consultation unregistered when the local review cannot be reached", async () => {
+    const { h, order, prompts, registrations } = promotionHarness({
+      local: true,
+      localStatus: 503,
+      lastMessage: '{"track":true,"type":"需求","reason":"提出人要求改成一次性"}',
+    });
+    await h.dispatch.handleMessageEvent(followUp("om_follow_local", "那改成一次性的"));
+    await flush();
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(registrations, []);
+    assert.deepEqual(order, ["markWorking"]);
+  });
 
   it("registers a consultation when a follow-up @ asks for a change", async () => {
     const { h, order, prompts, registrations } = promotionHarness({
@@ -3825,6 +3991,7 @@ describe("completion mentions", () => {
     issueRequireRelease: true,
     issueAiProvider: "",
     issueAiModel: "",
+    issueAiLocal: false,
     issueAiThinkingOptionId: "",
     issueAiPermission: "",
       issueBaseToken: "",

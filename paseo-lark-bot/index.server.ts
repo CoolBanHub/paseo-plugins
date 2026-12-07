@@ -180,6 +180,14 @@ function ensureDispatcher(
         console.log("[lark-bot] " + message, detail === undefined ? "" : detail),
       classify: async ({ text, binding, values, topicKey }) => {
         try {
+          if (binding.issueAiLocal) {
+            return await classifyIssueWithModel({
+              local: localModelConfig(values),
+              chatId: binding.chatId,
+              topicKey,
+              text,
+            });
+          }
           const issueAi = issueAiModelChoice(binding);
           const provider = await resolveProviderModel(issueAi.provider, issueAi.model);
           const helperConfig = issueAiHelperConfig(binding, provider);
@@ -321,17 +329,26 @@ export default function contribute(server: PluginServerContext) {
         providerCount = 0;
       }
     }
-    // The local rewrite degrades to "send the original" without a word in
-    // the chat, so surface the endpoint's reachability whenever a chat relies on it.
-    const localModelChats = values.chats.filter((chat) => chat.rewriteLocal && chat.replyRewrite !== "off").length;
-    let localModelCheck: DoctorCheck | null = null;if (localModelChats > 0) {
+    // A local pass that cannot reach its endpoint degrades without a word in
+    // the chat (rewrite: original reply; tracking AI: keyword fallback or
+    // status left as is), so surface reachability whenever a chat relies on it.
+    const localRewriteChats = values.chats.filter((chat) => chat.rewriteLocal && chat.replyRewrite !== "off").length;
+    const localIssueAiChats = values.chats.filter(
+      (chat) => chat.issueAiLocal && (chat.issueAiClassify || chat.issueAiStatusReview),
+    ).length;
+    const localModelUses = [
+      ...(localRewriteChats > 0 ? [`${localRewriteChats} 个会话的回复改写`] : []),
+      ...(localIssueAiChats > 0 ? [`${localIssueAiChats} 个会话的跟踪判断`] : []),
+    ];
+    let localModelCheck: DoctorCheck | null = null;
+    if (localModelUses.length > 0) {
       const probe = await probeLocalModel(localModelConfig(values), { timeoutMs: 8_000 });
       localModelCheck = {
         level: probe.ok ? "pass" : "warn",
         label: "本地模型",
         detail: probe.ok
-          ? `${probe.detail}；${localModelChats} 个会话的回复改写走本地模型`
-          : `${probe.detail}；${localModelChats} 个会话的回复改写会直接发原文`,
+          ? `${probe.detail}；${localModelUses.join("、")}走本地模型`
+          : `${probe.detail}；${localModelUses.join("、")}将回退（改写发原文，跟踪判断回退关键词或保持处理中）`,
       };
     }
     return renderDoctorReport(

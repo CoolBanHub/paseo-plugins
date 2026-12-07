@@ -15,6 +15,8 @@ import type { LarkMessageEvent } from "./lark-events.ts";
 import { parseLarkJson, readMessageDetail, readRawContent, resolveLarkCli, type LarkPayload, type MessageDetail } from "./lark.ts";
 import { sanitizeTopicText } from "./format.ts";
 import type { IssueClassification } from "./issue-classifier.ts";
+import type { LocalModelConfig } from "./local-model.ts";
+import type { SessionPaseoApi, SessionWorkspaceHandle } from "./sessions.ts";
 import { collectImageKeys, downloadMessageResource } from "./media.ts";
 
 const execFileAsync = promisify(execFile);
@@ -98,6 +100,42 @@ export function issueAiHelperConfig(
   if (permission) config.modeId = permission;
   return config;
 }
+
+/**
+ * Where a tracking AI pass runs (classification, consultation review,
+ * acceptance review). With `local` the pass is one plain request to the
+ * local endpoint; otherwise a throwaway agent on a Paseo provider inside the
+ * chat's helper workspace.
+ */
+export type IssueAiTarget =
+  | {
+      local: LocalModelConfig;
+      /** Injectable for tests; defaults to the global fetch. */
+      fetchImpl?: typeof fetch;
+      paseo?: undefined;
+      workspace?: undefined;
+      provider?: undefined;
+      cwd?: undefined;
+      thinkingOptionId?: undefined;
+      modeId?: undefined;
+      providerOptions?: undefined;
+    }
+  | {
+      local?: undefined;
+      fetchImpl?: undefined;
+      paseo: SessionPaseoApi;
+      /** Topic workspace; helpers never create a standalone workspace. */
+      workspace?: SessionWorkspaceHandle | null;
+      /** Resolved provider id in `provider/model` form. */
+      provider: string;
+      cwd: string;
+      /** dsh reasoning effort; omitted for providers without one. */
+      thinkingOptionId?: string;
+      /** Provider mode (non-dsh permission); omitted when unset. */
+      modeId?: string;
+      /** Provider-specific feature values (dsh permission preset). */
+      providerOptions?: Record<string, unknown>;
+    };
 
 /**
  * Cheap first-pass classification for topic titles. It is deliberately local

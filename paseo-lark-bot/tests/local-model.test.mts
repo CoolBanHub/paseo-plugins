@@ -4,6 +4,7 @@ import {
   chatWithLocalModel,
   localModelConfig,
   probeLocalModel,
+  requestLocalJson,
   stripLeadingReasoning,
 } from "../server/local-model.ts";
 
@@ -223,6 +224,65 @@ describe("chatWithLocalModel", () => {
     const otherScheme = await chatWithLocalModel({ ...REQUEST, config: { ...CONFIG, baseUrl: "ftp://127.0.0.1/v1" }, fetchImpl });
     assert.match(otherScheme.ok ? "" : otherScheme.reason, /只支持 http \/ https/);
     assert.equal(captured.calls, 0);
+  });
+
+  it("asks for constrained JSON only when asked", async () => {
+    const plain: Captured = { calls: 0 };
+    await chatWithLocalModel({ ...REQUEST, fetchImpl: fakeFetch(plain, () => completion("ok")) });
+    assert.equal("response_format" in JSON.parse(String(plain.init?.body)), false);
+
+    const constrained: Captured = { calls: 0 };
+    await chatWithLocalModel({
+      ...REQUEST,
+      json: true,
+      fetchImpl: fakeFetch(constrained, () => completion('{"a":1}')),
+    });
+    assert.deepEqual(JSON.parse(String(constrained.init?.body)).response_format, { type: "json_object" });
+  });
+});
+
+describe("requestLocalJson", () => {
+  function logInto(logs: string[]) {
+    return (message: string, detail?: unknown) =>
+      logs.push(message + (detail === undefined ? "" : " | " + String(detail)));
+  }
+
+  it("sends one constrained request and logs the latency and usage", async () => {
+    const captured: Captured = { calls: 0 };
+    const logs: string[] = [];
+    const result = await requestLocalJson({
+      config: CONFIG,
+      system: "规则",
+      user: "内容",
+      label: "问题分类",
+      fetchImpl: fakeFetch(captured, () => completion('{"track":true}')),
+      log: logInto(logs),
+    });
+    assert.ok(result.ok);
+    assert.equal(result.text, '{"track":true}');
+    const body = JSON.parse(String(captured.init?.body));
+    assert.deepEqual(body.response_format, { type: "json_object" });
+    assert.equal(body.max_tokens, 1024);
+    assert.deepEqual(
+      body.messages.map((message: { content: string }) => message.content),
+      ["规则", "内容"],
+    );
+    assert.deepEqual(logs, ["问题分类（本地模型）：0.0s | 输入 841 · 输出 251 token"]);
+  });
+
+  it("hands the failure back for the caller to word, without logging", async () => {
+    const logs: string[] = [];
+    const result = await requestLocalJson({
+      config: CONFIG,
+      system: "规则",
+      user: "内容",
+      label: "问题分类",
+      fetchImpl: fakeFetch({ calls: 0 }, () => new Response("", { status: 503 })),
+      log: logInto(logs),
+    });
+    assert.ok(!result.ok);
+    assert.match(result.reason, /未就绪/);
+    assert.deepEqual(logs, []);
   });
 });
 

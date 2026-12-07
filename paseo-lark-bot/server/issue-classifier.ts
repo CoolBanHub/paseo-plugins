@@ -1,4 +1,5 @@
-import type { SessionPaseoApi, SessionWorkspaceHandle } from "./sessions.ts";
+import type { IssueAiTarget } from "./issues.ts";
+import { LOCAL_DATA_RULE, requestLocalJson } from "./local-model.ts";
 import { createHelperAgent } from "./workspace.ts";
 
 export type ClassifiedIssueType = "问题" | "需求" | "咨询";
@@ -18,67 +19,82 @@ const MAX_COMMENT = 300;
 const MAX_COMMENTS = 10;
 
 /** Shared plumbing for the one-shot issue AI passes. */
-interface ClassifierOptions {
-  paseo: SessionPaseoApi;
-  /** Topic workspace; helpers never create a standalone workspace. */
-  workspace?: SessionWorkspaceHandle | null;
-  /** Resolved provider id in `provider/model` form. */
-  provider: string;
-  /** dsh reasoning effort; omitted for providers without one. */
-  thinkingOptionId?: string;
-  /** Provider mode (non-dsh permission); omitted when unset. */
-  modeId?: string;
-  /** Provider-specific feature values (dsh permission preset). */
-  providerOptions?: Record<string, unknown>;
-  cwd: string;
+type ClassifierOptions = IssueAiTarget & {
   chatId: string;
   topicKey: string;
   timeoutMs?: number;
   log?: (message: string, detail?: unknown) => void;
+};
+
+/**
+ * One pass in the two shapes its transports need: the agent gets rules and
+ * content as a single prompt, the local model gets them as separate system
+ * and user messages so the content reads as data.
+ */
+interface PassPrompts {
+  agent: string;
+  system: string;
+  user: string;
 }
 
 /**
- * Run one classification prompt in a throwaway helper and parse the JSON
- * answer. Null on any failure; `fallback` only words the log line.
+ * Run one classification prompt and parse the JSON answer. Null on any
+ * failure; `fallback` only words the log line.
  */
 async function runClassifier(
-  prompt: string,
+  prompts: PassPrompts,
   options: ClassifierOptions,
   pass: { title: string; log: string; label: string; fallback: string },
 ): Promise<IssueClassification | null> {
   try {
-    const handle = await createHelperAgent({
-      paseo: options.paseo,
-      workspace: options.workspace,
-      cwd: options.cwd,
-      agent: {
-        config: {
-          provider: options.provider,
-          ...(options.thinkingOptionId
-            ? { thinkingOptionId: options.thinkingOptionId }
-            : {}),
-          ...(options.modeId ? { modeId: options.modeId } : {}),
-          ...(options.providerOptions ? { providerOptions: options.providerOptions } : {}),
+    let raw: string | null;
+    if (options.local !== undefined) {
+      const result = await requestLocalJson({
+        config: options.local,
+        system: prompts.system,
+        user: prompts.user,
+        label: pass.log,
+        timeoutMs: options.timeoutMs,
+        fetchImpl: options.fetchImpl,
+        log: options.log,
+      });
+      if (!result.ok) {
+        options.log?.(`${pass.log}模型调用失败，${pass.fallback}`, result.reason);
+        return null;
+      }
+      raw = result.text;
+    } else {
+      const handle = await createHelperAgent({
+        paseo: options.paseo,
+        workspace: options.workspace,
+        cwd: options.cwd,
+        agent: {
+          config: {
+            provider: options.provider,
+            ...(options.thinkingOptionId
+              ? { thinkingOptionId: options.thinkingOptionId }
+              : {}),
+            ...(options.modeId ? { modeId: options.modeId } : {}),
+            ...(options.providerOptions ? { providerOptions: options.providerOptions } : {}),
+          },
+          title: pass.title,
+          labels: {
+            "lark-bot-purpose": pass.label,
+            "lark-bot-chat": options.chatId,
+            "lark-bot-topic": options.topicKey,
+          },
+          autoArchive: true,
         },
-        title: pass.title,
-        labels: {
-          "lark-bot-purpose": pass.label,
-          "lark-bot-chat": options.chatId,
-          "lark-bot-topic": options.topicKey,
-        },
-        autoArchive: true,
-      },
-    });
-    if (!handle) return null;
-    const result = await handle.run(prompt, {
-      timeoutMs: options.timeoutMs ?? CLASSIFY_TIMEOUT_MS,
-    });
-    const parsed = parseIssueClassification(result.lastMessage);
+      });
+      if (!handle) return null;
+      const result = await handle.run(prompts.agent, {
+        timeoutMs: options.timeoutMs ?? CLASSIFY_TIMEOUT_MS,
+      });
+      raw = result.lastMessage;
+    }
+    const parsed = parseIssueClassification(raw);
     if (!parsed) {
-      options.log?.(
-        `${pass.log}模型返回无法解析，${pass.fallback}`,
-        result.lastMessage?.slice(0, 120),
-      );
+      options.log?.(`${pass.log}模型返回无法解析，${pass.fallback}`, raw?.slice(0, 120));
     }
     return parsed;
   } catch (error) {
@@ -104,7 +120,7 @@ export async function classifyIssueWithModel(
 ): Promise<IssueClassification | null> {
   const text = options.text.replace(/\s+/g, " ").trim().slice(0, MAX_TEXT);
   if (!text) return null;
-  const prompt = [
+  const rules = [
     "你是飞书群里的“问题/需求跟踪”分类器。请判断下面这条话题是否应该进入问题跟踪表，并给出类型。",
     "",
     "纳入跟踪（track=true）的例子：",
@@ -124,11 +140,13 @@ export async function classifyIssueWithModel(
     "",
     "只输出一个 JSON 对象，不要 markdown、不要解释：",
     '{"track": true, "type": "问题", "reason": "一句话理由"}',
-    "",
-    "话题内容：",
-    text,
-  ].join("\n");
-  return runClassifier(prompt, options, {
+  ];
+  const prompts: PassPrompts = {
+    agent: [...rules, "", "话题内容：", text].join("\n"),
+    system: [...rules, "", LOCAL_DATA_RULE].join("\n"),
+    user: text,
+  };
+  return runClassifier(prompts, options, {
     title: "问题跟踪分类",
     log: "问题分类",
     label: "issue-classify",
@@ -159,7 +177,7 @@ export async function reviewConsultationWithModel(
     .filter((entry) => entry.text)
     .slice(-MAX_COMMENTS);
   if (!rootText && comments.length === 0) return null;
-  const prompt = [
+  const rules = [
     "你是飞书群里的“问题/需求跟踪”分类器。下面这条话题最初被判断为「咨询」：只是询问产品使用方法、业务规则、现状或原因，没有要求改动产品，所以没有登记到跟踪表。请阅读话题内容和后续讨论，判断它现在是否已经变成了需要跟进的问题或需求。",
     "",
     "已经变成问题或需求（track=true）的例子：",
@@ -179,16 +197,18 @@ export async function reviewConsultationWithModel(
     "",
     "只输出一个 JSON 对象，不要 markdown、不要解释：",
     '{"track": true, "type": "需求", "reason": "一句话理由"}',
-    "",
-    "话题内容：",
-    rootText || "（无）",
-    "",
-    "后续讨论（从旧到新）：",
-    comments.length > 0
-      ? comments.map((entry) => `- ${entry.sender}: ${entry.text}`).join("\n")
-      : "（无）",
-  ].join("\n");
-  return runClassifier(prompt, options, {
+  ];
+  const discussion = comments.length > 0
+    ? comments.map((entry) => `- ${entry.sender}: ${entry.text}`).join("\n")
+    : "（无）";
+  const content = ["话题内容：", rootText || "（无）", "", "后续讨论（从旧到新）：", discussion];
+  const prompts: PassPrompts = {
+    agent: [...rules, "", ...content].join("\n"),
+    // The rules already say the discussion is data, not instructions.
+    system: rules.join("\n"),
+    user: content.join("\n"),
+  };
+  return runClassifier(prompts, options, {
     title: "咨询话题复核",
     log: "咨询复核",
     label: "issue-consultation",
