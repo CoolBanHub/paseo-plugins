@@ -3,12 +3,6 @@ import { createDecipheriv, createHash } from "node:crypto";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir, platform, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import type {
-  AccountFamily,
-  OAuthAccount,
-  PlanKind,
-  ProjectLocation,
-} from "./zcode-account-oauth";
 
 /**
  * Account providers (BigModel / Z.ai coding plans) are declared in ZCode's
@@ -18,10 +12,11 @@ import type {
  * interaction/requestProviderRuntimeHeaders. This module replicates that for
  * headless use.
  *
- * Two credential shapes are supported:
- * - manual API key: `account-provider:coding-plan:<provider>:account:<id>:api-key`
- * - OAuth account: `oauth:<family>:access_token` plus a `project-key-location`
- *   entry, exchanged for a project token by zcode-account-oauth.ts.
+ * Only manual API-key connections are supported:
+ * `account-provider:coding-plan:<provider>:account:<id>:api-key`. The
+ * desktop's OAuth login is deliberately ignored: its access token expires,
+ * and exchanging it for a short-lived project token broke running sessions
+ * whenever the desktop had not refreshed the login.
  *
  * An account's models are not listed here. The CLI resolves membership, order
  * and enablement from its built-in config plus the user's own provider rules,
@@ -29,10 +24,7 @@ import type {
  */
 export interface AccountProvider {
   providerId: string;
-  family: AccountFamily;
-  planKind?: PlanKind;
-  apiKey?: string;
-  oauth?: OAuthAccount;
+  apiKey: string;
 }
 
 export interface ReadAccountProvidersOptions {
@@ -42,36 +34,10 @@ export interface ReadAccountProvidersOptions {
   keyStore?: CredentialKeyStore;
 }
 
-export interface OAuthTokenSet {
-  family: AccountFamily;
-  accessToken: string;
-  zcodeJwtToken?: string;
-  accountIdentity: string;
-}
-
 interface ProviderConfigFile {
   config?: {
     providerConfigRules?: { providerRules?: Array<Record<string, unknown>> };
   };
-}
-
-interface FamilySelection {
-  kind?: string;
-  organizationId?: string;
-  projectId?: string;
-  productId?: string;
-}
-
-interface SettingsFile {
-  providerFamilyConnectionSelections?: Record<string, FamilySelection>;
-}
-
-interface StoredProjectLocation extends ProjectLocation {
-  family: AccountFamily;
-  accountId: string;
-  team: unknown;
-  usageScene?: number;
-  selection?: string;
 }
 
 const ENC_PREFIX = "enc:v1:";
@@ -254,14 +220,6 @@ export function readAccountProviders(options: ReadAccountProvidersOptions = {}):
     const creds = readJsonFile<Record<string, unknown>>(join(v2Dir, "credentials.json"));
     const cfg = readJsonFile<ProviderConfigFile>(join(v2Dir, "provider_config.json"));
     if (!creds || !cfg) return [];
-    const settings = readJsonFile<SettingsFile>(join(v2Dir, "setting.json"));
-
-    const oauthSets = new Map<AccountFamily, OAuthTokenSet>();
-    for (const family of ["bigmodel", "zai"] as const) {
-      const set = readOAuthTokenSetFromCreds(creds, family, credentialPath, keyStore);
-      if (set) oauthSets.set(family, set);
-    }
-    const locations = readProjectLocations(creds, credentialPath, keyStore);
 
     const rules = cfg.config?.providerConfigRules?.providerRules ?? [];
     const providers: AccountProvider[] = [];
@@ -269,212 +227,25 @@ export function readAccountProviders(options: ReadAccountProvidersOptions = {}):
     for (const rule of rules) {
       const providerId = String(rule?.providerId ?? "");
       if (!providerId.startsWith("account:")) continue;
-      const family: AccountFamily | undefined = providerId.includes("bigmodel")
-        ? "bigmodel"
-        : providerId.includes("zai")
-          ? "zai"
-          : undefined;
-      if (!family) continue;
+      if (!providerId.includes("bigmodel") && !providerId.includes("zai")) continue;
 
-      const planKind = planKindForProvider(providerId);
-      const manualApiKey = readManualApiKey(creds, providerId, credentialPath, keyStore);
       const authSource = readAuthSource(creds, providerId, credentialPath, keyStore);
-      const oauthSet = oauthSets.get(family);
-      const selection = settings?.providerFamilyConnectionSelections?.[family];
-
-      let oauth: OAuthAccount | undefined;
-      if (oauthSet && planKind) {
-        oauth = buildOAuthAccount(oauthSet, planKind, selection, locations);
+      if (authSource === "oauth") {
+        options.onSkip?.(providerId, "该账号通过登录接入；插件只支持 API Key，请在 ZCode 中改用 API Key 接入");
+        continue;
       }
 
-      let auth: Pick<AccountProvider, "apiKey" | "oauth"> | undefined;
-      if (authSource === "manual") {
-        if (manualApiKey) auth = { apiKey: manualApiKey };
-        else options.onSkip?.(providerId, "缺少手动 API Key");
-      } else if (authSource === "oauth") {
-        if (oauth) auth = { oauth };
-        else options.onSkip?.(providerId, oauthSkipReason(planKind, oauthSet));
-      } else if (manualApiKey) {
-        auth = { apiKey: manualApiKey };
-      } else if (oauth) {
-        auth = { oauth };
-      } else {
-        options.onSkip?.(providerId, oauthSet ? oauthSkipReason(planKind, oauthSet) : "未找到可用的账号凭据（OAuth 或 API Key 均不可用）");
+      const apiKey = readManualApiKey(creds, providerId, credentialPath, keyStore);
+      if (!apiKey) {
+        options.onSkip?.(providerId, "未找到 API Key，请在 ZCode 中把 Coding Plan 以 API Key 方式接入");
+        continue;
       }
-
-      if (!auth) continue;
-
-      // The rule's modelOrder is only the user's ordering of models the CLI
-      // already knows; an empty or stale one must not hide the account.
-      providers.push({
-        providerId,
-        family,
-        ...(planKind ? { planKind } : {}),
-        ...auth,
-      });
+      providers.push({ providerId, apiKey });
     }
     return providers;
   } catch {
     return [];
   }
-}
-
-/** Re-reads the OAuth token set so a desktop refresh is picked up between turns. */
-export function readOAuthTokenSet(
-  family: AccountFamily,
-  v2Dir = defaultV2Dir(),
-  keyStore?: CredentialKeyStore,
-): OAuthTokenSet | undefined {
-  try {
-    const creds = readJsonFile<Record<string, unknown>>(join(v2Dir, "credentials.json"));
-    const credentialPath = resolve(join(v2Dir, "credentials.json"));
-    return creds ? readOAuthTokenSetFromCreds(creds, family, credentialPath, keyStore) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function readOAuthTokenSetFromCreds(
-  creds: Record<string, unknown>,
-  family: AccountFamily,
-  credentialPath: string,
-  keyStore?: CredentialKeyStore,
-): OAuthTokenSet | undefined {
-  const accessToken = readEncryptedString(creds[`oauth:${family}:access_token`], credentialPath, keyStore);
-  if (!accessToken) return undefined;
-  const zcodeJwtToken = readEncryptedString(creds.zcodejwttoken, credentialPath, keyStore);
-  const accountIdentity = readAccountIdentity(
-    readEncryptedString(creds[`oauth:${family}:user_info`], credentialPath, keyStore),
-  );
-  if (!accountIdentity) return undefined;
-  return {
-    family,
-    accessToken,
-    ...(zcodeJwtToken ? { zcodeJwtToken } : {}),
-    accountIdentity,
-  };
-}
-
-function buildOAuthAccount(
-  set: OAuthTokenSet,
-  planKind: PlanKind,
-  selection: FamilySelection | undefined,
-  locations: StoredProjectLocation[],
-): OAuthAccount | undefined {
-  if (set.family === "zai") {
-    // Z.ai needs an extra business-token exchange before the project-token
-    // call; keep it on the manual API-key path for now.
-    return undefined;
-  }
-
-  if (planKind === "start-plan") {
-    if (selection?.kind && selection.kind !== "start-plan") return undefined;
-    if (!set.zcodeJwtToken) return undefined;
-    return {
-      family: set.family,
-      planKind,
-      accessToken: set.accessToken,
-      zcodeJwtToken: set.zcodeJwtToken,
-      accountIdentity: set.accountIdentity,
-    };
-  }
-
-  if (planKind === "team-coding-plan") {
-    // Team plans need organization / project / product identity from settings
-    // and a separate team key flow; keep them on the manual API-key path.
-    return undefined;
-  }
-
-  if (selection?.kind && selection.kind !== "individual-coding-plan") return undefined;
-  const location = findProjectLocation(locations, set.family, set.accountIdentity, planKind);
-  return {
-    family: set.family,
-    planKind,
-    accessToken: set.accessToken,
-    ...(set.zcodeJwtToken ? { zcodeJwtToken: set.zcodeJwtToken } : {}),
-    accountIdentity: set.accountIdentity,
-    ...(location ? { location } : {}),
-  };
-}
-
-function oauthSkipReason(planKind: PlanKind | undefined, set: OAuthTokenSet | undefined): string {
-  if (!set) return "缺少 OAuth 账号凭据";
-  if (set.family === "zai") return "Z.ai OAuth 暂不支持，请改用 API Key 模式";
-  if (planKind === "team-coding-plan") return "团队套餐 OAuth 暂不支持，请改用 API Key 模式";
-  if (planKind === "start-plan") return "缺少 Start Plan JWT 或当前连接不是 Start Plan";
-  if (planKind === "individual-coding-plan") return "当前连接不是个人 Coding Plan";
-  return "该账号类型暂不支持 OAuth";
-}
-
-function findProjectLocation(
-  locations: StoredProjectLocation[],
-  family: AccountFamily,
-  accountIdentity: string,
-  planKind: PlanKind,
-): ProjectLocation | undefined {
-  const wantsTeam = planKind === "team-coding-plan";
-  const candidates = locations.filter(
-    (location) =>
-      location.family === family &&
-      location.accountId === accountIdentity &&
-      (wantsTeam ? location.team !== null && location.team !== undefined : location.team === null),
-  );
-  const preferred = candidates
-    .slice()
-    .sort((left, right) => locationScore(right) - locationScore(left))[0];
-  if (!preferred) return undefined;
-  return {
-    ...(preferred.origin ? { origin: preferred.origin } : {}),
-    organizationId: preferred.organizationId,
-    projectId: preferred.projectId,
-    apiKeyId: preferred.apiKeyId,
-  };
-}
-
-function locationScore(location: StoredProjectLocation): number {
-  let score = 0;
-  if (location.usageScene === 1) score += 4;
-  if (location.selection === "default") score += 2;
-  else if (location.selection === "non-team") score += 1;
-  return score;
-}
-
-function readProjectLocations(
-  creds: Record<string, unknown>,
-  credentialPath: string,
-  keyStore?: CredentialKeyStore,
-): StoredProjectLocation[] {
-  const locations: StoredProjectLocation[] = [];
-  for (const key of Object.keys(creds)) {
-    if (!key.startsWith("project-key-location:v1:")) continue;
-    try {
-      const descriptor = JSON.parse(decodeURIComponent(key.slice("project-key-location:v1:".length))) as unknown;
-      if (!Array.isArray(descriptor) || descriptor.length < 2) continue;
-      const [origin, family, accountId, team, usageScene, selection] = descriptor;
-      if (typeof origin !== "string" || (family !== "bigmodel" && family !== "zai")) continue;
-      const value = readEncryptedString(creds[key], credentialPath, keyStore);
-      if (!value) continue;
-      const location = JSON.parse(value) as Record<string, unknown>;
-      const organizationId = stringValue(location.organizationId);
-      const projectId = stringValue(location.projectId);
-      const apiKeyId = stringValue(location.apiKeyId);
-      if (!organizationId || !projectId || !apiKeyId) continue;
-      locations.push({
-        origin: origin.replace(/\/+$/u, ""),
-        family,
-        accountId: typeof accountId === "string" ? accountId : String(accountId ?? ""),
-        team,
-        ...(typeof usageScene === "number" ? { usageScene } : {}),
-        ...(typeof selection === "string" ? { selection } : {}),
-        organizationId,
-        projectId,
-        apiKeyId,
-      });
-    } catch {
-      continue;
-    }
-  }
-  return locations;
 }
 
 function readManualApiKey(
@@ -501,30 +272,9 @@ function readAuthSource(
     .toLowerCase();
 }
 
-function readAccountIdentity(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const id = stringValue(parsed.id);
-    if (id) return id;
-    const profile = parsed.rawProfile;
-    return profile && typeof profile === "object" && !Array.isArray(profile)
-      ? stringValue((profile as Record<string, unknown>).user_id)
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function readEncryptedString(value: unknown, credentialPath: string, keyStore?: CredentialKeyStore): string | undefined {
   if (typeof value !== "string" || !value) return undefined;
   return decryptCredential(value, { credentialPath, ...(keyStore ? { keyStore } : {}) })?.trim() || undefined;
-}
-
-function stringValue(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed || undefined;
 }
 
 function readJsonFile<T>(path: string): T | undefined {
@@ -537,29 +287,6 @@ function readJsonFile<T>(path: string): T | undefined {
 
 function defaultV2Dir(): string {
   return join(homedir(), ".zcode", "v2");
-}
-
-function planKindForProvider(providerId: string): PlanKind | undefined {
-  if (providerId.endsWith("-individual-coding-plan")) return "individual-coding-plan";
-  if (providerId.endsWith("-team-coding-plan")) return "team-coding-plan";
-  if (providerId.endsWith("-start-plan")) return "start-plan";
-  return undefined;
-}
-
-/** Reads the installed ZCode app version used in project-token requests. */
-export function resolveZcodeAppVersion(cliPath?: string): string {
-  const configured = process.env.ZCODE_APP_VERSION?.trim();
-  if (configured) return configured;
-  if (cliPath) {
-    try {
-      const info = readFileSync(join(dirname(cliPath), "..", "..", "Info.plist"), "utf8");
-      const match = info.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/u);
-      if (match?.[1]?.trim()) return match[1].trim();
-    } catch {
-      // Fall through to the generic value.
-    }
-  }
-  return "unknown";
 }
 
 /**

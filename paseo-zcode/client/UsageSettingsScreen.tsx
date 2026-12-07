@@ -10,15 +10,10 @@ import {
 } from "../shared/usage-accounts";
 
 /**
- * Host-level settings screen listing every coding-plan account found on this
+ * Host-level settings screen listing every API-key coding plan found on this
  * machine. Accounts switched off are not reported to Paseo's usage view, so
  * their bars disappear from the usage summary on the next usage query.
  */
-
-const KIND_LABEL: Record<UsageAccountView["kind"], string> = {
-  account: "账号套餐",
-  apikey: "API key 套餐",
-};
 
 function AccountRow({
   account, busy, theme, onToggle,
@@ -64,7 +59,7 @@ function AccountRow({
         />
       </View>
       <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 11, marginTop: 6 }}>
-        {KIND_LABEL[account.kind]} · {account.reported ? "显示在用量里" : "已从用量里隐藏"}
+        智谱 API key 套餐 · {account.reported ? "显示在用量里" : "已从用量里隐藏"}
       </Text>
     </View>
   );
@@ -130,7 +125,7 @@ export function UsageSettingsScreen({ theme }: PluginSurfaceProps) {
         ))}
         {accounts.length === 0 ? (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-            未发现任何智谱 coding plan。先在 ZCode 桌面版登录 BigModel 账号，或把 API key 套餐配置为个人 Provider
+            未发现智谱 API key 套餐。先在 ZCode 桌面版把 Coding Plan 以 API Key 方式配置为个人 Provider
           </Text>
         ) : null}
       </View>

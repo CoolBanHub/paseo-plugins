@@ -25,12 +25,8 @@ const FLASH = "zai-api::GLM-5.3-Flash";
 const accountModel = `${ACCOUNT}::GLM-5.3`;
 /** What an account registration says about a connected plan — and nothing about its models. */
 const ENTITLED = { access: { type: "zhipu-account", entitled: true } };
-const INDIVIDUAL_PLAN = {
-  providerId: ACCOUNT, family: "bigmodel", planKind: "individual-coding-plan", apiKey: "manual-key",
-};
-const TEAM_PLAN = {
-  providerId: "account:bigmodel-team-coding-plan", family: "bigmodel", planKind: "team-coding-plan", apiKey: "team-key",
-};
+const INDIVIDUAL_PLAN = { providerId: ACCOUNT, apiKey: "manual-key" };
+const TEAM_PLAN = { providerId: "account:bigmodel-team-coding-plan", apiKey: "team-key" };
 
 /** Drains the promise chains started by fired mock timers. */
 const flush = async () => {
@@ -1323,6 +1319,19 @@ test("account registration marks the account entitled and leaves its models to t
   assert.equal(registration.basedOnZCodeBuiltinRevision, f.builtinRevision());
   assert.deepEqual(registration.providers[ACCOUNT], ENTITLED);
   assert.deepEqual(registration.states[ACCOUNT], { availability: "available", entitled: true, current: true });
+});
+
+test("runtime header requests answer with the account's API key", async (t) => {
+  const f = await fixture(t, { accountProviders: [INDIVIDUAL_PLAN], builtinRevision: 47 });
+  await f.open({ model: accountModel });
+  f.serverRequest("headers-1", { providerId: ACCOUNT }, "interaction/requestProviderRuntimeHeaders");
+  assert.deepEqual(f.serverReplies, [{
+    id: "headers-1",
+    result: { headersApplied: true, requestAuth: { apiKey: "manual-key" } },
+  }]);
+
+  f.serverRequest("headers-2", { providerId: "account:unknown" }, "interaction/requestProviderRuntimeHeaders");
+  assert.deepEqual(f.serverReplies.at(-1), { id: "headers-2", result: { headersApplied: false } });
 });
 
 test("a refresh re-registers accounts when ZCode's built-in provider config moves", async (t) => {

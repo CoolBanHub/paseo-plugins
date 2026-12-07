@@ -14,9 +14,9 @@ export interface ZcodeFailureLike {
 }
 
 const CODE_TEXT: Record<number, string> = {
-  401: "认证失败（401），请在 ZCode 客户端重新登录",
+  401: "认证失败（401），请检查 Coding Plan 的 API Key",
   402: "额度或配额不足（402），请检查 ZCode 套餐额度",
-  403: "没有权限执行该操作（403），请检查账号或套餐",
+  403: "没有权限执行该操作（403），请检查 API Key 或套餐权限",
   404: "资源不存在（404），会话可能已失效，请重新打开",
   429: "请求过于频繁（429），请稍后重试",
 };
@@ -24,7 +24,7 @@ const CODE_TEXT: Record<number, string> = {
 const MESSAGE_PATTERNS: Array<[RegExp, string]> = [
   [/quota|配额|额度|insufficient[_ ]balance|balance[_ ]is[_ ]not[_ ]enough|欠费/i, "额度或配额不足，请检查 ZCode 套餐额度"],
   [/rate[_ ]?limit|too[_ ]many[_ ]requests|请求过于频繁|频繁/i, "请求过于频繁（限流），请稍后重试"],
-  [/unauthorized|invalid[_ ]token|token[_ ]expired|登录|auth.*fail|认证失败/i, "认证失败，请在 ZCode 客户端重新登录"],
+  [/unauthorized|invalid[_ ]token|token[_ ]expired|登录|auth.*fail|认证失败/i, "认证失败，请检查 Coding Plan 的 API Key"],
   [/context[_ ]?(window|length)|上下文.*(超|过长)|prompt is too long/i, "上下文窗口已超限，请压缩上下文或开启新会话"],
 ];
 

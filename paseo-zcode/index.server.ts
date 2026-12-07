@@ -15,7 +15,6 @@ export default function contribute(server: PluginServerContext) {
     return discoverUsageAccounts().map((account) => ({
       key: account.key,
       label: account.label,
-      kind: account.kind,
       reported: !hidden.has(account.key),
     }));
   };

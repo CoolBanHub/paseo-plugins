@@ -33,12 +33,9 @@ import {
   readAccountProviders,
   readBuiltinRevision,
   readLastTurnFailure,
-  readOAuthTokenSet,
   registerAccountProviders,
-  resolveZcodeAppVersion,
   type AccountProvider,
 } from "./zcode-account";
-import { resolveAccountRequestAuth } from "./zcode-account-oauth";
 import { ZcodeTaskIndex } from "./zcode-task-index";
 import { zcodeCatalogCacheKey } from "./zcode-catalog-key";
 import { readZcodeRevert, selectActiveBranch } from "./zcode-branch";
@@ -1496,7 +1493,6 @@ export function createZcodeProvider(): ProviderRegistration {
         onSkip: (providerId, reason) => log("account provider skipped", { providerId, reason }),
       });
       let accountProviders = readAccounts();
-      const zcodeAppVersion = resolveZcodeAppVersion(cliPath);
       let registeredAccounts: RegisteredAccounts | undefined;
       const accountSignature = (providers: AccountProvider[]) => providers.map((p) => p.providerId).sort().join("\n");
 
@@ -1850,45 +1846,12 @@ export function createZcodeProvider(): ProviderRegistration {
             client.replyServerRequest(request.id, { headersApplied: false });
             return true;
           }
-          if (!account.oauth) {
-            if (account.apiKey) {
-              client.replyServerRequest(request.id, { headersApplied: true, requestAuth: { apiKey: account.apiKey } });
-            } else {
-              client.replyServerRequest(request.id, { headersApplied: false, errorMessage: "账号凭据不可用" });
-            }
-            return true;
-          }
-
-          // The desktop may refresh the OAuth token between turns; pick up the
-          // newest file contents before computing the account scope.
-          const fresh = readOAuthTokenSet(account.family);
-          if (fresh) {
-            account.oauth = {
-              ...account.oauth,
-              accessToken: fresh.accessToken,
-              zcodeJwtToken: fresh.zcodeJwtToken,
-            };
-          }
-
-          void resolveAccountRequestAuth(account.oauth, request.params ?? {}, { clientVersion: zcodeAppVersion })
-            .then((result) => {
-              try {
-                client.replyServerRequest(request.id, result);
-              } catch {
-                // The app-server may have exited while the token exchange was in flight.
-              }
-            })
-            .catch((error) => {
-              log("account request auth failed", {
-                providerId,
-                error: error instanceof Error ? error.message : String(error),
-              });
-              try {
-                client.replyServerRequest(request.id, { headersApplied: false, errorMessage: "账号凭据解析失败" });
-              } catch {
-                // Ignore a reply to a process that is already gone.
-              }
-            });
+          // Only API-key accounts are registered, so the key travels as-is and
+          // no token exchange can fail mid-session.
+          client.replyServerRequest(request.id, {
+            headersApplied: true,
+            requestAuth: { apiKey: account.apiKey },
+          });
           return true;
         }
         if (request.method === "interaction/requestPermission") {

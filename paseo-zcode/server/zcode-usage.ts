@@ -11,7 +11,6 @@ import {
   type UsageWindow,
   type UsageBalance,
 } from "@getpaseo/plugin/server/usage";
-import { decryptCredential, readAccountProviders } from "./zcode-account";
 
 const QUOTA_URL = "https://open.bigmodel.cn/api/monitor/usage/quota/limit";
 
@@ -153,7 +152,7 @@ async function fetchQuota(authorization: string): Promise<QuotaFetch> {
         kind: "report",
         report: {
           status: "unavailable",
-          problem: { kind: "rejected", status: response.status, refreshedBy: "检查 API key 或重新登录 ZCode" },
+          problem: { kind: "rejected", status: response.status, refreshedBy: "检查 API key 是否有效" },
         },
       };
     }
@@ -212,43 +211,22 @@ function readApiKey(providerId: string): string | undefined {
   }
 }
 
-function readBigModelAccountToken(): string | undefined {
-  try {
-    const creds = JSON.parse(readFileSync(join(homedir(), ".zcode", "v2", "credentials.json"), "utf8")) as Record<string, unknown>;
-    const encrypted = creds["oauth:bigmodel:access_token"];
-    return typeof encrypted === "string" && encrypted ? encrypted : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /** One coding-plan account discoverable on this machine. */
 export interface DiscoveredUsageAccount {
   key: string;
   label: string;
-  kind: "account" | "apikey";
-  input: { kind: "account" | "apikey"; providerId: string };
+  input: { providerId: string };
 }
 
-/** BigModel login plus every personal provider backed by a coding-plan key. */
+/** Every personal provider backed by a coding-plan API key. */
 export function discoverUsageAccounts(): DiscoveredUsageAccount[] {
   const accounts: DiscoveredUsageAccount[] = [];
-  const bigmodel = readAccountProviders().find((p) => p.family === "bigmodel");
-  if (bigmodel && readBigModelAccountToken()) {
-    accounts.push({
-      key: hashAccountKey(bigmodel.providerId),
-      label: "智谱 BigModel 账号套餐",
-      kind: "account",
-      input: { kind: "account", providerId: bigmodel.providerId },
-    });
-  }
   for (const p of readApiKeyPlanProviders()) {
     if (!p.providerId) continue;
     accounts.push({
       key: hashAccountKey(`${p.providerId}:${p.providerName}`),
       label: `${p.providerName}（智谱 API key 套餐）`,
-      kind: "apikey",
-      input: { kind: "apikey", providerId: p.providerId },
+      input: { providerId: p.providerId },
     });
   }
   return accounts;
@@ -273,7 +251,7 @@ export function createZcodeUsageSource(options: ZcodeUsageSourceOptions = {}): U
   return {
     id: "zcode-coding-plan",
     label: "ZCode Coding Plan",
-    input: z.object({ kind: z.enum(["account", "apikey"]), providerId: z.string() }),
+    input: z.object({ providerId: z.string() }),
     discover: async () =>
       reportedUsageAccounts(discoverUsageAccounts(), hiddenAccounts()).map((account) => ({
         key: account.key,
@@ -282,28 +260,13 @@ export function createZcodeUsageSource(options: ZcodeUsageSourceOptions = {}): U
         input: account.input,
       })),
     fetch: async (rawInput) => {
-      const input = rawInput as { kind: "account" | "apikey"; providerId: string };
-      if (input?.kind === "apikey") {
-        const apiKey = readApiKey(input.providerId);
-        if (!apiKey) {
-          return { status: "unavailable", problem: { kind: "no_quota", detail: "未找到该供应商的 API key" } };
-        }
-        const result = await fetchQuota("Bearer " + apiKey);
-        return result.kind === "payload" ? buildReport(result.payload, `${input.providerId} · `) : result.report;
+      const input = rawInput as { providerId: string };
+      const apiKey = readApiKey(input?.providerId);
+      if (!apiKey) {
+        return { status: "unavailable", problem: { kind: "no_quota", detail: "未找到该供应商的 API key" } };
       }
-      const encrypted = readBigModelAccountToken();
-      if (!encrypted) {
-        return {
-          status: "unavailable",
-          problem: { kind: "no_quota", detail: "未找到 BigModel 账号凭证，请先在 ZCode 桌面版登录" },
-        };
-      }
-      const jwt = decryptCredential(encrypted);
-      if (!jwt) {
-        return { status: "unavailable", problem: { kind: "no_quota", detail: "BigModel 凭证解密失败" } };
-      }
-      const result = await fetchQuota(jwt);
-      return result.kind === "payload" ? buildReport(result.payload, "BigModel · ") : result.report;
+      const result = await fetchQuota("Bearer " + apiKey);
+      return result.kind === "payload" ? buildReport(result.payload, `${input.providerId} · `) : result.report;
     },
   };
 }

@@ -13,28 +13,41 @@ leaving Paseo.
 
 The plugin also registers a usage source showing your Zhipu coding plan
 allowances in Paseo's usage view (`paseo usage` or the usage screen), one
-account per plan:
+account per API key:
 
-- BigModel account plans (logged in inside the ZCode desktop app): 5-hour and
-  weekly windows with reset times, plus the monthly bundled MCP tool quota.
 - API-key coding plans configured as personal providers (for example a
-  `zhipu-coding-plan-api-key` provider): the same windows plus exact credit
-  counts (used / remaining / limit) and reset times.
+  `zhipu-coding-plan-api-key` provider): 5-hour and weekly windows with reset
+  times, the monthly bundled MCP tool quota, and exact credit counts
+  (used / remaining / limit) with reset times.
 
-Both query BigModel's official quota endpoint with the credentials stored by
-the ZCode desktop app, so the numbers match what the desktop shows.
+It queries BigModel's official quota endpoint with the API key stored by the
+ZCode desktop app, so the numbers match what the desktop shows. OAuth account
+logins are intentionally not read (see Accounts below).
 
 ### Choosing which plans show up
 
 Paseo's usage bars are pinned per window (5h / week) and one pin covers every
 account of a source, so multiple plans on one machine each add a bar with no
 in-app way to show only some of them. The plugin's `ZCode 用量显示` settings
-screen (Paseo Settings → Plugins → ZCode) lists every coding-plan account it
+screen (Paseo Settings → Plugins → ZCode) lists every API-key coding plan it
 discovers with a per-account switch; switched-off accounts are not reported,
 so their bars disappear on the next usage query (`paseo usage --refresh`
 forces one). The choice is stored as hidden account keys under
 `~/.paseo/plugin-data/zcode/usage-accounts.json`; accounts discovered later
 start visible, and no reload is needed after switching.
+
+## Accounts
+
+Coding-plan accounts are used through API keys only. The plugin never reads
+the desktop app's OAuth login for model requests: its access token expires,
+and exchanging it for a short-lived project token used to fail running Paseo
+sessions until the desktop app refreshed the login. Connect each plan with an
+API key in ZCode's coding-plan account settings and its models become
+selectable. An account that only has an OAuth login is left out of model
+selection (with a log line naming the provider) and out of the usage display.
+
+The plugin still requires the CLI to be signed in (`zcode login`), but that
+login is not used as a model credential.
 
 ## How it works
 
@@ -48,8 +61,9 @@ local ZCode sessions are listed in Paseo's session picker.
 
 - macOS with the ZCode desktop app installed at
   `/Applications/ZCode.app` (or set `ZCODE_CLI_PATH` to a `zcode.cjs`).
-- The ZCode CLI must be signed in (`zcode login`) — credentials are shared
-  with the desktop app.
+- The ZCode CLI must be signed in (`zcode login`) — the app-server shares the
+  desktop app's session store. This login is not used as a model credential:
+  coding plans must be connected with an API key (see Accounts).
 - Encrypted credential values are decrypted in-process: legacy `enc:v1:`
   values via the deterministic fallback secret, and the desktop app's newer
   `enc:v2:os:` / `enc:v2:env:` values via the macOS keychain entry
@@ -237,22 +251,20 @@ local ZCode sessions are listed in Paseo's session picker.
   zcode CLI's identity (the model list is queried live from it) plus this
   plugin's own server sources and package.json. Plugin updates and ZCode app
   updates both invalidate the cached catalog on the next plugin reload.
-- Coding-plan account providers (BigModel / Z.ai plans logged in inside the
+- Coding-plan account providers (BigModel / Z.ai plans connected in the
   ZCode desktop app) are registered into the CLI at runtime and their models
-  are selectable. The registration only marks a connected account entitled:
-  which models it offers, in what order and whether each is enabled come from
-  ZCode's built-in provider config plus the provider rules in
-  `~/.zcode/v2/provider_config.json`, the same way the desktop app resolves
-  them, so a remotely released model needs no plugin change. Both credential
-  shapes are supported: a manual coding-plan
-  API key, and the desktop's OAuth session (BigModel individual plan and
-  Start Plan). OAuth accounts are exchanged for a short-lived project token
-  and sent as `apiKey` / `apiKeyId` / `accountScope` on each model request;
-  project tokens are cached in memory and refreshed when the desktop rotates
-  the login. A missing `project-key-location` is discovered from the account's
-  default project on first use. Z.ai and team-plan OAuth are not supported
-  yet; use the API Key connection mode for those. Plan rate limits apply as
-  usual.
+  are selectable. Only API-key connections are used: the plugin reads the
+  manual coding-plan API key from `~/.zcode/v2/credentials.json` and sends it
+  as `apiKey` on each model request. The desktop app's OAuth login is
+  deliberately ignored — its access token expires and the project-token
+  exchange used to break running sessions until the desktop refreshed it.
+  Connect the plan with an API key in ZCode instead; OAuth-only account
+  providers are skipped with a log line. The registration only marks a
+  connected account entitled: which models it offers, in what order and
+  whether each is enabled come from ZCode's built-in provider config plus the
+  provider rules in `~/.zcode/v2/provider_config.json`, the same way the
+  desktop app resolves them, so a remotely released model needs no plugin
+  change. Plan rate limits apply as usual.
 - When Paseo reopens a persisted session with `history: replay`, the provider
   reads up to the latest 1,000 messages from the native ZCode snapshot and
   replays visible user, reasoning, assistant and tool rows before marking the

@@ -10,7 +10,6 @@ export const usageAccountViewSchema = z.object({
   /** Hashed account key, as the usage source reports it. */
   key: z.string(),
   label: z.string(),
-  kind: z.enum(["account", "apikey"]),
   /** Whether the account is reported to Paseo's usage view. */
   reported: z.boolean(),
 });

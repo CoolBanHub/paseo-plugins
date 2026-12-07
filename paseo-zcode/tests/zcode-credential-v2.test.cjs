@@ -45,11 +45,6 @@ function keyStoreReturning(raw) {
   return { readKey: () => raw };
 }
 
-function projectKey(origin, family, accountId, team, selection = "non-team", usageScene = 1) {
-  const descriptor = [origin, family, accountId, team, usageScene, selection];
-  return `project-key-location:v1:${encodeURIComponent(JSON.stringify(descriptor))}`;
-}
-
 function makeV2Dir(t, credentials, rules) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-credv2-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -171,28 +166,45 @@ test("returns plaintext values untouched", () => {
   assert.equal(accounts.decryptCredential("plain-token"), "plain-token");
 });
 
-test("readAccountProviders discovers an OAuth plan from enc:v2:os credentials", (t) => {
+test("readAccountProviders discovers a manual API key from enc:v2:os credentials", (t) => {
   const key = makeKey();
   const raw = key.toString("base64url");
   const dir = makeV2Dir(t, {
+    [`account-provider:${PROVIDER}:auth-source`]: osValue("manual", key),
+    [`account-provider:coding-plan:${PROVIDER}:account:user-1:api-key`]: osValue("manual-key", key),
+    // OAuth material stays in the desktop store but must not be used.
     "oauth:bigmodel:access_token": osValue("oauth-token", key),
-    "zcodejwttoken": osValue("jwt-token", key),
     "oauth:bigmodel:user_info": osValue(JSON.stringify({ id: "user-1", displayName: "tester" }), key),
-    [`account-provider:${PROVIDER}:auth-source`]: osValue("oauth", key),
-    [projectKey("https://bigmodel.cn", "bigmodel", "user-1", null)]: osValue(
-      JSON.stringify({ organizationId: "org-1", projectId: "proj-1", apiKeyId: "key-1" }),
-      key,
-    ),
   });
-  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({
-    providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
-  }));
 
   const providers = accounts.readAccountProviders({ v2Dir: dir, keyStore: keyStoreReturning(raw) });
-  assert.equal(providers.length, 1);
-  assert.equal(providers[0].providerId, PROVIDER);
-  assert.equal(providers[0].apiKey, undefined);
-  assert.equal(providers[0].oauth?.accessToken, "oauth-token");
-  assert.equal(providers[0].oauth?.accountIdentity, "user-1");
+  assert.deepEqual(providers, [{ providerId: PROVIDER, apiKey: "manual-key" }]);
   assert.ok(!("models" in providers[0]), "the plugin must not carry a model list");
+});
+
+test("readAccountProviders ignores OAuth logins and says to use an API key", (t) => {
+  const dir = makeV2Dir(t, {
+    "oauth:bigmodel:access_token": "oauth-token",
+    "oauth:bigmodel:user_info": JSON.stringify({ id: "user-1", displayName: "tester" }),
+    [`account-provider:${PROVIDER}:auth-source`]: "oauth",
+  });
+  const skipped = [];
+  const providers = accounts.readAccountProviders({
+    v2Dir: dir,
+    onSkip: (providerId, reason) => skipped.push({ providerId, reason }),
+  });
+  assert.deepEqual(providers, []);
+  assert.equal(skipped.length, 1);
+  assert.equal(skipped[0].providerId, PROVIDER);
+  assert.match(skipped[0].reason, /API Key/);
+});
+
+test("readAccountProviders keeps working when auth-source is absent", (t) => {
+  const dir = makeV2Dir(t, {
+    [`account-provider:coding-plan:${PROVIDER}:account:user-1:api-key`]: "plain-manual-key",
+  });
+  assert.deepEqual(
+    accounts.readAccountProviders({ v2Dir: dir }),
+    [{ providerId: PROVIDER, apiKey: "plain-manual-key" }],
+  );
 });

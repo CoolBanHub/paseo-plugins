@@ -13,7 +13,7 @@ require.extensions[".ts"] = (module, filename) => {
 const { zcodeFailurePresentation, zcodeFailureText } = require("../server/zcode-error-present.ts");
 
 test("known numeric codes map to short Chinese guidance", () => {
-  assert.equal(zcodeFailureText({ code: 401 }), "认证失败（401），请在 ZCode 客户端重新登录");
+  assert.equal(zcodeFailureText({ code: 401 }), "认证失败（401），请检查 Coding Plan 的 API Key");
   assert.equal(zcodeFailureText({ code: 429 }), "请求过于频繁（429），请稍后重试");
   assert.equal(zcodeFailureText({ code: 402 }), "额度或配额不足（402），请检查 ZCode 套餐额度");
 });

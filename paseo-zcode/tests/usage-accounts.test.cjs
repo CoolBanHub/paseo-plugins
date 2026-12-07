@@ -21,23 +21,23 @@ const {
 const { saveUsageAccountsRpc } = require("../shared/usage-accounts.ts");
 
 const ACCOUNTS = [
-  { key: "key-bigmodel", label: "智谱 BigModel 账号套餐", kind: "account", input: { kind: "account", providerId: "bigmodel" } },
-  { key: "key-binglm", label: "binglm（智谱 API key 套餐）", kind: "apikey", input: { kind: "apikey", providerId: "binglm" } },
+  { key: "key-binglm", label: "binglm（智谱 API key 套餐）", input: { providerId: "binglm" } },
+  { key: "key-zai", label: "zai（智谱 API key 套餐）", input: { providerId: "zai" } },
 ];
 
 test("hidden accounts are filtered from the reported list", () => {
   assert.deepEqual(
     reportedUsageAccounts(ACCOUNTS, []).map((account) => account.key),
-    ["key-bigmodel", "key-binglm"],
+    ["key-binglm", "key-zai"],
     "no hidden keys keeps every account",
   );
   assert.deepEqual(
-    reportedUsageAccounts(ACCOUNTS, ["key-bigmodel"]).map((account) => account.key),
-    ["key-binglm"],
+    reportedUsageAccounts(ACCOUNTS, ["key-binglm"]).map((account) => account.key),
+    ["key-zai"],
     "a hidden key drops only that account",
   );
   assert.deepEqual(reportedUsageAccounts(ACCOUNTS, ["key-unknown"]), ACCOUNTS, "unknown keys change nothing");
-  assert.deepEqual(reportedUsageAccounts([], ["key-bigmodel"]), [], "no accounts stay no accounts");
+  assert.deepEqual(reportedUsageAccounts([], ["key-binglm"]), [], "no accounts stay no accounts");
 });
 
 test("hidden usage accounts persist under the plugin data directory", async (t) => {
@@ -47,12 +47,12 @@ test("hidden usage accounts persist under the plugin data directory", async (t) 
 
   assert.deepEqual(readHiddenUsageAccounts(directory), [], "missing file reads as nothing hidden");
 
-  await writeHiddenUsageAccounts(["key-bigmodel"], directory);
-  assert.deepEqual(readHiddenUsageAccounts(directory), ["key-bigmodel"], "round trip keeps the hidden keys");
+  await writeHiddenUsageAccounts(["key-binglm"], directory);
+  assert.deepEqual(readHiddenUsageAccounts(directory), ["key-binglm"], "round trip keeps the hidden keys");
 
   const parsed = JSON.parse(fs.readFileSync(path.join(directory, "usage-accounts.json"), "utf8"));
   assert.equal(parsed.version, 1);
-  assert.deepEqual(parsed.hidden, ["key-bigmodel"]);
+  assert.deepEqual(parsed.hidden, ["key-binglm"]);
 
   fs.writeFileSync(path.join(directory, "usage-accounts.json"), "{not json");
   assert.deepEqual(readHiddenUsageAccounts(directory), [], "a corrupt file degrades to nothing hidden");
@@ -76,7 +76,7 @@ test("the data directory follows PASEO_HOME", () => {
 });
 
 test("the save contract takes a bounded list of reported keys", () => {
-  assert.deepEqual(saveUsageAccountsRpc.input.parse({ reportedKeys: ["key-bigmodel"] }), { reportedKeys: ["key-bigmodel"] });
+  assert.deepEqual(saveUsageAccountsRpc.input.parse({ reportedKeys: ["key-binglm"] }), { reportedKeys: ["key-binglm"] });
   assert.deepEqual(saveUsageAccountsRpc.input.parse({ reportedKeys: [] }), { reportedKeys: [] }, "hiding everything is allowed");
   assert.throws(() => saveUsageAccountsRpc.input.parse({ reportedKeys: [""] }), "empty keys are rejected");
   assert.throws(() => saveUsageAccountsRpc.input.parse({ reportedKeys: [3] }), "non-string keys are rejected");
