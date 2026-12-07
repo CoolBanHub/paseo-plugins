@@ -6,6 +6,7 @@ import {
   probeLocalModel,
   requestLocalJson,
   stripLeadingReasoning,
+  thinkingOf,
 } from "../server/local-model.ts";
 
 interface Captured {
@@ -239,6 +240,18 @@ describe("chatWithLocalModel", () => {
     });
     assert.deepEqual(JSON.parse(String(constrained.init?.body)).response_format, { type: "json_object" });
   });
+
+  it("asks for reasoning only when a level is given, and names that level", async () => {
+    for (const thinking of ["low", "high"] as const) {
+      const captured: Captured = { calls: 0 };
+      await chatWithLocalModel({ ...REQUEST, thinking, fetchImpl: fakeFetch(captured, () => completion("ok")) });
+      // Qwen-family templates reject an effort beside a disabled switch, so the two travel together.
+      assert.deepEqual(JSON.parse(String(captured.init?.body)).chat_template_kwargs, {
+        enable_thinking: true,
+        reasoning_effort: thinking,
+      });
+    }
+  });
 });
 
 describe("requestLocalJson", () => {
@@ -284,9 +297,57 @@ describe("requestLocalJson", () => {
     assert.match(result.reason, /未就绪/);
     assert.deepEqual(logs, []);
   });
+
+  it("follows the config's effort, with room and time for the reasoning", async () => {
+    const captured: Captured = { calls: 0 };
+    const aborting = async () => {
+      throw new DOMException("This operation was aborted", "AbortError");
+    };
+    const thinking: Captured = { calls: 0 };
+    const slow = await requestLocalJson({
+      config: { ...CONFIG, thinking: "high" },
+      system: "规则",
+      user: "内容",
+      label: "问题分类",
+      fetchImpl: fakeFetch(thinking, aborting),
+    });
+    assert.match(slow.ok ? "" : slow.reason, /60 秒内没有返回/);
+
+    await requestLocalJson({
+      config: { ...CONFIG, thinking: "high" },
+      system: "规则",
+      user: "内容",
+      label: "问题分类",
+      fetchImpl: fakeFetch(captured, () => completion('{"done":true}')),
+    });
+    const body = JSON.parse(String(captured.init?.body));
+    assert.deepEqual(body.chat_template_kwargs, { enable_thinking: true, reasoning_effort: "high" });
+    assert.equal(body.max_tokens, 8192);
+    assert.deepEqual(body.response_format, { type: "json_object" });
+
+    const plain: Captured = { calls: 0 };
+    const fast = await requestLocalJson({
+      config: CONFIG,
+      system: "规则",
+      user: "内容",
+      label: "问题分类",
+      fetchImpl: fakeFetch(plain, aborting),
+    });
+    assert.match(fast.ok ? "" : fast.reason, /30 秒内没有返回/);
+  });
 });
 
 describe("probeLocalModel", () => {
+  it("never asks for thinking, whatever the config says", async () => {
+    const captured: Captured = { calls: 0 };
+    await probeLocalModel({ ...CONFIG, thinking: "high" }, {
+      fetchImpl: fakeFetch(captured, () => completion("OK")),
+    });
+    const body = JSON.parse(String(captured.init?.body));
+    assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false });
+    assert.equal(body.max_tokens, 8);
+  });
+
   it("passes on any 2xx, even when the tiny answer was cut off", async () => {
     const result = await probeLocalModel(CONFIG, {
       fetchImpl: fakeFetch({ calls: 0 }, () =>
@@ -307,14 +368,16 @@ describe("probeLocalModel", () => {
 });
 
 describe("localModelConfig", () => {
-  it("reads the three host settings unchanged", () => {
-    assert.deepEqual(
-      localModelConfig({
-        localModelBaseUrl: CONFIG.baseUrl,
-        localModelApiKey: CONFIG.apiKey,
-        localModelId: CONFIG.modelId,
-      }),
-      CONFIG,
-    );
+  it("reads the four host settings unchanged", () => {
+    const config = localModelConfig({
+      localModelBaseUrl: CONFIG.baseUrl,
+      localModelApiKey: CONFIG.apiKey,
+      localModelId: CONFIG.modelId,
+      localModelThinking: "low",
+    });
+    assert.deepEqual(config, { ...CONFIG, thinking: "low" });
+    assert.equal(thinkingOf(config), "low");
+    // Configs built by hand need not name an effort.
+    assert.equal(thinkingOf(CONFIG), "off");
   });
 });

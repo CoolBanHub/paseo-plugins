@@ -17,8 +17,10 @@ import {
 import {
   ACK_MODE_OPTIONS,
   DEFAULT_ISSUE_REACTION_EMOJIS,
+  LOCAL_MODEL_THINKING_OPTIONS,
   botValuesSchema,
   larkBotSettingsRpc,
+  localModelThinkingLabel,
   parseIssueActionsJson,
   type BotValues,
   type ChatBinding,
@@ -898,6 +900,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
           providers={providers}
           localModelId={draft.localModelId}
           localModelEnabled={draft.localModelEnabled}
+          localModelThinking={draft.localModelThinking}
           memberCatalog={memberCatalogs[selectedBinding.chatId]}
           allowedText={allowedDrafts[selectedBinding.chatId] ?? ""}
           onPatch={(patch) => patchBinding(selectedBinding.chatId, patch)}
@@ -1507,7 +1510,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                           <Text style={{ fontSize: 11, color: colors().foregroundMuted }}>
                             {chat.issueAiLocal
                               ? issueAiLocalOn
-                                ? "两个 AI 判断都直接发给「全局设置 → 本地模型」里的接口：不创建一次性智能体，不带工具、不思考，要求输出 JSON，通常 1 秒内。判断失败时分类回退关键词，可验收判断保持处理中。"
+                                ? `两个 AI 判断都直接发给「全局设置 → 本地模型」里的接口：不创建一次性智能体，不带工具，要求输出 JSON；思考深度为「${localModelThinkingLabel(draft.localModelThinking)}」，在那里改（不思考时通常 1 秒内）。判断失败时分类回退关键词，可验收判断保持处理中。`
                                 : "本地模型的总开关已关闭：跟踪判断暂按「跟随绑定主模型」进行。到「全局设置 → 本地模型」开启后恢复，或在这里另选模型。"
                               : "上面两个 AI 判断都用这个模型；分类只是取舍与打标，适合选便宜快的小模型。思考深度和权限留空时跟随绑定主模型（dsh 未选时为 Max / 完全权限）。"}
                           </Text>
@@ -1962,6 +1965,20 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                   onChangeText={(text) => patchDraft({ localModelId: text })}
                   style={inputStyle()}
                 />
+                <FieldLabel text="思考深度（回复改写和跟踪判断共用）" />
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                  {LOCAL_MODEL_THINKING_OPTIONS.map((option) => (
+                    <ChoicePill
+                      key={option.value}
+                      label={option.label}
+                      active={draft.localModelThinking === option.value}
+                      onPress={() => patchDraft({ localModelThinking: option.value })}
+                    />
+                  ))}
+                </View>
+                <Text style={{ fontSize: 12, color: colors().foregroundMuted }}>
+                  {LOCAL_MODEL_THINKING_OPTIONS.find((option) => option.value === draft.localModelThinking)?.hint ?? ""}
+                </Text>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
                   <PrimaryButton
                     label={localModelBusy ? "测试中…" : "测试连接"}
@@ -1982,7 +1999,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                   ) : null}
                 </View>
                 <Text style={{ fontSize: 11, color: colors().foregroundMuted, lineHeight: 17 }}>
-                  「测试连接」用的是输入框里的当前值，不必先保存。改写和跟踪判断都不创建一次性智能体，不带工具、不思考；改写通常 2–3 秒，跟踪判断通常 1 秒内。本地模型连不上、超时或接口地址留空时自动回退：改写发原文，跟踪判断回退关键词或保持处理中。
+                  「测试连接」用的是输入框里的当前值，不必先保存，也不受思考深度影响。改写和跟踪判断都不创建一次性智能体、不带工具。本地模型连不上、超时或接口地址留空时自动回退：改写发原文，跟踪判断回退关键词或保持处理中。
                 </Text>
               </>
             ) : null}

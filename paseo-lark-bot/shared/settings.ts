@@ -155,6 +155,40 @@ export const ACK_MODE_OPTIONS: ReadonlyArray<{
   },
 ];
 
+/**
+ * Reasoning effort asked of the local model, in the levels a Qwen-family
+ * chat template knows how to scale. `medium` is left out on purpose: on
+ * Qwen4-35B it judged no better than `low` and only took longer.
+ */
+export const localModelThinkingSchema = z.enum(["off", "low", "high"]);
+export type LocalModelThinking = z.output<typeof localModelThinkingSchema>;
+
+export const LOCAL_MODEL_THINKING_OPTIONS: ReadonlyArray<{
+  value: LocalModelThinking;
+  label: string;
+  hint: string;
+}> = [
+  {
+    value: "off",
+    label: "不思考",
+    hint: "直接出答案：跟踪判断约 1 秒，回复改写 2–3 秒。",
+  },
+  {
+    value: "low",
+    label: "低",
+    hint: "判断更准（例如较少把抱怨机器人分错类的话登记成问题），但跟踪判断约 4 秒、回复改写慢 2 倍左右。",
+  },
+  {
+    value: "high",
+    label: "高",
+    hint: "与「低」准确率接近，只是更慢：跟踪判断最长十几秒，回复改写慢 3–4 倍，长文近 20 秒。",
+  },
+];
+
+export function localModelThinkingLabel(thinking: LocalModelThinking): string {
+  return LOCAL_MODEL_THINKING_OPTIONS.find((option) => option.value === thinking)?.label ?? thinking;
+}
+
 /** Fallback rewrite instruction when the binding has no reply-style prompt. */
 export const DEFAULT_REWRITE_INSTRUCTION =
   "把回答改写成 3-5 句：先给结论，再给关键下一步或注意事项；面向非技术同事，少用术语；代码块、命令、文件路径、链接和数字原样保留。";
@@ -538,6 +572,14 @@ export const botValuesSchema = z.object({
   localModelApiKey: z.string().default("ldc"),
   /** Model id sent as `model` in the request. */
   localModelId: z.string().default("qwen4"),
+  /**
+   * Reasoning effort asked of the local model on every local pass (the reply
+   * rewrite and the tracking AI judgments). Off by default: it keeps a
+   * rewrite at a couple of seconds, and the judgments were measured accurate
+   * enough without it. Thinking buys back some misjudgments on meta talk
+   * about the bot, at several times the latency.
+   */
+  localModelThinking: localModelThinkingSchema.default("off"),
   chats: z.array(chatBindingSchema).default([]),
 });
 

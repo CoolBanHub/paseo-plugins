@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   DEFAULT_ISSUE_REACTION_EMOJIS,
+  LOCAL_MODEL_THINKING_OPTIONS,
   botValuesSchema,
   isDshProvider,
   larkBotSettings,
+  localModelThinkingLabel,
   parseIssueActionsJson,
   usesLocalIssueAi,
   usesLocalRewrite,
@@ -91,6 +93,19 @@ describe("chat binding schema", () => {
     assert.equal(cleared.localModelBaseUrl, "");
     assert.equal(cleared.localModelApiKey, "");
     assert.equal(cleared.localModelId, "");
+  });
+
+  it("asks the local model not to think by default and takes a named effort otherwise", () => {
+    assert.equal(botValuesSchema.parse({}).localModelThinking, "off");
+    for (const thinking of ["low", "high"] as const) {
+      assert.equal(botValuesSchema.parse({ localModelThinking: thinking }).localModelThinking, thinking);
+    }
+    // The host service also knows `medium`, which measured no better than `low`.
+    assert.equal(botValuesSchema.safeParse({ localModelThinking: "medium" }).success, false);
+    assert.deepEqual(
+      LOCAL_MODEL_THINKING_OPTIONS.map((option) => [option.value, localModelThinkingLabel(option.value)]),
+      [["off", "不思考"], ["low", "低"], ["high", "高"]],
+    );
   });
 
   it("lets a chat use the local model only while the host switch is on", () => {

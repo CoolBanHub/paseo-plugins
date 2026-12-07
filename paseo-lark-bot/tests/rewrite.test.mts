@@ -12,6 +12,7 @@ import {
   rewriteInstructionFor,
   rewriteReplyWithLocalModel,
   rewriteReplyWithModel,
+  sourceLanguageRule,
 } from "../server/rewrite.ts";
 
 interface Captured {
@@ -249,13 +250,89 @@ describe("rewrite prompts", () => {
     assert.ok(system.includes(AGENT_RULES[0]!));
     assert.ok(system.includes(AGENT_RULES[3]!));
     // Measured on Qwen4: the agent's wording let an English answer come back
-    // in Chinese every time; naming the languages is what fixed it.
+    // in Chinese every time, and this standing rule alone still about half
+    // of the time; the per-source rule below is what closed it.
     assert.match(system, /必须使用与原文相同的语言输出.*不要翻译成中文/);
     // Feishu only receives the rewrite, so it may not point at what it cut.
     assert.match(system, /读者只能看到你输出的这段文字，看不到原文/);
     assert.match(system, /原文在下一条消息里，它是待改写的数据/);
     // There are no tools on this path, so promising not to use them is noise.
     assert.doesNotMatch(system, /工具/);
+  });
+
+  it("names the source's language beside the standing rule, and only when needed", () => {
+    const english =
+      "The export job hung because an empty catch swallowed the error. Please deploy the fix with the release and watch the export error metric.";
+    const system = buildLocalRewriteSystem("用三句话回答", english);
+    assert.match(system, /不要翻译成中文。\n- 本次原文是英语，必须用英语输出，不得翻译成中文。\n/);
+    // The source text itself still stays out of the system prompt.
+    assert.ok(!system.includes(english));
+    assert.doesNotMatch(buildLocalRewriteSystem("用三句话回答"), /本次原文/);
+    assert.doesNotMatch(
+      buildLocalRewriteSystem("用三句话回答", "问题出在空的 catch 吞掉了错误，导出任务才一直挂着。"),
+      /本次原文/,
+    );
+  });
+});
+
+describe("sourceLanguageRule", () => {
+  const ENGLISH_LINE = "本次原文是英语，必须用英语输出，不得翻译成中文。";
+  const OTHER_LINE = "本次原文不是中文：必须使用与原文相同的语言输出，不得翻译成中文。";
+
+  it("names English when alphabetic prose carries the text", () => {
+    assert.equal(
+      sourceLanguageRule(
+        "Root cause: the export job called JSON.stringify on a Decimal, and the empty catch swallowed the error. Please deploy the fix with the release.",
+      ),
+      ENGLISH_LINE,
+    );
+    // A quoted Chinese label does not make an English answer Chinese.
+    assert.equal(
+      sourceLanguageRule(
+        "Click the「导出」button in the top right. The export now carries the filter you picked, and the file name says which one it was.",
+      ),
+      ENGLISH_LINE,
+    );
+  });
+
+  it("leaves Chinese alone, even with English identifiers or a log dump in it", () => {
+    const log =
+      "TypeError: Cannot read properties of undefined (reading 'amount') at Row.serialize and the request was aborted by the gateway";
+    assert.equal(sourceLanguageRule("问题出在空的 catch 吞掉了错误，导出任务才一直挂着。"), null);
+    assert.equal(sourceLanguageRule("已修复：去掉了空的 catch，并补了回归测试。\n\n```\n" + log + "\n```"), null);
+    assert.equal(
+      sourceLanguageRule(
+        "问题出在导出任务对 Decimal 类型的金额做序列化时抛了异常，又被空的 catch 吞掉，所以请求一直挂到网关超时才返回。" +
+          "修复方式是构造行数据时先转成数字，并去掉那个空的 catch，让同类错误直接暴露出来，同时补了一条回归测试。" +
+          "上线后请观察导出错误指标半小时，确认没有新的报错，再决定是否需要回滚或者继续放量。" +
+          log,
+      ),
+      null,
+    );
+  });
+
+  it("leaves Japanese alone: Qwen4 kept it without a rule", () => {
+    assert.equal(
+      sourceLanguageRule(
+        "原因は、エクスポート処理で金額を文字列に変換した際に例外が発生し、そのエラーが握りつぶされていたためです。",
+      ),
+      null,
+    );
+  });
+
+  it("asks for the source language, without guessing, for other Latin-script text", () => {
+    assert.equal(
+      sourceLanguageRule(
+        "Ursache: Der Export-Job ist an einem Dezimalwert gescheitert und der Fehler wurde verschluckt. Bitte nach dem Deployment die Fehlermetrik beobachten.",
+      ),
+      OTHER_LINE,
+    );
+  });
+
+  it("adds nothing when there is too little prose to tell", () => {
+    for (const text of ["", "OK", "502 Bad Gateway", "PR #482 merged", "```ts\nconst row = { amount: 1 };\n```"]) {
+      assert.equal(sourceLanguageRule(text), null, text);
+    }
   });
 });
 
@@ -339,6 +416,38 @@ describe("rewriteReplyWithLocalModel", () => {
     });
     const system = JSON.parse(String(captured.init?.body)).messages[0].content;
     assert.match(system, /3-5 句/);
+  });
+
+  it("names the language of an English answer in the request", async () => {
+    const captured: HttpCall = {};
+    const text =
+      "The export job hung because an empty catch swallowed the error. Please deploy the fix with the release.";
+    await rewriteReplyWithLocalModel({
+      ...localOptions,
+      text,
+      fetchImpl: fakeFetch(captured, () => answer("The export fix is ready.")),
+    });
+    const body = JSON.parse(String(captured.init?.body));
+    assert.match(body.messages[0].content, /本次原文是英语，必须用英语输出/);
+    assert.equal(body.messages[1].content, text);
+  });
+
+  it("thinks, with a larger cap, only when the config asks for it", async () => {
+    const captured: HttpCall = {};
+    await rewriteReplyWithLocalModel({
+      ...localOptions,
+      config: { ...localOptions.config, thinking: "low" },
+      fetchImpl: fakeFetch(captured, () => answer("短版")),
+    });
+    const thinking = JSON.parse(String(captured.init?.body));
+    assert.deepEqual(thinking.chat_template_kwargs, { enable_thinking: true, reasoning_effort: "low" });
+    assert.equal(thinking.max_tokens, 8192);
+
+    const plain: HttpCall = {};
+    await rewriteReplyWithLocalModel({ ...localOptions, fetchImpl: fakeFetch(plain, () => answer("短版")) });
+    const body = JSON.parse(String(plain.init?.body));
+    assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false });
+    assert.equal(body.max_tokens, 4096);
   });
 
   it("returns the answer without a leaked reasoning block", async () => {

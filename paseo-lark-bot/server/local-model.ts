@@ -1,31 +1,40 @@
-import type { BotValues } from "../shared/settings.ts";
+import type { BotValues, LocalModelThinking } from "../shared/settings.ts";
 
 /**
  * Minimal client for an OpenAI Chat Completions endpoint served on this
- * machine (llama-server, Splash, vLLM, Ollama, …). Binding features that are
- * a plain text pass — the reply rewrite today — call it directly instead of
- * spinning up a one-shot Paseo agent: no provider system prompt, no tools,
- * no workspace entry, and typically a couple of seconds.
+ * machine (llama-server, Splash, vLLM, Ollama, …). The binding features that
+ * are a plain text pass — the reply rewrite and the tracking AI judgments —
+ * call it directly instead of spinning up a one-shot Paseo agent: no provider
+ * system prompt, no tools, no workspace entry, and typically about a second
+ * to a few seconds.
  */
 
 export interface LocalModelConfig {
-  /** Base URL up to and including `/v1`; empty disables local-model features. */
+  /** Base URL up to and including `/v1`; empty makes every local pass fail. */
   baseUrl: string;
   /** Bearer key; empty sends no Authorization header. */
   apiKey: string;
   /** Model id sent as `model`. */
   modelId: string;
+  /** Reasoning effort asked of the model; absent reads as `off`. */
+  thinking?: LocalModelThinking;
 }
 
-/** Read the endpoint from the saved host settings. */
+/** Read the endpoint and its reasoning effort from the saved host settings. */
 export function localModelConfig(
-  values: Pick<BotValues, "localModelBaseUrl" | "localModelApiKey" | "localModelId">,
+  values: Pick<BotValues, "localModelBaseUrl" | "localModelApiKey" | "localModelId" | "localModelThinking">,
 ): LocalModelConfig {
   return {
     baseUrl: values.localModelBaseUrl,
     apiKey: values.localModelApiKey,
     modelId: values.localModelId,
+    thinking: values.localModelThinking,
   };
+}
+
+/** The effort a pass should ask for; configs built by hand may leave it out. */
+export function thinkingOf(config: LocalModelConfig): LocalModelThinking {
+  return config.thinking ?? "off";
 }
 
 const REASONING_OPENERS = ["<analysis>", "<think>"];
@@ -67,6 +76,13 @@ export interface LocalChatRequest {
    * answer is parsed as JSON.
    */
   json?: boolean;
+  /**
+   * Reasoning effort to ask for; absent or `off` tells the model not to
+   * think. Sent per request rather than read off the config because a pass
+   * that never wants thinking (the reachability probe) shares the config
+   * with those that follow the host setting.
+   */
+  thinking?: LocalModelThinking;
   /** Injectable for tests; defaults to the global fetch. */
   fetchImpl?: typeof fetch;
 }
@@ -97,6 +113,28 @@ const TEMPERATURE = 0.3;
 /** Verdicts take 1-3s; the ceiling only matters while the engine is loading or busy. */
 const JSON_PASS_TIMEOUT_MS = 30_000;
 const JSON_PASS_MAX_TOKENS = 1024;
+/**
+ * With thinking on, the reasoning is generated before the verdict and
+ * counts against the same cap: measured at 300-700 tokens on short threads
+ * on Qwen4-35B and growing with the context. An answer cut off by the cap
+ * is a failure, so the room has to be generous; the timeout grows with it
+ * because those tokens are generated at the model's speed.
+ */
+const JSON_PASS_THINKING_MAX_TOKENS = 8192;
+const JSON_PASS_THINKING_TIMEOUT_MS = 60_000;
+
+/**
+ * How the effort is put to a Qwen-family chat template. `off` is said out
+ * loud (`enable_thinking: false`) so a server whose default is "think"
+ * cannot spend the budget on it; and the effort is only ever sent beside
+ * `enable_thinking: true`, because such a template rejects the pair
+ * otherwise.
+ */
+function thinkingControls(thinking: LocalModelThinking): Record<string, string | boolean> {
+  return thinking === "off"
+    ? { enable_thinking: false }
+    : { enable_thinking: true, reasoning_effort: thinking };
+}
 
 /**
  * Closing rule of every local pass whose user message carries chat content.
@@ -132,6 +170,8 @@ export async function chatWithLocalModel(request: LocalChatRequest): Promise<Loc
  * `response_format` on. The constraint is not optional here: unconstrained,
  * this model family broke about a quarter of its verdicts with a stray quote
  * (`"done": false"`), and none in the same number of constrained ones.
+ * The reasoning effort follows the config, and with it the output cap and
+ * the timeout.
  *
  * Returns the answer for the caller to parse; failure reasons are returned
  * rather than logged because each pass words its own fallback.
@@ -148,14 +188,16 @@ export async function requestLocalJson(options: {
   fetchImpl?: typeof fetch;
   log?: (message: string, detail?: unknown) => void;
 }): Promise<LocalChatResult> {
+  const thinking = thinkingOf(options.config);
   const result = await chatWithLocalModel({
     config: options.config,
     system: options.system,
     user: options.user,
     // A verdict is a few dozen tokens; the cap only catches a runaway answer.
-    maxTokens: JSON_PASS_MAX_TOKENS,
-    timeoutMs: options.timeoutMs ?? JSON_PASS_TIMEOUT_MS,
+    maxTokens: thinking === "off" ? JSON_PASS_MAX_TOKENS : JSON_PASS_THINKING_MAX_TOKENS,
+    timeoutMs: options.timeoutMs ?? (thinking === "off" ? JSON_PASS_TIMEOUT_MS : JSON_PASS_THINKING_TIMEOUT_MS),
     json: true,
+    thinking,
     fetchImpl: options.fetchImpl,
   });
   if (result.ok) {
@@ -171,7 +213,8 @@ export async function requestLocalJson(options: {
  * One request, judged only by transport and HTTP status: a 200 means the
  * endpoint is up, the key is accepted and the model id is served — even if
  * the tiny answer itself was cut off. Backs the settings screen's
- * 「测试连接」 and the `/doctor` check.
+ * 「测试连接」 and the `/doctor` check. It never asks for thinking: eight
+ * tokens is the whole budget, and reachability should not wait on reasoning.
  */
 export async function probeLocalModel(
   config: LocalModelConfig,
@@ -183,6 +226,7 @@ export async function probeLocalModel(
     user: "只回复两个字母：OK",
     maxTokens: 8,
     timeoutMs: options.timeoutMs ?? 10_000,
+    thinking: "off",
     fetchImpl: options.fetchImpl,
   });
   if (!transport.ok) return { ok: false, detail: transport.reason };
@@ -230,9 +274,9 @@ async function sendCompletion(request: LocalChatRequest): Promise<TransportResul
         temperature: TEMPERATURE,
         stream: false,
         ...(request.json ? { response_format: { type: "json_object" } } : {}),
-        // Text passes never need thinking; say so explicitly so a server
-        // whose default is "think" cannot spend the budget on it.
-        chat_template_kwargs: { enable_thinking: false },
+        // Said out loud for `off` too: a pass that does not think must not
+        // have its budget spent by a server whose default is "think".
+        chat_template_kwargs: thinkingControls(request.thinking ?? "off"),
       }),
     });
     const raw = await response.text();

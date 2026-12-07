@@ -547,6 +547,7 @@ describe("createDispatcher", () => {
       localModelBaseUrl: "http://127.0.0.1:9000/v1",
       localModelApiKey: "k",
       localModelId: "m",
+      localModelThinking: "low",
     });
     values.chats[0] = {
       ...values.chats[0],
@@ -573,7 +574,13 @@ describe("createDispatcher", () => {
     // Only the main turn's agent exists: the rewrite added no helper session.
     assert.equal(h.created.length, 1);
     assert.equal(seen.length, 1);
-    assert.deepEqual(seen[0].config, { baseUrl: "http://127.0.0.1:9000/v1", apiKey: "k", modelId: "m" });
+    // The endpoint comes with the host's reasoning effort.
+    assert.deepEqual(seen[0].config, {
+      baseUrl: "http://127.0.0.1:9000/v1",
+      apiKey: "k",
+      modelId: "m",
+      thinking: "low",
+    });
     assert.equal(seen[0].text, "原始长回答");
     assert.match(seen[0].instruction, /用三句话回答/);
   });

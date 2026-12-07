@@ -4,7 +4,9 @@ import type { LarkBotChatMember, LarkBotProviderInfo } from "../shared/contracts
 import {
   MENTION_ON_REPLY_OPTIONS,
   REPLY_REWRITE_OPTIONS,
+  localModelThinkingLabel,
   type ChatBinding,
+  type LocalModelThinking,
   type ReplyFormat,
 } from "../shared/settings.ts";
 import { REPLY_INSTRUCTION_PRESETS } from "../shared/presets.ts";
@@ -69,7 +71,7 @@ export function permissionLabel(provider: LarkBotProviderInfo | undefined, value
 }
 
 export function BindingEditor({
-  binding, providers, localModelId, localModelEnabled, memberCatalog, allowedText,
+  binding, providers, localModelId, localModelEnabled, localModelThinking, memberCatalog, allowedText,
   onPatch, onSelectProvider, onSelectModel, onRemove,
   onAllowedTextChange, onAddAllowedFromText, onAddAllowedUser, onRemoveAllowedUser, onLoadMembers,
 }: {
@@ -83,6 +85,8 @@ export function BindingEditor({
    * shown as a dormant warning.
    */
   localModelEnabled: boolean;
+  /** Reasoning effort the host asks of the local model; quoted in the hint. */
+  localModelThinking: LocalModelThinking;
   memberCatalog: MemberCatalogState | undefined;
   /** Free-text open_id entry; owned by the parent so it survives pane switches. */
   allowedText: string;
@@ -469,7 +473,7 @@ export function BindingEditor({
               <Text style={{ fontSize: 11, color: colors().foregroundMuted }}>
                 {binding.rewriteLocal
                   ? localModelEnabled
-                    ? "改写直接发给「全局设置 → 本地模型」里的接口：不创建一次性智能体，不带工具、不思考，通常 2–3 秒；连不上或超时自动发原文。"
+                    ? `改写直接发给「全局设置 → 本地模型」里的接口：不创建一次性智能体，不带工具；思考深度为「${localModelThinkingLabel(localModelThinking)}」，在那里改（不思考时通常 2–3 秒）；连不上或超时自动发原文。`
                     : "本地模型的总开关已关闭：改写暂按「跟随当前绑定」进行。到「全局设置 → 本地模型」开启后恢复，或在这里另选模型。"
                   : `适合「主回答用强模型、改写用便宜快模型」；不选则跟随主绑定/话题覆盖${localModelEnabled ? "，也可以选本地模型" : ""}。`}
               </Text>
