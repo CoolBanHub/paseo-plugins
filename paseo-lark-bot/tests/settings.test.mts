@@ -6,6 +6,9 @@ import {
   isDshProvider,
   larkBotSettings,
   parseIssueActionsJson,
+  usesLocalIssueAi,
+  usesLocalRewrite,
+  type BotValues,
 } from "../shared/settings.ts";
 
 describe("chat binding schema", () => {
@@ -75,16 +78,67 @@ describe("chat binding schema", () => {
     assert.equal(binding.rewriteLocal, true);
   });
 
-  it("defaults the local endpoint to a loopback llama-server and lets an empty address disable it", () => {
+  it("defaults the local endpoint to a loopback llama-server behind a closed switch", () => {
     const defaults = botValuesSchema.parse({});
     assert.equal(defaults.localModelBaseUrl, "http://127.0.0.1:8080/v1");
     assert.equal(defaults.localModelApiKey, "ldc");
     assert.equal(defaults.localModelId, "qwen4");
+    // Most machines run no local model, so nothing reaches the endpoint by default.
+    assert.equal(defaults.localModelEnabled, false);
+    assert.equal(botValuesSchema.parse({ localModelEnabled: true }).localModelEnabled, true);
 
     const cleared = botValuesSchema.parse({ localModelBaseUrl: "", localModelApiKey: "", localModelId: "" });
     assert.equal(cleared.localModelBaseUrl, "");
     assert.equal(cleared.localModelApiKey, "");
     assert.equal(cleared.localModelId, "");
+  });
+
+  it("lets a chat use the local model only while the host switch is on", () => {
+    const off = botValuesSchema.parse({});
+    const on = botValuesSchema.parse({ localModelEnabled: true });
+    const [picked, plain] = botValuesSchema.parse({
+      chats: [
+        { chatId: "oc_a", provider: "dsh", rewriteLocal: true, issueAiLocal: true },
+        { chatId: "oc_b", provider: "dsh" },
+      ],
+    }).chats as [BotValues["chats"][number], BotValues["chats"][number]];
+    assert.equal(usesLocalRewrite(off, picked), false);
+    assert.equal(usesLocalIssueAi(off, picked), false);
+    assert.equal(usesLocalRewrite(on, picked), true);
+    assert.equal(usesLocalIssueAi(on, picked), true);
+    assert.equal(usesLocalRewrite(on, plain), false);
+    assert.equal(usesLocalIssueAi(on, plain), false);
+  });
+
+  it("turns the switch on in migration only where the local model was in use", async () => {
+    const migrate = larkBotSettings.migrate;
+    assert.ok(migrate);
+    const rewrite = { chatId: "oc_1", provider: "dsh", rewriteLocal: true };
+    const tracking = { chatId: "oc_2", provider: "dsh", issueAiLocal: true };
+    const agent = { chatId: "oc_3", provider: "dsh", rewriteLocal: false, issueAiLocal: false };
+    const at = async (values: Record<string, unknown>, fromVersion = 3): Promise<BotValues> =>
+      botValuesSchema.parse(await migrate(values, fromVersion));
+
+    const enabled = await at({ chats: [agent, rewrite, tracking] });
+    assert.equal(enabled.localModelEnabled, true);
+    // The per-chat choices are kept, so they resume while the switch is on.
+    assert.deepEqual(enabled.chats.map((chat) => chat.rewriteLocal), [false, true, false]);
+    assert.deepEqual(enabled.chats.map((chat) => chat.issueAiLocal), [false, false, true]);
+
+    assert.equal((await at({ chats: [agent] })).localModelEnabled, false);
+    assert.equal((await at({})).localModelEnabled, false);
+
+    // v3 switched the local model off by clearing its address; that stays off.
+    const cleared = await at({ localModelBaseUrl: "", chats: [rewrite] });
+    assert.equal(cleared.localModelEnabled, false);
+    assert.equal(cleared.chats[0]?.rewriteLocal, true);
+
+    // Older versions pass through the later migrations too.
+    assert.equal((await at({ ackReaction: true, chats: [rewrite] }, 1)).localModelEnabled, true);
+    assert.equal(
+      (await at({ chats: [{ chatId: "oc_1", provider: "dsh", replyStyle: "plain" }] }, 2)).localModelEnabled,
+      false,
+    );
   });
 
   it("lets a binding send its tracking AI to the local model", () => {
@@ -188,7 +242,7 @@ describe("chat binding schema", () => {
   });
 
   it("migrates v1 ack flags into one mutually exclusive mode", async () => {
-    assert.equal(larkBotSettings.version, 3);
+    assert.equal(larkBotSettings.version, 4);
     const migrate = larkBotSettings.migrate;
     assert.ok(migrate);
     const at = async (values: Record<string, unknown>) =>

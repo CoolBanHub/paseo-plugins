@@ -520,10 +520,18 @@ export const botValuesSchema = z.object({
   /** Display name for a bot-created ledger. */
   issueBaseName: z.string().default("问题跟踪"),
   /**
-   * Local OpenAI-compatible endpoint for binding features that opt into the
-   * local model (today only the reply rewrite). The defaults match a plain
-   * llama-server / Splash setup on the host; an empty base URL disables the
-   * endpoint and those features fall back to sending the original reply.
+   * Host switch for the local model. Off by default because most machines
+   * run none: while it is off no「本地模型」choice is offered, and a pass
+   * that had selected the local model runs on its Paseo provider again. The
+   * per-chat choices are kept, so turning the switch back on restores them.
+   */
+  localModelEnabled: z.boolean().default(false),
+  /**
+   * Local OpenAI-compatible endpoint for the chat features that opt into the
+   * local model (the reply rewrite and the tracking AI judgments). The
+   * defaults match a plain llama-server / Splash setup on the host. An empty
+   * base URL makes every local pass fail, and each falls back as it would on
+   * an unreachable endpoint.
    */
   localModelBaseUrl: z.string().default("http://127.0.0.1:8080/v1"),
   /** Bearer key for the local endpoint; empty sends no Authorization header. */
@@ -537,10 +545,31 @@ export type BotValues = z.output<typeof botValuesSchema>;
 
 export const DEFAULT_BOT_VALUES: BotValues = botValuesSchema.parse({});
 
+/**
+ * Whether a chat's pass really runs on the local model. The host switch
+ * gates every per-chat choice: a chat that selected the local model keeps
+ * that choice while the switch is off, but runs on its Paseo provider again
+ * until the switch is turned back on.
+ */
+export function usesLocalRewrite(
+  values: Pick<BotValues, "localModelEnabled">,
+  chat: Pick<ChatBinding, "rewriteLocal">,
+): boolean {
+  return values.localModelEnabled && chat.rewriteLocal;
+}
+
+/** See `usesLocalRewrite`; same gate for the tracking AI judgments. */
+export function usesLocalIssueAi(
+  values: Pick<BotValues, "localModelEnabled">,
+  chat: Pick<ChatBinding, "issueAiLocal">,
+): boolean {
+  return values.localModelEnabled && chat.issueAiLocal;
+}
+
 export const larkBotSettings = defineSettings({
   id: "lark_bot",
   scope: "host",
-  version: 3,
+  version: 4,
   schema: botValuesSchema,
   /**
    * v1 had independent `ackReaction` / `ackOnReceive` flags, so both could be
@@ -550,6 +579,12 @@ export const larkBotSettings = defineSettings({
    * v2 replaced the replyStyle preset enum + replyStylePrompt pair with a
    * single `replyInstruction` prompt box: `custom` keeps its prompt text,
    * `concise`/`plain` fold into their preset texts, `default` becomes empty.
+   *
+   * v4 added the host switch for the local model, after the per-chat choices
+   * had shipped without one. A chat that had already picked the local model
+   * was using it, so the switch turns on for exactly those settings — unless
+   * the address had been cleared, which was v3's way of switching it off.
+   * Everyone else starts with it off.
    */
   migrate: (values, fromVersion) => {
     if (!values || typeof values !== "object") return values;
@@ -578,6 +613,21 @@ export const larkBotSettings = defineSettings({
           return { ...rest, replyInstruction: instruction };
         }),
       };
+    }
+    if (fromVersion <= 3) {
+      // v3 had no switch: the local model was off exactly when its address
+      // was cleared, so that setup stays off.
+      const chats = Array.isArray(next.chats) ? next.chats : [];
+      const pickedLocal =
+        next.localModelBaseUrl !== "" &&
+        chats.some(
+          (chat) =>
+            chat &&
+            typeof chat === "object" &&
+            ((chat as { rewriteLocal?: unknown }).rewriteLocal === true ||
+              (chat as { issueAiLocal?: unknown }).issueAiLocal === true),
+        );
+      next = { ...next, localModelEnabled: pickedLocal };
     }
     return next;
   },

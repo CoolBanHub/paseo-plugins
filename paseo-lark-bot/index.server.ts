@@ -51,6 +51,8 @@ import {
   DEFAULT_BOT_VALUES,
   isDshProvider,
   larkBotSettings,
+  usesLocalIssueAi,
+  usesLocalRewrite,
   type BotValues,
 } from "./shared/settings.ts";
 
@@ -180,7 +182,7 @@ function ensureDispatcher(
         console.log("[lark-bot] " + message, detail === undefined ? "" : detail),
       classify: async ({ text, binding, values, topicKey }) => {
         try {
-          if (binding.issueAiLocal) {
+          if (usesLocalIssueAi(values, binding)) {
             return await classifyIssueWithModel({
               local: localModelConfig(values),
               chatId: binding.chatId,
@@ -331,10 +333,14 @@ export default function contribute(server: PluginServerContext) {
     }
     // A local pass that cannot reach its endpoint degrades without a word in
     // the chat (rewrite: original reply; tracking AI: keyword fallback or
-    // status left as is), so surface reachability whenever a chat relies on it.
-    const localRewriteChats = values.chats.filter((chat) => chat.rewriteLocal && chat.replyRewrite !== "off").length;
+    // status left as is), so surface reachability whenever a chat relies on
+    // it. Chats that picked the local model behind a closed host switch run
+    // on their agent and are not counted.
+    const localRewriteChats = values.chats.filter(
+      (chat) => usesLocalRewrite(values, chat) && chat.replyRewrite !== "off",
+    ).length;
     const localIssueAiChats = values.chats.filter(
-      (chat) => chat.issueAiLocal && (chat.issueAiClassify || chat.issueAiStatusReview),
+      (chat) => usesLocalIssueAi(values, chat) && (chat.issueAiClassify || chat.issueAiStatusReview),
     ).length;
     const localModelUses = [
       ...(localRewriteChats > 0 ? [`${localRewriteChats} 个会话的回复改写`] : []),

@@ -897,6 +897,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
           binding={selectedBinding}
           providers={providers}
           localModelId={draft.localModelId}
+          localModelEnabled={draft.localModelEnabled}
           memberCatalog={memberCatalogs[selectedBinding.chatId]}
           allowedText={allowedDrafts[selectedBinding.chatId] ?? ""}
           onPatch={(patch) => patchBinding(selectedBinding.chatId, patch)}
@@ -1203,8 +1204,11 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
               const issueAiPermissionLabel = issueAiPermissionId
                 ? permissionLabel(issueAiProviderInfo, issueAiPermissionId)
                 : "默认";
+              // A chat that picked the local model keeps the choice while the
+              // host switch is off; shown as dormant, since it runs its agent.
+              const issueAiLocalOn = draft.localModelEnabled && chat.issueAiLocal;
               const issueAiModelValue = chat.issueAiLocal
-                ? `本地模型${draft.localModelId.trim() ? ` · ${draft.localModelId.trim()}` : ""}`
+                ? `本地模型${issueAiLocalOn ? "" : "（未启用）"}${draft.localModelId.trim() ? ` · ${draft.localModelId.trim()}` : ""}`
                 : !chat.issueAiProvider
                   ? "跟随绑定主模型"
                   : `${issueAiProviderInfo?.label ?? chat.issueAiProvider} · ${
@@ -1282,11 +1286,12 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                           label="跟踪 AI 模型"
                           value={issueAiModelValue}
                           tone={
-                            !chat.issueAiLocal &&
-                            (unknownIssueAiProvider ||
-                              unknownIssueAiModel ||
-                              unknownIssueAiThinking ||
-                              unknownIssueAiPermission)
+                            (chat.issueAiLocal && !issueAiLocalOn) ||
+                            (!chat.issueAiLocal &&
+                              (unknownIssueAiProvider ||
+                                unknownIssueAiModel ||
+                                unknownIssueAiThinking ||
+                                unknownIssueAiPermission))
                               ? "warning"
                               : "default"
                           }
@@ -1312,19 +1317,21 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                                 })
                               }
                             />
-                            <ChoicePill
-                              label="本地模型"
-                              active={chat.issueAiLocal}
-                              onPress={() =>
-                                patchBinding(chat.chatId, {
-                                  issueAiLocal: true,
-                                  issueAiProvider: "",
-                                  issueAiModel: "",
-                                  issueAiThinkingOptionId: "",
-                                  issueAiPermission: "",
-                                })
-                              }
-                            />
+                            {draft.localModelEnabled ? (
+                              <ChoicePill
+                                label="本地模型"
+                                active={chat.issueAiLocal}
+                                onPress={() =>
+                                  patchBinding(chat.chatId, {
+                                    issueAiLocal: true,
+                                    issueAiProvider: "",
+                                    issueAiModel: "",
+                                    issueAiThinkingOptionId: "",
+                                    issueAiPermission: "",
+                                  })
+                                }
+                              />
+                            ) : null}
                             {providers.map((candidate) => (
                               <ChoicePill
                                 key={candidate.id}
@@ -1359,7 +1366,9 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                           </View>
                           {providers.length === 0 ? (
                             <Text style={{ fontSize: 12, color: colors().foregroundMuted }}>
-                              未获取到 provider 列表；可选本地模型，或留空跟随绑定主模型。
+                              {draft.localModelEnabled
+                                ? "未获取到 provider 列表；可选本地模型，或留空跟随绑定主模型。"
+                                : "未获取到 provider 列表；留空跟随绑定主模型。"}
                             </Text>
                           ) : null}
                           {!chat.issueAiLocal &&
@@ -1497,7 +1506,9 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                           ) : null}
                           <Text style={{ fontSize: 11, color: colors().foregroundMuted }}>
                             {chat.issueAiLocal
-                              ? "两个 AI 判断都直接发给「全局设置 → 本地模型」里的接口：不创建一次性智能体，不带工具、不思考，要求输出 JSON，通常 1–3 秒。判断失败时分类回退关键词，可验收判断保持处理中。"
+                              ? issueAiLocalOn
+                                ? "两个 AI 判断都直接发给「全局设置 → 本地模型」里的接口：不创建一次性智能体，不带工具、不思考，要求输出 JSON，通常 1 秒内。判断失败时分类回退关键词，可验收判断保持处理中。"
+                                : "本地模型的总开关已关闭：跟踪判断暂按「跟随绑定主模型」进行。到「全局设置 → 本地模型」开启后恢复，或在这里另选模型。"
                               : "上面两个 AI 判断都用这个模型；分类只是取舍与打标，适合选便宜快的小模型。思考深度和权限留空时跟随绑定主模型（dsh 未选时为 Max / 完全权限）。"}
                           </Text>
                         </SelectRow>
@@ -1912,59 +1923,69 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
             />
           </Card>
           <Card>
-            <CardTitle text="本地模型" hint="本机的 OpenAI 兼容模型；会话里把「改写模型」选成「本地模型」时，用它改写回复" />
-            <FieldLabel text="接口地址（填到 /v1；留空 = 停用本地模型）" />
-            <TextInput
-              value={draft.localModelBaseUrl}
-              placeholder="http://127.0.0.1:8080/v1"
-              placeholderTextColor={colors().foregroundMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              onChangeText={(text) => patchDraft({ localModelBaseUrl: text })}
-              style={inputStyle()}
+            <CardTitle text="本地模型" hint="本机的 OpenAI 兼容模型；开启后，会话里的「改写模型」和「跟踪 AI 模型」才能选「本地模型」" />
+            <ToggleRow
+              label="启用本地模型"
+              hint="电脑上没有部署本地模型时保持关闭。关闭后会话里不再出现「本地模型」选项；已选过的会话改回由绑定的智能体处理，重新开启后恢复"
+              value={draft.localModelEnabled}
+              onChange={(value) => patchDraft({ localModelEnabled: value })}
             />
-            <FieldLabel text="API Key（留空 = 不带鉴权）" />
-            <TextInput
-              value={draft.localModelApiKey}
-              placeholder="留空则不带 Authorization"
-              placeholderTextColor={colors().foregroundMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              onChangeText={(text) => patchDraft({ localModelApiKey: text })}
-              style={inputStyle()}
-            />
-            <FieldLabel text="模型名称（请求里的 model）" />
-            <TextInput
-              value={draft.localModelId}
-              placeholder="qwen4"
-              placeholderTextColor={colors().foregroundMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              onChangeText={(text) => patchDraft({ localModelId: text })}
-              style={inputStyle()}
-            />
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-              <PrimaryButton
-                label={localModelBusy ? "测试中…" : "测试连接"}
-                onPress={() => void testLocalModel()}
-                disabled={localModelBusy || !draft.localModelBaseUrl.trim()}
-                subtle
-              />
-              {localModelOutcome ? (
-                <Text
-                  style={{
-                    fontSize: 12,
-                    flex: 1,
-                    color: localModelOutcome.ok ? colors().statusSuccess : colors().statusDanger,
-                  }}
-                >
-                  {localModelOutcome.detail}
+            {draft.localModelEnabled ? (
+              <>
+                <FieldLabel text="接口地址（填到 /v1）" />
+                <TextInput
+                  value={draft.localModelBaseUrl}
+                  placeholder="http://127.0.0.1:8080/v1"
+                  placeholderTextColor={colors().foregroundMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  onChangeText={(text) => patchDraft({ localModelBaseUrl: text })}
+                  style={inputStyle()}
+                />
+                <FieldLabel text="API Key（留空 = 不带鉴权）" />
+                <TextInput
+                  value={draft.localModelApiKey}
+                  placeholder="留空则不带 Authorization"
+                  placeholderTextColor={colors().foregroundMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  onChangeText={(text) => patchDraft({ localModelApiKey: text })}
+                  style={inputStyle()}
+                />
+                <FieldLabel text="模型名称（请求里的 model）" />
+                <TextInput
+                  value={draft.localModelId}
+                  placeholder="qwen4"
+                  placeholderTextColor={colors().foregroundMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  onChangeText={(text) => patchDraft({ localModelId: text })}
+                  style={inputStyle()}
+                />
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                  <PrimaryButton
+                    label={localModelBusy ? "测试中…" : "测试连接"}
+                    onPress={() => void testLocalModel()}
+                    disabled={localModelBusy || !draft.localModelBaseUrl.trim()}
+                    subtle
+                  />
+                  {localModelOutcome ? (
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        flex: 1,
+                        color: localModelOutcome.ok ? colors().statusSuccess : colors().statusDanger,
+                      }}
+                    >
+                      {localModelOutcome.detail}
+                    </Text>
+                  ) : null}
+                </View>
+                <Text style={{ fontSize: 11, color: colors().foregroundMuted, lineHeight: 17 }}>
+                  「测试连接」用的是输入框里的当前值，不必先保存。改写和跟踪判断都不创建一次性智能体，不带工具、不思考；改写通常 2–3 秒，跟踪判断通常 1 秒内。本地模型连不上、超时或接口地址留空时自动回退：改写发原文，跟踪判断回退关键词或保持处理中。
                 </Text>
-              ) : null}
-            </View>
-            <Text style={{ fontSize: 11, color: colors().foregroundMuted, lineHeight: 17 }}>
-              「测试连接」用的是输入框里的当前值，不必先保存。改写不创建一次性智能体，不带工具、不思考，通常 2–3 秒；本地模型连不上或超时会自动发原文。
-            </Text>
+              </>
+            ) : null}
           </Card>
           <Card>
             <CardTitle text="安全与限制" hint="谁能用、能用多少、能发什么文件" />

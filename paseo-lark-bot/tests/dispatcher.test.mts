@@ -353,6 +353,19 @@ function localModelFetch(
   }) as unknown as typeof fetch;
 }
 
+/**
+ * Stands in for a local endpoint that must not be reached; tests read
+ * `calls()` to prove a path stayed away from it.
+ */
+function forbiddenLocalModelFetch(): { fetchImpl: typeof fetch; calls: () => number } {
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls += 1;
+    throw new Error("the local model must not be called while its switch is off");
+  }) as unknown as typeof fetch;
+  return { fetchImpl, calls: () => calls };
+}
+
 describe("createDispatcher", () => {
   it("runs an @-mention through a session and replies under the trigger message", async () => {
     const h = makeHarness();
@@ -530,6 +543,7 @@ describe("createDispatcher", () => {
 
   it("rewrites on the local model when the binding opts in, without an agent", async () => {
     const values = baseValues({
+      localModelEnabled: true,
       localModelBaseUrl: "http://127.0.0.1:9000/v1",
       localModelApiKey: "k",
       localModelId: "m",
@@ -565,7 +579,7 @@ describe("createDispatcher", () => {
   });
 
   it("lets the local model win over an independent rewrite provider", async () => {
-    const values = baseValues();
+    const values = baseValues({ localModelEnabled: true });
     values.chats[0] = { ...values.chats[0], replyRewrite: "always", rewriteLocal: true, rewriteProvider: "codex" };
     const h = makeHarness(values, {
       rewriteReply: async () => {
@@ -580,9 +594,35 @@ describe("createDispatcher", () => {
     assert.equal(h.replies[0].text, "本地精简版");
   });
 
+  it("rewrites on the agent again while the host switch is off", async () => {
+    // The switch defaults to off; the chat's「本地模型」choice stays stored
+    // but is dormant, so no agent rewrite provider is picked for it either.
+    const values = baseValues();
+    values.chats[0] = { ...values.chats[0], replyRewrite: "always", rewriteLocal: true, rewriteProvider: "codex" };
+    const seen: RewriteReplyOptions[] = [];
+    const h = makeHarness(values, {
+      rewriteReply: async (options) => {
+        seen.push(options);
+        return "智能体精简版";
+      },
+      rewriteReplyLocal: async () => {
+        throw new Error("the local rewrite must not run");
+      },
+    });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "原始回答"));
+    await flush();
+    assert.equal(h.replies[0].text, "智能体精简版");
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].text, "原始回答");
+    // A rewrite provider stored beside the dormant choice still applies.
+    assert.equal(seen[0].provider, "codex");
+  });
+
   it("sends the original answer when the local rewrite has nothing to offer", async () => {
     for (const rewriteReplyLocal of [async () => null, async () => "   "]) {
-      const values = baseValues();
+      const values = baseValues({ localModelEnabled: true });
       values.chats[0] = { ...values.chats[0], replyRewrite: "always", rewriteLocal: true };
       const h = makeHarness(values, { rewriteReplyLocal });
       await h.dispatch.handleMessageEvent(groupEvent());
@@ -594,7 +634,7 @@ describe("createDispatcher", () => {
   });
 
   it("sends the original answer and logs when the local rewrite throws", async () => {
-    const values = baseValues();
+    const values = baseValues({ localModelEnabled: true });
     values.chats[0] = { ...values.chats[0], replyRewrite: "always", rewriteLocal: true };
     const logs: string[] = [];
     const h = makeHarness(values, {
@@ -2627,8 +2667,12 @@ describe("issue acceptance card ordering", () => {
       local?: boolean;
       /** With `local`: answer with this HTTP status instead of `lastMessage`. */
       localStatus?: number;
+      /** With `local`: the host switch is off, so the choice is dormant. */
+      switchOff?: boolean;
     } = {},
-  ): { h: Harness; order: string[]; prompts: string[]; agentTitles: string[] } {
+  ): { h: Harness; order: string[]; prompts: string[]; agentTitles: string[]; localCalls: () => number } {
+    const localOn = options.local === true && !options.switchOff;
+    const forbidden = forbiddenLocalModelFetch();
     const order: string[] = [];
     const prompts: string[] = [];
     const agentTitles: string[] = [];
@@ -2653,7 +2697,7 @@ describe("issue acceptance card ordering", () => {
         create: async (request: { title?: string | null }) => {
           agentTitles.push(request.title ?? "");
           if (request.title === "问题状态判断") {
-            if (options.local) throw new Error("a local review must not create an agent");
+            if (localOn) throw new Error("a local review must not create an agent");
             return {
               id: "helper-review",
               send: async () => {},
@@ -2688,7 +2732,7 @@ describe("issue acceptance card ordering", () => {
         order.push("progress");
       },
     } as unknown as IssueTracker;
-    const values = baseValues();
+    const values = baseValues({ localModelEnabled: localOn });
     values.chats[0] = {
       ...values.chats[0]!,
       // The model-review path is exercised on its own here; the release gate
@@ -2700,9 +2744,9 @@ describe("issue acceptance card ordering", () => {
     const h = makeHarness(values, {
       paseo,
       issueTracker: tracker,
-      ...(options.local
-        ? { localModelFetch: localModelFetch(lastMessage, prompts, options.localStatus) }
-        : {}),
+      localModelFetch: localOn
+        ? localModelFetch(lastMessage, prompts, options.localStatus)
+        : forbidden.fetchImpl,
       reply: async () => {
         order.push("reply");
         return null;
@@ -2712,7 +2756,7 @@ describe("issue acceptance card ordering", () => {
         return "om_card_1";
       },
     });
-    return { h, order, prompts, agentTitles };
+    return { h, order, prompts, agentTitles, localCalls: forbidden.calls };
   }
 
   it("reviews the turn on the local model without creating a helper agent", async () => {
@@ -2741,6 +2785,22 @@ describe("issue acceptance card ordering", () => {
     await flush();
     assert.equal(prompts.length, 1);
     assert.deepEqual(order, ["reply", "progress"]);
+  });
+
+  it("reviews the turn on a helper agent again while the host switch is off", async () => {
+    const { h, order, prompts, agentTitles, localCalls } = turnReviewHarness(
+      '{"done":true,"summary":"已部署到 TEST 并验证","reason":"有构建与接口验证"}',
+      { local: true, switchOff: true },
+    );
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded("agent-1", "已完成并部署到 TEST，构建通过。"));
+    await flush();
+    assert.equal(localCalls(), 0, "the dormant choice never reaches the local endpoint");
+    // The verdict comes from a helper agent holding the whole prompt.
+    assert.deepEqual(agentTitles, ["帮我修个 bug", "问题状态判断"]);
+    assert.match(prompts[0]!, /只输出一个 JSON 对象/u);
+    assert.deepEqual(order, ["reply", "markDone", "card"]);
   });
 
   it("sends the card only when the AI confirms the turn is really done", async () => {
@@ -2949,7 +3009,11 @@ describe("ambient issue status review", () => {
     local?: boolean;
     /** With `local`: answer with this HTTP status instead of `lastMessage`. */
     localStatus?: number;
+    /** With `local`: the host switch is off, so the choice is dormant. */
+    switchOff?: boolean;
   }) {
+    const localOn = options.local === true && !options.switchOff;
+    const forbidden = forbiddenLocalModelFetch();
     const record = issueRecord(options.status ?? "待处理");
     const prompts: string[] = [];
     const agentTitles: string[] = [];
@@ -2958,7 +3022,7 @@ describe("ambient issue status review", () => {
       agents: {
         create: async (request: { title?: string | null }) => {
           agentTitles.push(request.title ?? "");
-          if (options.local) throw new Error("a local review must not create an agent");
+          if (localOn) throw new Error("a local review must not create an agent");
           return ({
             id: "helper-1",
             send: async () => {},
@@ -2983,20 +3047,21 @@ describe("ambient issue status review", () => {
       },
     } as unknown as IssueTracker;
     const values = ambientValues(options.requireRelease);
+    values.localModelEnabled = localOn;
     if (options.local) values.chats[0] = { ...values.chats[0]!, issueAiLocal: true };
     const h = makeHarness(values, {
       paseo,
       issueTracker: tracker,
-      ...(options.local
-        ? { localModelFetch: localModelFetch(options.lastMessage, prompts, options.localStatus) }
-        : {}),
+      localModelFetch: localOn
+        ? localModelFetch(options.lastMessage, prompts, options.localStatus)
+        : forbidden.fetchImpl,
       readThreadRootDetail: async () => ({
         text: "打赏鸡腿后老板和打手的订单详细页面加提示，可以参考以下例图",
         senderOpenId: "ou_requester",
         senderName: "李丁",
       }),
     });
-    return { h, prompts, agentTitles, markDoneCalls: () => markDoneCalls };
+    return { h, prompts, agentTitles, markDoneCalls: () => markDoneCalls, localCalls: forbidden.calls };
   }
 
   it("moves a 待处理 record to 待验收 from a local review of a release comment", async () => {
@@ -3044,6 +3109,30 @@ describe("ambient issue status review", () => {
     assert.equal(prompts.length, 1);
     assert.equal(markDoneCalls(), 0);
     assert.equal(h.cards.length, 0);
+  });
+
+  it("reviews the comment on a helper agent again while the host switch is off", async () => {
+    const { h, prompts, agentTitles, markDoneCalls, localCalls } = statusReviewHarness({
+      local: true,
+      switchOff: true,
+      requireRelease: true,
+      lastMessage: '{"done":true,"summary":"提示已上测试环境","reason":"成员回复已上测试"}',
+    });
+    await h.dispatch.handleMessageEvent(
+      groupEvent({
+        message_id: "om_released_dormant",
+        root_id: "om_root",
+        sender_id: "ou_dev",
+        content: "订单头部的提示已上测试环境，麻烦验证",
+        mentions: [],
+      }),
+    );
+    await flush();
+    assert.equal(localCalls(), 0, "the dormant choice never reaches the local endpoint");
+    assert.deepEqual(agentTitles, ["问题状态判断"]);
+    assert.match(prompts[0]!, /只输出一个 JSON 对象/u);
+    assert.equal(markDoneCalls(), 1);
+    assert.equal(h.cards.length, 1);
   });
 
   it("moves a 待处理 record to 待验收 when an ambient reply says 已新增", async () => {
@@ -3205,6 +3294,8 @@ describe("consultation promotion", () => {
     local?: boolean;
     /** With `local`: answer with this HTTP status instead of `lastMessage`. */
     localStatus?: number;
+    /** With `local`: the host switch is off, so the choice is dormant. */
+    switchOff?: boolean;
   }) {
     const record: IssueRecord = {
       recordId: "rec_promoted",
@@ -3226,11 +3317,13 @@ describe("consultation promotion", () => {
     const registrations: Array<string | undefined> = [];
     let registered: IssueRecord | null = null;
     let mainAgent: SessionAgentHandle | null = null;
+    const localOn = options.local === true && !options.switchOff;
+    const forbidden = forbiddenLocalModelFetch();
     const paseo = {
       agents: {
         create: async (request: { title?: string | null }) => {
           if (request.title === "咨询话题复核") {
-            if (options.local) throw new Error("a local review must not create an agent");
+            if (localOn) throw new Error("a local review must not create an agent");
             return {
               id: "helper-consultation",
               send: async () => {},
@@ -3275,25 +3368,24 @@ describe("consultation promotion", () => {
         return { ...record, status: "待验收" as const };
       },
     } as unknown as IssueTracker;
-    const h = makeHarness(
-      consultationValues({
-        ...options.binding,
-        ...(options.local ? { issueAiLocal: true } : {}),
+    const values = consultationValues({
+      ...options.binding,
+      ...(options.local ? { issueAiLocal: true } : {}),
+    });
+    values.localModelEnabled = localOn;
+    const h = makeHarness(values, {
+      paseo,
+      issueTracker: tracker,
+      localModelFetch: localOn
+        ? localModelFetch(options.lastMessage, prompts, options.localStatus)
+        : forbidden.fetchImpl,
+      readThreadRootDetail: async () => ({
+        text: ROOT_TEXT,
+        senderOpenId: "ou_user",
+        senderName: "赖大昌",
       }),
-      {
-        paseo,
-        issueTracker: tracker,
-        ...(options.local
-          ? { localModelFetch: localModelFetch(options.lastMessage, prompts, options.localStatus) }
-          : {}),
-        readThreadRootDetail: async () => ({
-          text: ROOT_TEXT,
-          senderOpenId: "ou_user",
-          senderName: "赖大昌",
-        }),
-      },
-    );
-    return { h, order, prompts, registrations };
+    });
+    return { h, order, prompts, registrations, localCalls: forbidden.calls };
   }
 
   it("registers a consultation from a local review, with the discussion as data", async () => {
@@ -3322,6 +3414,21 @@ describe("consultation promotion", () => {
     assert.equal(prompts.length, 1);
     assert.deepEqual(registrations, []);
     assert.deepEqual(order, ["markWorking"]);
+  });
+
+  it("reviews the consultation on a helper agent again while the host switch is off", async () => {
+    const { h, order, prompts, registrations, localCalls } = promotionHarness({
+      local: true,
+      switchOff: true,
+      lastMessage: '{"track":true,"type":"需求","reason":"提出人要求改成一次性"}',
+    });
+    await h.dispatch.handleMessageEvent(followUp("om_follow_dormant", "那改成一次性的"));
+    await flush();
+    assert.equal(localCalls(), 0, "the dormant choice never reaches the local endpoint");
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0]!, /只输出一个 JSON 对象/u);
+    assert.deepEqual(registrations, ["需求"]);
+    assert.deepEqual(order, ["register", "markWorking"]);
   });
 
   it("registers a consultation when a follow-up @ asks for a change", async () => {

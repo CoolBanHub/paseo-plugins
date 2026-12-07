@@ -69,7 +69,7 @@ export function permissionLabel(provider: LarkBotProviderInfo | undefined, value
 }
 
 export function BindingEditor({
-  binding, providers, localModelId, memberCatalog, allowedText,
+  binding, providers, localModelId, localModelEnabled, memberCatalog, allowedText,
   onPatch, onSelectProvider, onSelectModel, onRemove,
   onAllowedTextChange, onAddAllowedFromText, onAddAllowedUser, onRemoveAllowedUser, onLoadMembers,
 }: {
@@ -77,6 +77,12 @@ export function BindingEditor({
   providers: LarkBotProviderInfo[];
   /** Model id of the global local-model endpoint; shown beside the「本地模型」choice. */
   localModelId: string;
+  /**
+   * Host switch for the local model. While it is off the「本地模型」choice is
+   * not offered; a chat that had picked it keeps the choice but runs its agent,
+   * shown as a dormant warning.
+   */
+  localModelEnabled: boolean;
   memberCatalog: MemberCatalogState | undefined;
   /** Free-text open_id entry; owned by the parent so it survives pane switches. */
   allowedText: string;
@@ -152,9 +158,13 @@ export function BindingEditor({
     : thinkingDefaultLabel;
   const rewriteValue = REPLY_REWRITE_OPTIONS.find((option) => option.value === binding.replyRewrite)?.label ?? binding.replyRewrite;
   const rewriteModelTone: "default" | "warning" =
-    binding.rewriteLocal || (!unknownRewriteProvider && !unknownRewriteModel) ? "default" : "warning";
+    binding.rewriteLocal && !localModelEnabled
+      ? "warning"
+      : binding.rewriteLocal || (!unknownRewriteProvider && !unknownRewriteModel)
+        ? "default"
+        : "warning";
   const rewriteModelValue = binding.rewriteLocal
-    ? `本地模型${localModelId ? ` · ${localModelId}` : ""}`
+    ? `本地模型${localModelEnabled ? "" : "（未启用）"}${localModelId ? ` · ${localModelId}` : ""}`
     : !binding.rewriteProvider
       ? "跟随当前绑定"
       : `${rewriteProviderInfo?.label ?? binding.rewriteProvider} · ${
@@ -404,11 +414,13 @@ export function BindingEditor({
                   active={!binding.rewriteProvider && !binding.rewriteLocal}
                   onPress={() => onPatch({ rewriteProvider: "", rewriteModel: "", rewriteLocal: false })}
                 />
-                <ChoicePill
-                  label="本地模型"
-                  active={binding.rewriteLocal}
-                  onPress={() => onPatch({ rewriteLocal: true, rewriteProvider: "", rewriteModel: "" })}
-                />
+                {localModelEnabled ? (
+                  <ChoicePill
+                    label="本地模型"
+                    active={binding.rewriteLocal}
+                    onPress={() => onPatch({ rewriteLocal: true, rewriteProvider: "", rewriteModel: "" })}
+                  />
+                ) : null}
                 {providers.map((candidate) => (
                   <ChoicePill
                     key={candidate.id}
@@ -427,7 +439,7 @@ export function BindingEditor({
               </View>
               {providers.length === 0 ? (
                 <Text style={{ fontSize: 12, color: colors().foregroundMuted }}>
-                  未获取到 provider 列表；可选本地模型，或留空跟随当前绑定。
+                  {localModelEnabled ? "未获取到 provider 列表；可选本地模型，或留空跟随当前绑定。" : "未获取到 provider 列表；留空跟随当前绑定。"}
                 </Text>
               ) : null}
               {binding.rewriteProvider && ((rewriteProviderInfo?.models.length ?? 0) > 0 || unknownRewriteModel) ? (
@@ -456,8 +468,10 @@ export function BindingEditor({
               ) : null}
               <Text style={{ fontSize: 11, color: colors().foregroundMuted }}>
                 {binding.rewriteLocal
-                  ? "改写直接发给「全局设置 → 本地模型」里的接口：不创建一次性智能体，不带工具、不思考，通常 2–3 秒；连不上或超时自动发原文。"
-                  : "适合「主回答用强模型、改写用便宜快模型」；不选则跟随主绑定/话题覆盖，也可以选本地模型。"}
+                  ? localModelEnabled
+                    ? "改写直接发给「全局设置 → 本地模型」里的接口：不创建一次性智能体，不带工具、不思考，通常 2–3 秒；连不上或超时自动发原文。"
+                    : "本地模型的总开关已关闭：改写暂按「跟随当前绑定」进行。到「全局设置 → 本地模型」开启后恢复，或在这里另选模型。"
+                  : `适合「主回答用强模型、改写用便宜快模型」；不选则跟随主绑定/话题覆盖${localModelEnabled ? "，也可以选本地模型" : ""}。`}
               </Text>
             </SelectRow>
             <FieldLabel text="改写专用指令" />

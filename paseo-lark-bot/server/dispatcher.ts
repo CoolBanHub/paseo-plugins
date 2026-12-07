@@ -101,6 +101,8 @@ import {
   type ChatBinding,
   type IssueAction,
   type ReplyFormat,
+  usesLocalIssueAi,
+  usesLocalRewrite,
 } from "../shared/settings.ts";
 import { localModelConfig } from "./local-model.ts";
 import {
@@ -756,19 +758,17 @@ export function createDispatcher(options: DispatcherOptions) {
 
   /**
    * Where a tracking AI pass runs: one request to the local endpoint when
-   * the binding opts in, otherwise a throwaway agent on the resolved
-   * provider inside the chat's helper workspace.
+   * the binding opts in and the host switch is on, otherwise a throwaway
+   * agent on the resolved provider inside the chat's helper workspace.
    */
   async function issueAiTarget(
     binding: ChatBinding,
     cwd: string,
     purpose: string,
   ): Promise<IssueAiTarget> {
-    if (binding.issueAiLocal) {
-      return {
-        local: localModelConfig(await options.readValues()),
-        fetchImpl: options.localModelFetch,
-      };
+    const values = await options.readValues();
+    if (usesLocalIssueAi(values, binding)) {
+      return { local: localModelConfig(values), fetchImpl: options.localModelFetch };
     }
     const issueAi = issueAiModelChoice(binding);
     const provider = options.resolveProvider
@@ -3520,9 +3520,11 @@ export function createDispatcher(options: DispatcherOptions) {
     if (binding && meta && !guestTopic && shouldRewriteReply(binding, body, meta.outcome)) {
       const instruction = rewriteInstructionFor(binding);
       try {
-        if (binding.rewriteLocal) {
+        if (usesLocalRewrite(values, binding)) {
           // One plain request to the local endpoint: no agent to resolve a
           // provider or workspace for, so the topic overrides do not apply.
+          // Off by its host switch, a chat that picked the local model is
+          // rewritten by its agent as if it had not.
           const rewritten = await rewriteLocal({
             config: localModelConfig(values),
             text: body,
