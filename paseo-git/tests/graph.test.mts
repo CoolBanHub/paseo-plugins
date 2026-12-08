@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ROW_H, computeGraph, laneX, rowSegments } from "../client/graph.ts";
+import { DESKTOP_GRAPH, PHONE_GRAPH, ROW_H, computeGraph, graphWidth, laneX, rowSegments } from "../client/graph.ts";
 
 test("线性历史只有一条车道", () => {
   const commits = [
@@ -146,4 +146,37 @@ test("rowSegments 直连边在非新车道从行顶贯穿", () => {
   assert.ok(through, "非新车道从行顶贯穿");
   assert.equal(through?.height, ROW_H);
   assert.equal(segments.diagonals.length, 0, "线性历史没有斜线");
+});
+
+test("rowSegments 按传入的行高绘制：手机两行行与桌面共用同一套车道逻辑", () => {
+  const commits = [
+    { hash: "m", parents: ["c2", "f"] },
+    { hash: "f", parents: ["c1"] },
+    { hash: "c2", parents: ["c1"] },
+    { hash: "c1", parents: [] },
+  ];
+  const graph = computeGraph(commits);
+  const [mergeRow] = graph.rows;
+  const merge = rowSegments(mergeRow!, PHONE_GRAPH);
+
+  // 首父直连竖线仍从行中心开始、贯穿到行底
+  const straight = merge.verticals.find((v) => v.lane === 0 && v.top === PHONE_GRAPH.rowHeight / 2);
+  assert.ok(straight, "首父直连竖线从行中心开始");
+  assert.equal(straight?.height, PHONE_GRAPH.rowHeight / 2);
+
+  // 斜线落到行底，起点高度等于手机的车道间距
+  const diagonal = merge.diagonals.find((d) => d.fromLane === 0 && d.toLane === 1);
+  assert.ok(diagonal, "合并边有斜线段");
+  assert.equal(diagonal?.toY, PHONE_GRAPH.rowHeight, "斜线落到行底");
+  assert.equal(diagonal?.fromY, PHONE_GRAPH.rowHeight - Math.abs(laneX(1, PHONE_GRAPH) - laneX(0, PHONE_GRAPH)));
+});
+
+test("图谱宽度：车道间距随几何变化，并受最大宽度约束", () => {
+  assert.equal(DESKTOP_GRAPH.rowHeight, ROW_H, "桌面行高保持不变");
+  assert.equal(laneX(0, PHONE_GRAPH), PHONE_GRAPH.pad + PHONE_GRAPH.laneWidth / 2);
+  assert.equal(laneX(3, PHONE_GRAPH) - laneX(0, PHONE_GRAPH), 3 * PHONE_GRAPH.laneWidth);
+  assert.equal(graphWidth(1, PHONE_GRAPH), PHONE_GRAPH.pad * 2 + PHONE_GRAPH.laneWidth);
+  assert.ok(graphWidth(1, PHONE_GRAPH) < graphWidth(1, DESKTOP_GRAPH), "手机单车道比桌面窄");
+  assert.equal(graphWidth(30, DESKTOP_GRAPH), DESKTOP_GRAPH.maxWidth);
+  assert.equal(graphWidth(30, PHONE_GRAPH), PHONE_GRAPH.maxWidth);
 });

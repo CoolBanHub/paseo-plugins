@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
 import { Icon, Modal } from "@getpaseo/plugin/client/react-native";
 import { dialogWidth } from "./filters";
-import { HoverPressable, type PanelTheme } from "./parts";
+import { HoverPressable, useTouchLayout, type PanelTheme } from "./parts";
 
 /**
  * The ⋯ button + modal menu pair that stands in for JGC's right-click
@@ -31,6 +31,8 @@ export function MenuButton({
   size?: number;
 }) {
   const [open, setOpen] = useState(false);
+  // A finger needs more than the 22px the dot itself takes.
+  const box = useTouchLayout() ? 32 : 22;
   return (
     <>
       <HoverPressable
@@ -39,8 +41,8 @@ export function MenuButton({
         hitSlop={4}
         onPress={() => setOpen(true)}
         style={({ hovered }) => ({
-          width: 22,
-          height: 22,
+          width: box,
+          height: box,
           borderRadius: 5,
           alignItems: "center",
           justifyContent: "center",
@@ -68,6 +70,7 @@ export function ContextMenuModal({
   items: MenuItem[];
 }) {
   const [pendingKey, setPendingKey] = useState<string | null>(null);
+  const touch = useTouchLayout();
 
   useEffect(() => {
     if (!open) setPendingKey(null);
@@ -110,14 +113,14 @@ export function ContextMenuModal({
                       alignItems: "center",
                       gap: 8,
                       paddingHorizontal: 8,
-                      paddingVertical: 6,
+                      paddingVertical: touch ? 11 : 6,
                       borderRadius: 6,
                       opacity: item.disabled ? 0.45 : 1,
                       backgroundColor: hovered && !item.disabled ? theme.colors.surface1 : "transparent",
                     })}
                   >
-                    {item.icon ? <Icon name={item.icon} size={13} color={item.danger ? theme.colors.statusDanger : theme.colors.foregroundMuted} /> : <View style={{ width: 13 }} />}
-                    <Text style={{ color: tint, fontSize: 11.5, flex: 1 }}>{item.label}</Text>
+                    {item.icon ? <Icon name={item.icon} size={touch ? 15 : 13} color={item.danger ? theme.colors.statusDanger : theme.colors.foregroundMuted} /> : <View style={{ width: touch ? 15 : 13 }} />}
+                    <Text style={{ color: tint, fontSize: touch ? 12.5 : 11.5, flex: 1 }}>{item.label}</Text>
                   </HoverPressable>
                 );
               })}

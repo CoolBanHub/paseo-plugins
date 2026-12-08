@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/react-native";
 import { dialogWidth, OptionRow } from "./filters";
-import { HoverPressable, MONO_FONT, type PanelTheme } from "./parts";
+import { HoverPressable, MONO_FONT, type PanelTheme, useInputMetrics, useTouchLayout } from "./parts";
 import type { RepoCandidate } from "../shared/types";
 
 /**
@@ -28,6 +28,8 @@ export function RepoPicker({
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const touch = useTouchLayout();
+  const input = useInputMetrics();
   const needle = query.trim().toLowerCase();
   const visible = useMemo(
     () => repos.filter((repo) => needle.length === 0 || repo.name.toLowerCase().includes(needle)),
@@ -36,7 +38,7 @@ export function RepoPicker({
   const current = repos.find((repo) => repo.path === value)?.name ?? value;
 
   return (
-    <View style={pill ? { maxWidth: 150 } : { flexShrink: 1, minWidth: 0 }}>
+    <View style={pill ? { maxWidth: touch ? 180 : 150 } : { flexShrink: 1, minWidth: 0 }}>
       <HoverPressable
         accessibilityRole="button"
         accessibilityLabel={`切换仓库，当前 ${current}`}
@@ -49,7 +51,7 @@ export function RepoPicker({
           alignItems: "center",
           gap: pill ? 4 : 5,
           paddingHorizontal: pill ? 8 : 4,
-          paddingVertical: pill ? 4 : 1,
+          paddingVertical: pill ? (touch ? 7 : 4) : touch ? 5 : 1,
           borderWidth: pill ? 1 : 0,
           borderColor: theme.colors.border,
           borderRadius: 6,
@@ -64,7 +66,7 @@ export function RepoPicker({
           numberOfLines={1}
           style={{
             color: theme.colors.foreground,
-            fontSize: pill ? 11 : 12,
+            fontSize: pill ? (touch ? 12 : 11) : touch ? 13 : 12,
             fontFamily: pill ? MONO_FONT : undefined,
             fontWeight: pill ? "400" : "600",
             flexShrink: 1,
@@ -72,7 +74,7 @@ export function RepoPicker({
         >
           {current}
         </Text>
-        <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
+        <Icon name="ChevronDown" size={touch ? 13 : 11} color={theme.colors.foregroundMuted} />
       </HoverPressable>
 
       <Modal
@@ -90,13 +92,13 @@ export function RepoPicker({
               placeholderTextColor={theme.colors.foregroundMuted}
               style={{
                 color: theme.colors.foreground,
-                fontSize: 11,
+                fontSize: input.fontSize,
                 backgroundColor: theme.colors.surface1,
                 borderRadius: 6,
                 borderWidth: 1,
                 borderColor: theme.colors.border,
                 paddingHorizontal: 8,
-                paddingVertical: 5,
+                paddingVertical: input.paddingVertical,
               }}
             />
             <View style={{ gap: 2 }}>

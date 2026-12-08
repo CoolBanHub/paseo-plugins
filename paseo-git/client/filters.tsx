@@ -5,7 +5,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { hashStringColor, mixWithBackground } from "./colors";
 import { isDateKey } from "./format";
 import type { AuthorIdentity } from "./identity";
-import { HoverPressable, MONO_FONT, type PanelTheme } from "./parts";
+import { HoverPressable, MONO_FONT, useInputMetrics, useTouchLayout, type PanelTheme } from "./parts";
 import { gitPathsRpc } from "../shared/contracts";
 import type { BranchesResult, PathsResult, StatusResult, TagsResult } from "../shared/types";
 
@@ -37,6 +37,7 @@ export function DropdownChip({
   maxWidth?: number;
   onPress: () => void;
 }) {
+  const touch = useTouchLayout();
   return (
     <HoverPressable
       accessibilityRole="button"
@@ -49,31 +50,32 @@ export function DropdownChip({
         borderWidth: 1,
         borderColor: active ? theme.colors.accent : theme.colors.border,
         borderRadius: 6,
-        paddingHorizontal: 6,
-        paddingVertical: 4,
+        paddingHorizontal: touch ? 8 : 6,
+        paddingVertical: touch ? 7 : 4,
         backgroundColor: active
           ? mixWithBackground(theme.colors.accent, theme.colors.surface0, 0.88)
           : theme.colors.surface1,
         maxWidth,
       })}
     >
-      <Icon name={icon} size={11} color={active ? theme.colors.accent : theme.colors.foregroundMuted} />
+      <Icon name={icon} size={touch ? 12 : 11} color={active ? theme.colors.accent : theme.colors.foregroundMuted} />
       <Text
         numberOfLines={1}
         style={{
           color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-          fontSize: 10.5,
+          fontSize: touch ? 11.5 : 10.5,
           flexShrink: 1,
         }}
       >
         {label}
       </Text>
-      <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
+      <Icon name="ChevronDown" size={touch ? 12 : 11} color={theme.colors.foregroundMuted} />
     </HoverPressable>
   );
 }
 
 function ClearButton({ theme, label, onPress }: { theme: PanelTheme; label: string; onPress: () => void }) {
+  const box = useTouchLayout() ? 26 : 18;
   return (
     <HoverPressable
       accessibilityRole="button"
@@ -81,15 +83,15 @@ function ClearButton({ theme, label, onPress }: { theme: PanelTheme; label: stri
       onPress={onPress}
       hitSlop={4}
       style={({ hovered }) => ({
-        width: 18,
-        height: 18,
+        width: box,
+        height: box,
         borderRadius: 4,
         alignItems: "center",
         justifyContent: "center",
         backgroundColor: hovered ? theme.colors.surface2 : "transparent",
       })}
     >
-      <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
+      <Icon name="X" size={box > 18 ? 13 : 11} color={theme.colors.foregroundMuted} />
     </HoverPressable>
   );
 }
@@ -114,6 +116,7 @@ export function OptionRow({
   trailing?: boolean;
 }) {
   const tint = color ?? theme.colors.foregroundMuted;
+  const touch = useTouchLayout();
   return (
     <HoverPressable
       accessibilityRole="button"
@@ -124,7 +127,7 @@ export function OptionRow({
         alignItems: "center",
         gap: 8,
         paddingHorizontal: 8,
-        paddingVertical: 6,
+        paddingVertical: touch ? 10 : 6,
         borderRadius: 6,
         backgroundColor: selected
           ? mixWithBackground(tint, theme.colors.surface0, 0.86)
@@ -134,18 +137,18 @@ export function OptionRow({
       })}
     >
       {icon ? (
-        <Icon name={icon} size={12} color={tint} />
+        <Icon name={icon} size={touch ? 14 : 12} color={tint} />
       ) : (
-        <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: tint }} />
+        <View style={{ width: touch ? 9 : 8, height: touch ? 9 : 8, borderRadius: 4, backgroundColor: tint }} />
       )}
-      <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}>
+      <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: touch ? 12.5 : 11, flex: 1 }}>
         {label}
       </Text>
       {detail ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontFamily: MONO_FONT }}>{detail}</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 10, fontFamily: MONO_FONT }}>{detail}</Text>
       ) : null}
-      {selected ? <Icon name="Check" size={12} color={theme.colors.accent} /> : null}
-      {trailing && !selected ? <Icon name="ChevronRight" size={12} color={theme.colors.foregroundMuted} /> : null}
+      {selected ? <Icon name="Check" size={touch ? 14 : 12} color={theme.colors.accent} /> : null}
+      {trailing && !selected ? <Icon name="ChevronRight" size={touch ? 14 : 12} color={theme.colors.foregroundMuted} /> : null}
     </HoverPressable>
   );
 }
@@ -171,6 +174,7 @@ export function BranchScopeDropdown({
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const input = useInputMetrics();
   const needle = query.trim().toLowerCase();
   const match = (name: string) => needle.length === 0 || name.toLowerCase().includes(needle);
   const locals = (branches?.locals ?? []).filter((branch) => match(branch.shortName));
@@ -210,13 +214,13 @@ export function BranchScopeDropdown({
               placeholderTextColor={theme.colors.foregroundMuted}
               style={{
                 color: theme.colors.foreground,
-                fontSize: 11,
+                fontSize: input.fontSize,
                 backgroundColor: theme.colors.surface1,
                 borderRadius: 6,
                 borderWidth: 1,
                 borderColor: theme.colors.border,
                 paddingHorizontal: 8,
-                paddingVertical: 5,
+                paddingVertical: input.paddingVertical,
               }}
             />
             <View style={{ gap: 2 }}>
@@ -318,6 +322,7 @@ export function AuthorDropdown({
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const input = useInputMetrics();
   const needle = query.trim().toLowerCase();
   // Emails are searchable too, so one of several same-named identities can be picked by hand.
   const filtered = authors.filter(
@@ -381,13 +386,13 @@ export function AuthorDropdown({
               placeholderTextColor={theme.colors.foregroundMuted}
               style={{
                 color: theme.colors.foreground,
-                fontSize: 11,
+                fontSize: input.fontSize,
                 backgroundColor: theme.colors.surface1,
                 borderRadius: 6,
                 borderWidth: 1,
                 borderColor: theme.colors.border,
                 paddingHorizontal: 8,
-                paddingVertical: 5,
+                paddingVertical: input.paddingVertical,
               }}
             />
             <View style={{ gap: 2 }}>
@@ -725,6 +730,7 @@ export function PathDropdown({
   const [result, setResult] = useState<PathsResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [manual, setManual] = useState("");
+  const input = useInputMetrics();
   const pathsRpc = useRpc(gitPathsRpc);
   const repoRef = useRef<string | null>(null);
 
@@ -878,14 +884,14 @@ export function PathDropdown({
                 placeholderTextColor={theme.colors.foregroundMuted}
                 style={{
                   color: theme.colors.foreground,
-                  fontSize: 11,
+                  fontSize: input.fontSize,
                   fontFamily: MONO_FONT,
                   backgroundColor: theme.colors.surface1,
                   borderRadius: 6,
                   borderWidth: 1,
                   borderColor: theme.colors.border,
                   paddingHorizontal: 8,
-                  paddingVertical: 5,
+                  paddingVertical: input.paddingVertical,
                   flex: 1,
                   minWidth: 0,
                 }}

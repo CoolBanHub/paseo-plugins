@@ -3,20 +3,20 @@ import { Text, View } from "react-native";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/react-native";
 import { mixWithBackground } from "./colors";
 import { dialogWidth } from "./filters";
-import { HoverPressable, MONO_FONT, type PanelTheme } from "./parts";
+import { HoverPressable, MONO_FONT, type PanelTheme, useInputMetrics, useTouchLayout } from "./parts";
 
 /** Modal-based create/confirm dialogs shared by the branch pane sections. */
 
-const inputStyle = (theme: PanelTheme) => ({
+const inputStyle = (theme: PanelTheme, input: { fontSize: number; paddingVertical: number }) => ({
   color: theme.colors.foreground,
-  fontSize: 11,
+  fontSize: input.fontSize,
   fontFamily: MONO_FONT,
   backgroundColor: theme.colors.surface1,
   borderRadius: 6,
   borderWidth: 1,
   borderColor: theme.colors.border,
   paddingHorizontal: 8,
-  paddingVertical: 5,
+  paddingVertical: input.paddingVertical,
 });
 
 function Field({
@@ -30,12 +30,13 @@ function Field({
   hint?: string;
   children: ReactNode;
 }) {
+  const touch = useTouchLayout();
   return (
     <View style={{ gap: 3 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>{label}</Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11.5 : 10 }}>{label}</Text>
       {children}
       {hint ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9.5 }}>{hint}</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11 : 9.5 }}>{hint}</Text>
       ) : null}
     </View>
   );
@@ -60,6 +61,7 @@ function DialogButton({
       : kind === "primary"
         ? theme.colors.accent
         : theme.colors.foreground;
+  const touch = useTouchLayout();
   return (
     <HoverPressable
       accessibilityRole="button"
@@ -68,7 +70,7 @@ function DialogButton({
       onPress={onPress}
       style={({ hovered }) => ({
         paddingHorizontal: 14,
-        paddingVertical: 6,
+        paddingVertical: touch ? 10 : 6,
         borderRadius: 6,
         alignItems: "center",
         opacity: disabled ? 0.45 : hovered ? 0.85 : 1,
@@ -85,7 +87,7 @@ function DialogButton({
       <Text
         style={{
           color: kind === "primary" ? theme.colors.accentForeground : tint,
-          fontSize: 11,
+          fontSize: touch ? 13 : 11,
           fontWeight: "600",
         }}
       >
@@ -136,6 +138,7 @@ export function ConfirmDialog({
   onConfirm: (force: boolean) => void;
 }) {
   const [force, setForce] = useState(false);
+  const touch = useTouchLayout();
   useEffect(() => {
     if (open) setForce(false);
   }, [open]);
@@ -149,13 +152,13 @@ export function ConfirmDialog({
     >
       <Modal.Content scrollable={false}>
         <View style={{ paddingVertical: 6, gap: 10, width: dialogWidth(360) }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 11.5, lineHeight: 17 }}>{message}</Text>
+          <Text style={{ color: theme.colors.foreground, fontSize: touch ? 13 : 11.5, lineHeight: touch ? 20 : 17 }}>{message}</Text>
           {detail ? (
             <Text
               numberOfLines={2}
               style={{
                 color: theme.colors.foregroundMuted,
-                fontSize: 10.5,
+                fontSize: touch ? 12 : 10.5,
                 fontFamily: mono ? MONO_FONT : undefined,
               }}
             >
@@ -173,7 +176,7 @@ export function ConfirmDialog({
                 alignItems: "center",
                 gap: 6,
                 paddingHorizontal: 8,
-                paddingVertical: 5,
+                paddingVertical: touch ? 9 : 5,
                 borderRadius: 6,
                 borderWidth: 1,
                 borderColor: theme.colors.border,
@@ -182,8 +185,8 @@ export function ConfirmDialog({
             >
               <View
                 style={{
-                  width: 13,
-                  height: 13,
+                  width: touch ? 18 : 13,
+                  height: touch ? 18 : 13,
                   borderRadius: 3,
                   borderWidth: 1,
                   borderColor: force ? theme.colors.statusDanger : theme.colors.border,
@@ -194,9 +197,9 @@ export function ConfirmDialog({
                   justifyContent: "center",
                 }}
               >
-                {force ? <Icon name="Check" size={9} color={theme.colors.statusDanger} /> : null}
+                {force ? <Icon name="Check" size={touch ? 12 : 9} color={theme.colors.statusDanger} /> : null}
               </View>
-              <Text style={{ color: theme.colors.foreground, fontSize: 10.5 }}>{forceLabel}</Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: touch ? 12 : 10.5 }}>{forceLabel}</Text>
             </HoverPressable>
           ) : null}
 
@@ -247,6 +250,8 @@ export function BranchCreateDialog({
     }
   }, [open, defaultStartPoint]);
 
+  const touch = useTouchLayout();
+  const input = useInputMetrics();
   const trimmed = name.trim();
   const ready = trimmed.length > 0 && !trimmed.startsWith("-");
 
@@ -266,7 +271,7 @@ export function BranchCreateDialog({
               placeholder="如 feature/login"
               placeholderTextColor={theme.colors.foregroundMuted}
               autoFocus
-              style={inputStyle(theme)}
+              style={inputStyle(theme, input)}
             />
           </Field>
           <Field theme={theme} label="起点" hint="分支或提交，默认当前 HEAD">
@@ -275,7 +280,7 @@ export function BranchCreateDialog({
               onChangeText={setStartPoint}
               placeholder="HEAD"
               placeholderTextColor={theme.colors.foregroundMuted}
-              style={inputStyle(theme)}
+              style={inputStyle(theme, input)}
             />
           </Field>
           <HoverPressable
@@ -287,7 +292,7 @@ export function BranchCreateDialog({
               alignItems: "center",
               gap: 6,
               paddingHorizontal: 8,
-              paddingVertical: 5,
+              paddingVertical: touch ? 9 : 5,
               borderRadius: 6,
               borderWidth: 1,
               borderColor: theme.colors.border,
@@ -296,8 +301,8 @@ export function BranchCreateDialog({
           >
             <View
               style={{
-                width: 13,
-                height: 13,
+                width: touch ? 18 : 13,
+                height: touch ? 18 : 13,
                 borderRadius: 3,
                 borderWidth: 1,
                 borderColor: checkout ? theme.colors.accent : theme.colors.border,
@@ -306,9 +311,9 @@ export function BranchCreateDialog({
                 justifyContent: "center",
               }}
             >
-              {checkout ? <Icon name="Check" size={9} color={theme.colors.accentForeground} /> : null}
+              {checkout ? <Icon name="Check" size={touch ? 12 : 9} color={theme.colors.accentForeground} /> : null}
             </View>
-            <Text style={{ color: theme.colors.foreground, fontSize: 10.5 }}>创建后检出该分支</Text>
+            <Text style={{ color: theme.colors.foreground, fontSize: touch ? 12 : 10.5 }}>创建后检出该分支</Text>
           </HoverPressable>
           <DialogFooter theme={theme}>
             <DialogButton theme={theme} label="取消" kind="ghost" onPress={() => onOpenChange(false)} />
@@ -356,6 +361,7 @@ export function TagCreateDialog({
     }
   }, [open, defaultRef]);
 
+  const input = useInputMetrics();
   const trimmed = name.trim();
   const ready = trimmed.length > 0 && !trimmed.startsWith("-");
 
@@ -375,7 +381,7 @@ export function TagCreateDialog({
               placeholder="如 v1.2.0"
               placeholderTextColor={theme.colors.foregroundMuted}
               autoFocus
-              style={inputStyle(theme)}
+              style={inputStyle(theme, input)}
             />
           </Field>
           <Field theme={theme} label="目标" hint="分支、标签或提交，默认当前 HEAD">
@@ -384,7 +390,7 @@ export function TagCreateDialog({
               onChangeText={setRef}
               placeholder="HEAD"
               placeholderTextColor={theme.colors.foregroundMuted}
-              style={inputStyle(theme)}
+              style={inputStyle(theme, input)}
             />
           </Field>
           <Field theme={theme} label="说明" hint="留空创建轻量标签；填写则创建附注标签">
@@ -393,7 +399,7 @@ export function TagCreateDialog({
               onChangeText={setMessage}
               placeholder="发布说明…"
               placeholderTextColor={theme.colors.foregroundMuted}
-              style={inputStyle(theme)}
+              style={inputStyle(theme, input)}
             />
           </Field>
           <DialogFooter theme={theme}>
@@ -448,6 +454,7 @@ export function TextInputDialog({
     if (open) setValue(initial);
   }, [open, initial]);
 
+  const input = useInputMetrics();
   const trimmed = value.trim();
   const ready = trimmed.length > 0 && !trimmed.startsWith("-");
 
@@ -467,7 +474,7 @@ export function TextInputDialog({
               placeholder={placeholder}
               placeholderTextColor={theme.colors.foregroundMuted}
               autoFocus
-              style={inputStyle(theme)}
+              style={inputStyle(theme, input)}
             />
           </Field>
           <DialogFooter theme={theme}>
@@ -517,6 +524,7 @@ export function WorktreeAddDialog({
     }
   }, [open]);
 
+  const input = useInputMetrics();
   const trimmed = folder.trim();
   const ready = trimmed.length > 0 && !trimmed.includes("..");
   const preview = ready ? `${parentDir}/${trimmed.replace(/\/+$/, "")}` : `${parentDir}/…`;
@@ -537,7 +545,7 @@ export function WorktreeAddDialog({
               placeholder="如 myapp-feature"
               placeholderTextColor={theme.colors.foregroundMuted}
               autoFocus
-              style={inputStyle(theme)}
+              style={inputStyle(theme, input)}
             />
           </Field>
           <Field
@@ -550,7 +558,7 @@ export function WorktreeAddDialog({
               onChangeText={setNewBranch}
               placeholder="如 feature/login"
               placeholderTextColor={theme.colors.foregroundMuted}
-              style={inputStyle(theme)}
+              style={inputStyle(theme, input)}
             />
           </Field>
           <Field theme={theme} label="起点">
@@ -559,7 +567,7 @@ export function WorktreeAddDialog({
               onChangeText={setRef}
               placeholder="HEAD"
               placeholderTextColor={theme.colors.foregroundMuted}
-              style={inputStyle(theme)}
+              style={inputStyle(theme, input)}
             />
           </Field>
           <DialogFooter theme={theme}>

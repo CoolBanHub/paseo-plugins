@@ -6,7 +6,7 @@ import { MenuButton } from "./ContextMenu";
 import { BranchCreateDialog, ConfirmDialog, TagCreateDialog, TextInputDialog, WorktreeAddDialog } from "./dialogs";
 import { basename, dirname, formatRelativeTime } from "./format";
 import { buildDirTree, collectAllPaths, type FileTree } from "./filetree";
-import { Chip, HoverPressable, IconButton, MONO_FONT, SectionHeader, type PanelTheme } from "./parts";
+import { Chip, HoverPressable, IconButton, MONO_FONT, SectionHeader, type PanelTheme, useInputMetrics, useTouchLayout } from "./parts";
 import type {
   BranchEntry,
   BranchesResult,
@@ -96,6 +96,9 @@ export function BranchPane({
   const [deleteTagTarget, setDeleteTagTarget] = useState<TagEntry | null>(null);
   const [removeWorktreeTarget, setRemoveWorktreeTarget] = useState<WorktreeEntry | null>(null);
 
+  // Phone-width panels get finger-sized controls and roomier rows.
+  const touch = useTouchLayout();
+  const input = useInputMetrics();
   const needle = filter.trim().toLowerCase();
   const matches = (name: string) => needle.length === 0 || name.toLowerCase().includes(needle);
 
@@ -218,13 +221,13 @@ export function BranchPane({
           placeholderTextColor={theme.colors.foregroundMuted}
           style={{
             color: theme.colors.foreground,
-            fontSize: 11,
+            fontSize: input.fontSize,
             backgroundColor: theme.colors.surface1,
             borderRadius: 6,
             borderWidth: 1,
             borderColor: theme.colors.border,
             paddingHorizontal: 8,
-            paddingVertical: 4,
+            paddingVertical: touch ? 8 : 4,
           }}
         />
       </View>
@@ -475,6 +478,7 @@ function BranchTreeSection({
   menuFor: (branch: LocalBranchEntry | BranchEntry) => { key: string; label: string; onPress: () => void }[];
   remote?: boolean;
 }) {
+  const touch = useTouchLayout();
   const renderDir = (dir: (typeof tree.dirs)[number], depth: number): ReactNode => {
     const collapsed = collapsedDirs.has(dir.path);
     const all = collectAllPaths({ rootFiles: [], dirs: [dir] });
@@ -489,18 +493,18 @@ function BranchTreeSection({
             alignItems: "center",
             gap: 4,
             paddingHorizontal: 8,
-            paddingVertical: 3,
+            paddingVertical: touch ? 7 : 3,
             borderRadius: 4,
-            marginLeft: 6 + depth * 10,
+            marginLeft: 6 + depth * (touch ? 12 : 10),
             backgroundColor: hovered ? theme.colors.surface1 : "transparent",
           })}
         >
-          <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={11} color={theme.colors.foregroundMuted} />
-          <Icon name="Folder" size={11} color={theme.colors.foregroundMuted} />
-          <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, fontFamily: MONO_FONT, flexShrink: 1 }}>
+          <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={touch ? 13 : 11} color={theme.colors.foregroundMuted} />
+          <Icon name="Folder" size={touch ? 13 : 11} color={theme.colors.foregroundMuted} />
+          <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 12 : 10.5, fontFamily: MONO_FONT, flexShrink: 1 }}>
             {dir.name}
           </Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9, opacity: 0.7 }}>{all.length}</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9, opacity: 0.7 }}>{all.length}</Text>
         </HoverPressable>
         {!collapsed ? (
           <View>
@@ -569,6 +573,7 @@ function BranchRow({
   onSelect: () => void;
   menuItems: { key: string; label: string; onPress: () => void }[];
 }) {
+  const touch = useTouchLayout();
   const color = hashStringColor(branch.name);
   const ahead = !remote && !branch.isCurrent ? branch.ahead : null;
   const behind = !remote && !branch.isCurrent ? branch.behind : null;
@@ -582,9 +587,9 @@ function BranchRow({
         alignItems: "center",
         gap: 6,
         paddingHorizontal: 8,
-        paddingVertical: 4,
+        paddingVertical: touch ? 7 : 4,
         borderRadius: 4,
-        marginLeft: 6 + depth * 10,
+        marginLeft: 6 + depth * (touch ? 12 : 10),
         backgroundColor: pressed
           ? theme.colors.surface2
           : hovered || isScope
@@ -592,13 +597,13 @@ function BranchRow({
             : "transparent",
       })}
     >
-      <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: color, flexShrink: 0 }} />
+      <View style={{ width: touch ? 9 : 7, height: touch ? 9 : 7, borderRadius: 4, backgroundColor: color, flexShrink: 0 }} />
       <View style={{ flexDirection: "column", flexShrink: 1, minWidth: 0 }}>
         <Text
           numberOfLines={1}
           style={{
             color: theme.colors.foreground,
-            fontSize: 11,
+            fontSize: touch ? 12.5 : 11,
             fontFamily: MONO_FONT,
             fontWeight: branch.isCurrent ? "700" : "400",
           }}
@@ -606,24 +611,24 @@ function BranchRow({
           {branch.shortName}
           {detachedHead ? " (HEAD)" : ""}
         </Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9 }}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9 }}>
           {formatRelativeTime(branch.date)}
           {branch.isCurrent && branch.upstream ? ` · ${branch.upstream}` : ""}
         </Text>
       </View>
       {branch.isCurrent ? (
-        <Icon name="Check" size={12} color={theme.colors.accent} />
+        <Icon name="Check" size={touch ? 14 : 12} color={theme.colors.accent} />
       ) : (
         <>
           {ahead !== null && ahead > 0 ? (
-            <Text style={{ color: theme.colors.statusSuccess, fontSize: 9, fontFamily: MONO_FONT }}>↑{ahead}</Text>
+            <Text style={{ color: theme.colors.statusSuccess, fontSize: touch ? 10.5 : 9, fontFamily: MONO_FONT }}>↑{ahead}</Text>
           ) : null}
           {behind !== null && behind > 0 ? (
-            <Text style={{ color: theme.colors.accent, fontSize: 9, fontFamily: MONO_FONT }}>↓{behind}</Text>
+            <Text style={{ color: theme.colors.accent, fontSize: touch ? 10.5 : 9, fontFamily: MONO_FONT }}>↓{behind}</Text>
           ) : null}
         </>
       )}
-      <MenuButton theme={theme} label={`分支 ${branch.shortName} 的操作`} items={menuItems} size={12} />
+      <MenuButton theme={theme} label={`分支 ${branch.shortName} 的操作`} items={menuItems} size={touch ? 15 : 12} />
     </HoverPressable>
   );
 }
@@ -645,6 +650,7 @@ function TagRow({
   onCheckout: () => void;
   onDelete: () => void;
 }) {
+  const touch = useTouchLayout();
   const color = hashStringColor(tag.name);
   return (
     <HoverPressable
@@ -656,7 +662,7 @@ function TagRow({
         alignItems: "center",
         gap: 6,
         paddingHorizontal: 8,
-        paddingVertical: 4,
+        paddingVertical: touch ? 7 : 4,
         borderRadius: 4,
         marginLeft: 6,
         backgroundColor: pressed
@@ -666,15 +672,15 @@ function TagRow({
             : "transparent",
       })}
     >
-      <Icon name="Tag" size={11} color={color} />
+      <Icon name="Tag" size={touch ? 13 : 11} color={color} />
       <View style={{ flexDirection: "column", flexShrink: 1, minWidth: 0 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11, fontFamily: MONO_FONT, flexShrink: 1 }}>
+          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: touch ? 12.5 : 11, fontFamily: MONO_FONT, flexShrink: 1 }}>
             {tag.shortName}
           </Text>
-          {tag.annotated ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 8.5 }}>附注</Text> : null}
+          {tag.annotated ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10 : 8.5 }}>附注</Text> : null}
         </View>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9 }} numberOfLines={1}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9 }} numberOfLines={1}>
           {formatRelativeTime(tag.date)} · {tag.subject}
         </Text>
       </View>
@@ -696,19 +702,20 @@ function WorktreeRow({
   onRemove?: () => void;
 }) {
   const branchShort = worktree.branch ? worktree.branch.replace(/^refs\/heads\//, "") : null;
+  const touch = useTouchLayout();
   const color = hashStringColor(worktree.branch ?? worktree.path);
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8, paddingVertical: 4, marginLeft: 6 }}>
-      <Icon name="Folder" size={11} color={color} />
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8, paddingVertical: touch ? 7 : 4, marginLeft: 6 }}>
+      <Icon name="Folder" size={touch ? 13 : 11} color={color} />
       <View style={{ flexDirection: "column", flexShrink: 1, minWidth: 0 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11, fontFamily: MONO_FONT, flexShrink: 1 }}>
+          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: touch ? 12.5 : 11, fontFamily: MONO_FONT, flexShrink: 1 }}>
             {basename(worktree.path)}
           </Text>
           {worktree.isMain ? <Chip label="主" color={theme.colors.accent} theme={theme} fontSize={8.5} /> : null}
           {worktree.bare ? <Chip label="bare" color={theme.colors.foregroundMuted} theme={theme} fontSize={8.5} /> : null}
         </View>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9 }} numberOfLines={1}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9 }} numberOfLines={1}>
           {worktree.detached || !worktree.branch ? `分离 ${worktree.head.slice(0, 8)}` : branchShort}
         </Text>
       </View>

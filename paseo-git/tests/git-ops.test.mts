@@ -52,6 +52,16 @@ test("gitStatus 解析分支、领先落后与工作区状态", async () => {
   });
 });
 
+test("gitStatus 落后上游时 behind 为正数", async () => {
+  await withFixtureRepo(async (repo) => {
+    await git(repo.root, "reset", "--hard", repo.hashes.c1);
+    const status = await gitStatus(testRun, repo.root);
+    assert.equal(status.ok, true);
+    assert.equal(status.ahead, 0);
+    assert.equal(status.behind, 1, "git 输出 “# branch.ab +0 -1”，计数不应带符号");
+  });
+});
+
 test("gitStatus 在非 git 目录返回友好错误", async () => {
   const status = await gitStatus(async () => {
     throw Object.assign(new Error("fatal: not a git repository (or any of the parent directories): .git"), {
@@ -275,6 +285,20 @@ test("parseStatusBody 空输入与 detached", () => {
   const detached = parseStatusBody("# branch.head (detached)\n# branch.oid abc123\n");
   assert.equal(detached.detached, true);
   assert.equal(detached.head, "abc123");
+});
+
+test("parseStatusBody 把落后计数解析为非负数", () => {
+  // git 以带符号的形式输出："# branch.ab +1 -2"
+  const diverged = parseStatusBody("# branch.head main\n# branch.ab +1 -2\n");
+  assert.equal(diverged.ahead, 1);
+  assert.equal(diverged.behind, 2);
+
+  const behindOnly = parseStatusBody("# branch.head main\n# branch.ab +0 -3\n");
+  assert.equal(behindOnly.ahead, 0);
+  assert.equal(behindOnly.behind, 3);
+
+  const inSync = parseStatusBody("# branch.head main\n# branch.ab +0 +0\n");
+  assert.equal(inSync.behind, 0);
 });
 
 test("parseForEachRef 忽略残缺记录", () => {

@@ -1,12 +1,22 @@
 import { useMemo, useRef, useState } from "react";
 import { ActivityIndicator, PanResponder, Text, View } from "react-native";
-import { Icon, copyText } from "@getpaseo/plugin/client/react-native";
+import { Icon, Modal, copyText } from "@getpaseo/plugin/client/react-native";
 import { REF_COLORS, laneColor, mixWithBackground } from "./colors";
-import { formatShortTime } from "./format";
+import { formatRelativeTime, formatShortTime } from "./format";
 import { committerDiffers, identityKey } from "./identity";
-import { HoverPressable, MONO_FONT, type PanelTheme } from "./parts";
+import { HoverPressable, MONO_FONT, type PanelTheme, useTouchLayout } from "./parts";
+import { dialogWidth } from "./filters";
 import { ContextMenuModal, MenuButton, type MenuItem } from "./ContextMenu";
-import { ROW_H, computeGraph, graphWidth, laneX, rowSegments, type GraphRow } from "./graph";
+import {
+  DESKTOP_GRAPH,
+  PHONE_GRAPH,
+  computeGraph,
+  graphWidth,
+  laneX,
+  rowSegments,
+  type GraphGeometry,
+  type GraphRow,
+} from "./graph";
 import type { CommitSummary } from "../shared/types";
 
 const MIN_COL_W = 40;
@@ -25,37 +35,46 @@ function GraphCell({
   theme,
   isHead,
   isMerge,
+  geometry,
 }: {
   row: GraphRow;
   theme: PanelTheme;
   isHead: boolean;
   isMerge: boolean;
+  geometry: GraphGeometry;
 }) {
-  const { verticals, diagonals } = rowSegments(row);
+  const { verticals, diagonals } = rowSegments(row, geometry);
   const color = laneColor(row.nodeLane);
+  const rowHeight = geometry.rowHeight;
+  const mid = rowHeight / 2;
   return (
-    <View style={{ width: "100%", height: ROW_H }}>
+    <View style={{ width: "100%", height: rowHeight }}>
       {verticals.map((segment, index) => (
         <View
           key={`v${index}`}
           style={{
             position: "absolute",
-            left: laneX(segment.lane) - 1,
+            left: laneX(segment.lane, geometry) - 1,
             top: segment.top,
             width: 2,
-            height: Math.max(1, segment.height),
+            // Rows tile the graph and each rounds its own segment to device pixels, so on a
+            // screen whose scale is not an integer a lane shows hairline gaps at the row
+            // seams. A segment that reaches the bottom runs one pixel into the next row.
+            height: Math.max(1, segment.height) + (segment.top + segment.height >= rowHeight ? 1 : 0),
             backgroundColor: laneColor(segment.lane),
           }}
         />
       ))}
       {diagonals.map((segment, index) => {
-        const x1 = laneX(segment.fromLane);
-        const x2 = laneX(segment.toLane);
+        const x1 = laneX(segment.fromLane, geometry);
+        const x2 = laneX(segment.toLane, geometry);
         const y1 = segment.fromY;
         const y2 = segment.toY;
         const dx = x2 - x1;
         const dy = y2 - y1;
-        const length = Math.sqrt(dx * dx + dy * dy);
+        // One pixel over-long for the same reason as the verticals: it closes the seam to
+        // the lane that continues from it in the next row.
+        const length = Math.sqrt(dx * dx + dy * dy) + 1;
         const angle = Math.atan2(dy, dx);
         return (
           <View
@@ -76,8 +95,8 @@ function GraphCell({
         <View
           style={{
             position: "absolute",
-            left: laneX(row.nodeLane) - 6,
-            top: ROW_H / 2 - 6,
+            left: laneX(row.nodeLane, geometry) - 6,
+            top: mid - 6,
             width: 12,
             height: 12,
             borderRadius: 6,
@@ -92,8 +111,8 @@ function GraphCell({
         <View
           style={{
             position: "absolute",
-            left: laneX(row.nodeLane) - 4,
-            top: ROW_H / 2 - 4,
+            left: laneX(row.nodeLane, geometry) - 4,
+            top: mid - 4,
             width: 8,
             height: 8,
             borderRadius: 4,
@@ -110,8 +129,8 @@ function GraphCell({
         <View
           style={{
             position: "absolute",
-            left: laneX(row.nodeLane) - 3.5,
-            top: ROW_H / 2 - 3.5,
+            left: laneX(row.nodeLane, geometry) - 3.5,
+            top: mid - 3.5,
             width: 7,
             height: 7,
             borderRadius: 3.5,
@@ -126,7 +145,7 @@ function GraphCell({
 }
 
 /** Dangling lanes on the last row: history continues below the loaded page. */
-function StubCell({ row, knownHashes }: { row: GraphRow; knownHashes: Set<string> }) {
+function StubCell({ row, knownHashes, geometry }: { row: GraphRow; knownHashes: Set<string>; geometry: GraphGeometry }) {
   const stubs = row.bottomLanes
     .map((hash, lane) => ({ hash, lane }))
     .filter((stub) => !knownHashes.has(stub.hash));
@@ -138,8 +157,8 @@ function StubCell({ row, knownHashes }: { row: GraphRow; knownHashes: Set<string
           key={stub.hash}
           style={{
             position: "absolute",
-            left: laneX(stub.lane) - 3,
-            top: ROW_H - 7,
+            left: laneX(stub.lane, geometry) - 3,
+            top: geometry.rowHeight - 7,
             width: 6,
             height: 6,
             backgroundColor: laneColor(stub.lane),
@@ -207,30 +226,42 @@ export function buildRefBadges(refs: readonly string[]): { isHead: boolean; bran
 const MAX_BRANCH_CHIPS = 2;
 const MAX_TAG_CHIPS = 1;
 
-function RefBadges({
-  refs,
-  theme,
-  onPopoverChange,
-}: {
-  refs: string[];
-  theme: PanelTheme;
-  /** Notifies the owning row so it can raise its zIndex while the popover is open. */
-  onPopoverChange?: (open: boolean) => void;
-}) {
-  const { isHead, branches, tags } = useMemo(() => buildRefBadges(refs), [refs]);
-  const [hovered, setHovered] = useState(false);
-  if (!isHead && branches.length === 0 && tags.length === 0) return null;
-  const visibleBranches = branches.slice(0, MAX_BRANCH_CHIPS);
-  const visibleTags = tags.slice(0, MAX_TAG_CHIPS);
-  const overflowCount = branches.length - visibleBranches.length + (tags.length - visibleTags.length);
-  const chipDots = (kind: RefBadge["kind"], size: number) => (
+/** The one or two dots marking a branch chip as local, remote or both. */
+function refDots(kind: RefBadge["kind"], size: number) {
+  return (
     <>
       {kind !== "remote" ? <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: REF_COLORS.local }} /> : null}
       {kind !== "local" ? <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: REF_COLORS.remote }} /> : null}
     </>
   );
+}
+
+function RefBadges({
+  refs,
+  theme,
+  onPopoverChange,
+  maxBranches = MAX_BRANCH_CHIPS,
+  onShowAll,
+}: {
+  refs: string[];
+  theme: PanelTheme;
+  /** Notifies the owning row so it can raise its zIndex while the popover is open. */
+  onPopoverChange?: (open: boolean) => void;
+  /** Branch chips shown before the rest fold into "+N"; phones share their line with more. */
+  maxBranches?: number;
+  /** Lists every ref in a sheet. Set where there is no hover to open the popover with. */
+  onShowAll?: () => void;
+}) {
+  const { isHead, branches, tags } = useMemo(() => buildRefBadges(refs), [refs]);
+  const [hovered, setHovered] = useState(false);
+  const touch = useTouchLayout();
+  if (!isHead && branches.length === 0 && tags.length === 0) return null;
+  const visibleBranches = branches.slice(0, maxBranches);
+  const visibleTags = tags.slice(0, MAX_TAG_CHIPS);
+  const overflowCount = branches.length - visibleBranches.length + (tags.length - visibleTags.length);
   return (
     <HoverPressable
+      accessibilityRole={touch ? "button" : undefined}
       accessibilityLabel={`此提交的引用：${[...(isHead ? ["HEAD"] : []), ...branches.map((badge) => badge.label), ...tags].join("、")}`}
       onHoverIn={() => {
         setHovered(true);
@@ -240,6 +271,7 @@ function RefBadges({
         setHovered(false);
         onPopoverChange?.(false);
       }}
+      onPress={touch ? onShowAll : undefined}
       style={() => ({
         position: "relative",
         flexDirection: "row",
@@ -281,7 +313,7 @@ function RefBadges({
               maxWidth: 110,
             }}
           >
-            {chipDots(chip.kind, 5)}
+            {refDots(chip.kind, 5)}
             <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 9, fontFamily: MONO_FONT }}>
               {chip.label}
             </Text>
@@ -357,7 +389,7 @@ function RefBadges({
           ) : null}
           {branches.map((badge) => (
             <View key={badge.label} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>{chipDots(badge.kind, 7)}</View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>{refDots(badge.kind, 7)}</View>
               <Text style={{ color: theme.colors.foreground, fontSize: 10.5, fontFamily: MONO_FONT }}>{badge.label}</Text>
             </View>
           ))}
@@ -370,6 +402,50 @@ function RefBadges({
         </View>
       ) : null}
     </HoverPressable>
+  );
+}
+
+/**
+ * Every reference of one commit for touch layouts: a phone has no hover, so
+ * the refs a row folds into "+N" could not be seen at all without it.
+ */
+function RefSheet({
+  theme,
+  refs,
+  open,
+  onOpenChange,
+}: {
+  theme: PanelTheme;
+  refs: string[];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const { isHead, branches, tags } = useMemo(() => buildRefBadges(refs), [refs]);
+  const rows: { key: string; label: string; mark: React.ReactNode }[] = [
+    ...(isHead ? [{ key: "HEAD", label: "HEAD", mark: <View style={{ width: 7, height: 7, borderRadius: 2, backgroundColor: REF_COLORS.head }} /> }] : []),
+    ...branches.map((badge) => ({ key: badge.label, label: badge.label, mark: refDots(badge.kind, 7) })),
+    ...tags.map((tag) => ({ key: `tag:${tag}`, label: tag, mark: <Icon name="Tag" size={13} color={REF_COLORS.tag} /> })),
+  ];
+  return (
+    <Modal
+      open={open}
+      onOpenChange={onOpenChange}
+      title="此提交的引用"
+      icon={<Icon name="GitBranch" size={16} color={theme.colors.accent} />}
+    >
+      <Modal.Content scrollable={false}>
+        <View style={{ paddingVertical: 4, gap: 2, width: dialogWidth(320) }}>
+          {rows.map((row) => (
+            <View key={row.key} style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 8, paddingVertical: 11 }}>
+              <View style={{ width: 15, flexDirection: "row", justifyContent: "center" }}>{row.mark}</View>
+              <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12.5, fontFamily: MONO_FONT, flex: 1 }}>
+                {row.label}
+              </Text>
+            </View>
+          ))}
+        </View>
+      </Modal.Content>
+    </Modal>
   );
 }
 
@@ -459,6 +535,8 @@ function CommitRow({
   authorLabels,
   actions,
   onSelect,
+  phone,
+  geometry,
 }: {
   commit: CommitSummary;
   row: GraphRow;
@@ -473,10 +551,14 @@ function CommitRow({
   authorLabels: ReadonlyMap<string, string>;
   actions: CommitActions;
   onSelect: (hash: string) => void;
+  /** Two text lines per row instead of one row of columns. */
+  phone: boolean;
+  geometry: GraphGeometry;
 }) {
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const [refsOpen, setRefsOpen] = useState(false);
   const isMerge = commit.parents.length >= 2;
-  const { isHead } = buildRefBadges(commit.refs);
+  const { isHead, branches, tags } = buildRefBadges(commit.refs);
   const menuItems: MenuItem[] = [
     { key: "copy", label: `复制哈希 ${commit.shortHash}`, icon: "Copy", onPress: () => void copyText(commit.hash).catch(() => undefined) },
     { key: "-", label: "", onPress: () => undefined },
@@ -499,9 +581,9 @@ function CommitRow({
       style={({ hovered, pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
-        height: ROW_H,
+        height: geometry.rowHeight,
         gap: 6,
-        paddingHorizontal: 4,
+        paddingHorizontal: phone ? 6 : 4,
         backgroundColor: selected
           ? mixWithBackground(theme.colors.accent, theme.colors.surface0, 0.86)
           : pressed || hovered
@@ -513,43 +595,67 @@ function CommitRow({
       })}
     >
       <View style={{ width }}>
-        <GraphCell row={row} theme={theme} isHead={isHead} isMerge={isMerge} />
-        {isLast ? <StubCell row={row} knownHashes={knownHashes} /> : null}
+        <GraphCell row={row} theme={theme} isHead={isHead} isMerge={isMerge} geometry={geometry} />
+        {isLast ? <StubCell row={row} knownHashes={knownHashes} geometry={geometry} /> : null}
       </View>
-      {showColumns.time ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, width: colWidths.time, fontFamily: MONO_FONT }}>
-          {formatShortTime(commit.authorDate)}
-        </Text>
-      ) : null}
-      {showColumns.hash ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, width: colWidths.hash, fontFamily: MONO_FONT }}>
-          {commit.shortHash}
-        </Text>
-      ) : null}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flex: 1, minWidth: 0 }}>
-        <RefBadges refs={commit.refs} theme={theme} onPopoverChange={setPopoverOpen} />
-        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11, flexShrink: 1 }}>
-          {commit.subject}
-        </Text>
-      </View>
-      {showColumns.author && committerDiffers(commit) ? (
-        <View
-          accessible
-          accessibilityLabel={`提交者 ${identityKey(commit.committerName, commit.committerEmail)}`}
-          style={{ width: 12, alignItems: "center" }}
-        >
-          <Icon name="RefreshCw" size={10} color={theme.colors.foregroundMuted} />
+      {phone ? (
+        // Two lines give the message the whole remaining width; refs, hash,
+        // author and time share the second.
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12 }}>
+            {commit.subject}
+          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 5, minWidth: 0 }}>
+            <RefBadges refs={commit.refs} theme={theme} onPopoverChange={setPopoverOpen} maxBranches={1} onShowAll={() => setRefsOpen(true)} />
+            <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontFamily: MONO_FONT }}>
+              {commit.shortHash}
+            </Text>
+            <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 10, flexShrink: 1, minWidth: 0 }}>
+              {commit.authorName} · {formatRelativeTime(commit.authorDate)}
+            </Text>
+          </View>
         </View>
+      ) : (
+        <>
+          {showColumns.time ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, width: colWidths.time, fontFamily: MONO_FONT }}>
+              {formatShortTime(commit.authorDate)}
+            </Text>
+          ) : null}
+          {showColumns.hash ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, width: colWidths.hash, fontFamily: MONO_FONT }}>
+              {commit.shortHash}
+            </Text>
+          ) : null}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flex: 1, minWidth: 0 }}>
+            <RefBadges refs={commit.refs} theme={theme} onPopoverChange={setPopoverOpen} />
+            <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11, flexShrink: 1 }}>
+              {commit.subject}
+            </Text>
+          </View>
+          {showColumns.author && committerDiffers(commit) ? (
+            <View
+              accessible
+              accessibilityLabel={`提交者 ${identityKey(commit.committerName, commit.committerEmail)}`}
+              style={{ width: 12, alignItems: "center" }}
+            >
+              <Icon name="RefreshCw" size={10} color={theme.colors.foregroundMuted} />
+            </View>
+          ) : null}
+          {showColumns.author ? (
+            <Text
+              numberOfLines={1}
+              style={{ color: theme.colors.foregroundMuted, fontSize: 10, width: colWidths.author, textAlign: "right" }}
+            >
+              {authorLabels.get(identityKey(commit.authorName, commit.authorEmail)) ?? commit.authorName}
+            </Text>
+          ) : null}
+        </>
+      )}
+      <MenuButton theme={theme} label={`提交 ${commit.shortHash} 的操作`} items={menuItems} size={phone ? 15 : 13} />
+      {phone && (isHead || branches.length > 0 || tags.length > 0) ? (
+        <RefSheet theme={theme} refs={commit.refs} open={refsOpen} onOpenChange={setRefsOpen} />
       ) : null}
-      {showColumns.author ? (
-        <Text
-          numberOfLines={1}
-          style={{ color: theme.colors.foregroundMuted, fontSize: 10, width: colWidths.author, textAlign: "right" }}
-        >
-          {authorLabels.get(identityKey(commit.authorName, commit.authorEmail)) ?? commit.authorName}
-        </Text>
-      ) : null}
-      <MenuButton theme={theme} label={`提交 ${commit.shortHash} 的操作`} items={menuItems} size={13} />
     </HoverPressable>
   );
 }
@@ -567,6 +673,7 @@ export function CommitList({
   actions,
   authorLabels,
   widthMode = "full",
+  phone = false,
 }: {
   theme: PanelTheme;
   commits: CommitSummary[];
@@ -583,15 +690,18 @@ export function CommitList({
   /** Narrow panels drop the author (medium) and time (narrow) columns to keep
    *  the message readable; explicit column toggles only apply when full. */
   widthMode?: "full" | "medium" | "narrow";
+  /** Phone width: rows of two lines and no column header, so the message keeps its width. */
+  phone?: boolean;
 }) {
   const graph = useMemo(() => computeGraph(commits), [commits]);
-  const width = graphWidth(graph.laneCount);
+  const geometry = phone ? PHONE_GRAPH : DESKTOP_GRAPH;
+  const width = graphWidth(graph.laneCount, geometry);
   const [colWidths, setColWidths] = useState<ColumnWidths>({ time: 82, hash: 54, author: 96 });
   const [columnToggles, setColumnToggles] = useState({ time: true, hash: true, author: true });
   const [columnsMenu, setColumnsMenu] = useState(false);
   const showColumns = {
     time: widthMode === "full" ? columnToggles.time : widthMode === "medium",
-    hash: columnToggles.hash,
+    hash: !phone && columnToggles.hash,
     author: widthMode === "full" ? columnToggles.author : false,
   };
 
@@ -624,74 +734,76 @@ export function CommitList({
 
   return (
     <View style={{ flex: 1 }}>
-      {/* Column headers with drag-to-resize handles + visibility menu */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          paddingHorizontal: 4,
-          height: 24,
-          borderBottomWidth: 1,
-          borderBottomColor: theme.colors.border,
-          gap: 6,
-        }}
-      >
-        <View style={{ width }} />
-        {showColumns.time ? (
-          <View style={{ flexDirection: "row", alignItems: "center" }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9, width: colWidths.time }}>时间</Text>
-            <ColumnResizeHandle
-              theme={theme}
-              width={colWidths.time}
-              min={60}
-              onChange={(next) => setColWidths((s) => ({ ...s, time: Math.max(60, Math.min(160, next)) }))}
-            />
-          </View>
-        ) : null}
-        {showColumns.hash ? (
-          <View style={{ flexDirection: "row", alignItems: "center" }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9, width: colWidths.hash }}>哈希</Text>
-            <ColumnResizeHandle
-              theme={theme}
-              width={colWidths.hash}
-              min={MIN_COL_W}
-              onChange={(next) => setColWidths((s) => ({ ...s, hash: Math.max(MIN_COL_W, Math.min(120, next)) }))}
-            />
-          </View>
-        ) : null}
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9, flex: 1 }} numberOfLines={1}>
-          提交信息 / 分支
-        </Text>
-        {showColumns.author ? (
-          <View style={{ flexDirection: "row", alignItems: "center" }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9, width: colWidths.author, textAlign: "right" }}>
-              作者
-            </Text>
-            <ColumnResizeHandle
-              theme={theme}
-              width={colWidths.author}
-              min={MIN_COL_W}
-              onChange={(next) => setColWidths((s) => ({ ...s, author: Math.max(MIN_COL_W, Math.min(200, next)) }))}
-            />
-          </View>
-        ) : null}
-        <View style={{ width: 22 }} />
-        <HoverPressable
-          accessibilityRole="button"
-          accessibilityLabel="列显示选项"
-          onPress={() => setColumnsMenu(true)}
-          style={({ hovered }) => ({
-            width: 20,
-            height: 20,
-            borderRadius: 4,
+      {/* Column headers with drag-to-resize handles + visibility menu; a phone has no columns to head. */}
+      {phone ? null : (
+        <View
+          style={{
+            flexDirection: "row",
             alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: hovered ? theme.colors.surface2 : "transparent",
-          })}
+            paddingHorizontal: 4,
+            height: 24,
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
+            gap: 6,
+          }}
         >
-          <Icon name="Settings2" size={12} color={theme.colors.foregroundMuted} />
-        </HoverPressable>
-      </View>
+          <View style={{ width }} />
+          {showColumns.time ? (
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9, width: colWidths.time }}>时间</Text>
+              <ColumnResizeHandle
+                theme={theme}
+                width={colWidths.time}
+                min={60}
+                onChange={(next) => setColWidths((s) => ({ ...s, time: Math.max(60, Math.min(160, next)) }))}
+              />
+            </View>
+          ) : null}
+          {showColumns.hash ? (
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9, width: colWidths.hash }}>哈希</Text>
+              <ColumnResizeHandle
+                theme={theme}
+                width={colWidths.hash}
+                min={MIN_COL_W}
+                onChange={(next) => setColWidths((s) => ({ ...s, hash: Math.max(MIN_COL_W, Math.min(120, next)) }))}
+              />
+            </View>
+          ) : null}
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9, flex: 1 }} numberOfLines={1}>
+            提交信息 / 分支
+          </Text>
+          {showColumns.author ? (
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9, width: colWidths.author, textAlign: "right" }}>
+                作者
+              </Text>
+              <ColumnResizeHandle
+                theme={theme}
+                width={colWidths.author}
+                min={MIN_COL_W}
+                onChange={(next) => setColWidths((s) => ({ ...s, author: Math.max(MIN_COL_W, Math.min(200, next)) }))}
+              />
+            </View>
+          ) : null}
+          <View style={{ width: 22 }} />
+          <HoverPressable
+            accessibilityRole="button"
+            accessibilityLabel="列显示选项"
+            onPress={() => setColumnsMenu(true)}
+            style={({ hovered }) => ({
+              width: 20,
+              height: 20,
+              borderRadius: 4,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: hovered ? theme.colors.surface2 : "transparent",
+            })}
+          >
+            <Icon name="Settings2" size={12} color={theme.colors.foregroundMuted} />
+          </HoverPressable>
+        </View>
+      )}
 
       {commits.map((commit, index) => {
         const row = graph.rows[index];
@@ -711,11 +823,13 @@ export function CommitList({
             authorLabels={authorLabels}
             actions={actions}
             onSelect={onSelect}
+            phone={phone}
+            geometry={geometry}
           />
         );
       })}
 
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", paddingVertical: 8, gap: 10 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", paddingVertical: phone ? 14 : 8, gap: 10 }}>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
           已加载 {commits.length} / {totalCount > 0 ? `约 ${totalCount}` : "?"} 条
         </Text>
@@ -728,14 +842,14 @@ export function CommitList({
               onPress={onLoadMore}
               style={({ hovered }) => ({
                 paddingHorizontal: 10,
-                paddingVertical: 4,
+                paddingVertical: phone ? 9 : 4,
                 borderRadius: 6,
                 borderWidth: 1,
                 borderColor: theme.colors.border,
                 backgroundColor: hovered ? theme.colors.surface1 : "transparent",
               })}
             >
-              <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>加载更多</Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: phone ? 12 : 11 }}>加载更多</Text>
             </HoverPressable>
           )
         ) : null}

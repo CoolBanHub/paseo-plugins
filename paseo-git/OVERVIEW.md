@@ -24,7 +24,8 @@ merge/rebase/cherry-pick banners.
 - **提交历史** — IDEA 三段折线图谱（车道着色、merge 同心圆节点、HEAD
   光环、未加载历史的悬空箭头）、列宽拖拽与列显隐（时间/哈希/作者）、
   本地与远程同名分支合并显示的 ref 徽章（绿本地/紫远程/金标签/红 HEAD，
-  多于 2 个分支或 1 个标签时折叠为「+N」，悬停徽章弹出完整引用列表）、
+  多于 2 个分支或 1 个标签时折叠为「+N」，悬停徽章弹出完整引用列表；
+  手机布局只放 1 个分支徽章，改为点按弹出）、
   作者列（身份按「名字 + 邮箱」识别：已加载历史里同一个名字对应多个
   邮箱时显示 `名字 <邮箱>`，否则只显示名字；提交者与作者身份不同的提交
   在作者列前带 ↻ 标记）；客户端搜索（信息/作者/提交者名字与邮箱/哈希
@@ -74,6 +75,14 @@ merge/rebase/cherry-pick banners.
   贮藏都针对所选仓库，切换时重置针对上一个仓库的分支 / 作者 / 路径
   筛选与提交信息草稿。手动刷新会重新扫描，新克隆或已删除的仓库随之
   增减；所选仓库在应用运行期间被记住。
+- **手机布局** — 面板宽度不足 480（手机竖屏）时按触控重新排版，桌面宽度
+  不受影响：提交列表每行两行（第一行提交信息，第二行引用徽章、哈希、
+  作者与相对时间），不再显示哈希列与列头，图谱车道收窄；工具栏第一行是
+  带领先/落后计数的分支按钮和常驻的搜索框，四个筛选在第二行横向滚动；
+  ⋯ 菜单、勾选框、图标按钮、弹窗选项、输入框和对话框按钮都放大到手指
+  可点；改动页的文件行改为两行（文件名 / 所在目录）；提交详情的关闭、
+  复制按钮加大。手机没有悬停，点提交行里的引用徽章会弹出该提交的全部
+  引用。
 - **网络代理** — 设置页（Paseo 设置 > Git 代理）填写代理地址，
   拉取/推送时注入 `HTTP(S)_PROXY`/`ALL_PROXY`；`git@` SSH 远端可选经
   `nc` 走代理。
@@ -108,12 +117,21 @@ merge/rebase/cherry-pick banners.
 - The commit graph is rendered from a lane model computed client-side
   (`client/graph.ts`, gitgraph.js-style assignment) and drawn with plain
   RN Views: vertical stubs, rotated diagonals whose height equals the
-  lane distance (IDEA shape), merge rings and a HEAD halo. Directory
+  lane distance (IDEA shape), merge rings and a HEAD halo. Row pitch and
+  lane spacing come from a `GraphGeometry` (`DESKTOP_GRAPH`, the taller
+  `PHONE_GRAPH`), so both layouts share one segment model. Segments that
+  reach the bottom of a row run one pixel into the next, which keeps a
+  lane unbroken on screens with a fractional device scale. Directory
   grouping for file/branch lists lives in `client/filetree.ts` (pure,
   tested), and author identities (name + email, disambiguating a name
   shared by several emails) in `client/identity.ts` (pure, tested).
   Host-scoped proxy settings (`shared/settings.ts`,
   `server/proxy-env.ts`).
+- The layout follows the measured panel width, not the window: below
+  `PHONE_WIDTH` (480) GitPanel lays the log out for a phone and provides
+  the flag through `TouchContext` (`client/parts.tsx`). Controls ask
+  `useTouchLayout()` whether to grow to finger size and text inputs take
+  their metrics from `useInputMetrics()`, so nothing above 480 changes.
 - Safe by construction: ref/hash inputs are regex-validated before being
   passed to git, paths always travel after `--`, and `execCommand` spawns
   without a shell.
@@ -150,9 +168,10 @@ rename -z order), stage/unstage round-trips, checked-files commit via
 `commit --only`, stash push/list/apply/drop (incl. pathspec), merge/rebase/
 cherry-pick conflict flows with continue/abort, reset/revert/rollback,
 diff modes with truncation, author/committer identity parsing with
-same-name grouping, the graph lane + IDEA segment models, repository
-discovery under a folder of repositories, and the workspace-to-repository
-path rule).
+same-name grouping, the graph lane + IDEA segment models for both the
+desktop and the phone geometry, status ahead/behind counts (behind stays
+non-negative although git prints it signed), repository discovery under a
+folder of repositories, and the workspace-to-repository path rule).
 After editing, `paseo plugin reload git-manager` picks up server changes.
 
 ## 参数校验（2026-11 加固）

@@ -1,9 +1,25 @@
-import { useState, type ReactNode } from "react";
+import { createContext, useContext, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 
 export type PanelTheme = PluginHostProps["theme"];
+
+/**
+ * Whether the panel is laid out for touch on a narrow screen, where controls
+ * grow to finger size. GitPanel sets it from the measured panel width.
+ */
+export const TouchContext = createContext(false);
+
+export function useTouchLayout(): boolean {
+  return useContext(TouchContext);
+}
+
+/** Font size and vertical padding of a text input: roomier where fingers do the typing. */
+export function useInputMetrics(): { fontSize: number; paddingVertical: number } {
+  const touch = useTouchLayout();
+  return touch ? { fontSize: 13, paddingVertical: 8 } : { fontSize: 11, paddingVertical: 5 };
+}
 
 export interface HoverState {
   hovered: boolean;
@@ -63,6 +79,7 @@ export function IconButton({
   onPress: () => void;
 }) {
   const color = disabled ? theme.colors.foregroundMuted : theme.colors.foreground;
+  const box = useTouchLayout() ? 34 : 26;
   return (
     <HoverPressable
       accessibilityRole="button"
@@ -70,8 +87,8 @@ export function IconButton({
       disabled={disabled}
       onPress={onPress}
       style={({ hovered, pressed }) => ({
-        width: 26,
-        height: 26,
+        width: box,
+        height: box,
         borderRadius: 6,
         alignItems: "center",
         justifyContent: "center",
@@ -105,15 +122,17 @@ export function Chip({
   maxWidth?: number;
   onPress?: () => void;
 }) {
+  // A chip that reacts to a tap gets a finger-sized box; plain badges stay compact.
+  const roomy = useTouchLayout() && onPress !== undefined;
   const body = (
     <Text
       numberOfLines={1}
       style={{
         color,
-        fontSize,
+        fontSize: roomy ? fontSize + 1 : fontSize,
         fontFamily: MONO_FONT,
-        paddingHorizontal: 4,
-        paddingVertical: 1,
+        paddingHorizontal: roomy ? 7 : 4,
+        paddingVertical: roomy ? 5 : 1,
       }}
     >
       {label}
@@ -150,6 +169,7 @@ export function SectionHeader({
   expanded: boolean;
   onToggle: () => void;
 }) {
+  const touch = useTouchLayout();
   return (
     <HoverPressable
       accessibilityRole="button"
@@ -159,7 +179,7 @@ export function SectionHeader({
         flexDirection: "row",
         alignItems: "center",
         gap: 2,
-        paddingVertical: 4,
+        paddingVertical: touch ? 8 : 4,
         paddingHorizontal: 6,
         backgroundColor: hovered ? theme.colors.surface1 : "transparent",
         borderRadius: 4,
@@ -209,11 +229,12 @@ export function StatText({
   kind: "add" | "del";
   theme: PanelTheme;
 }) {
+  const touch = useTouchLayout();
   if (value <= 0) return null;
   return (
     <Text
       style={{
-        fontSize: 10,
+        fontSize: touch ? 11.5 : 10,
         fontFamily: MONO_FONT,
         color: kind === "add" ? theme.colors.statusSuccess : theme.colors.statusDanger,
       }}

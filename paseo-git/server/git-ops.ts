@@ -226,8 +226,9 @@ export function parseStatusBody(body: string): Omit<StatusResult, "root" | keyof
       result.upstream = line.slice("# branch.upstream ".length).trim();
     } else if (line.startsWith("# branch.ab ")) {
       const counts = line.slice("# branch.ab ".length).trim().split(/\s+/);
-      result.ahead = Number.parseInt(counts[0] ?? "", 10) || 0;
-      result.behind = Number.parseInt(counts[1] ?? "", 10) || 0;
+      // Both are counts: git prints the behind one signed ("-2"), which must not surface as negative.
+      result.ahead = Math.abs(Number.parseInt(counts[0] ?? "", 10) || 0);
+      result.behind = Math.abs(Number.parseInt(counts[1] ?? "", 10) || 0);
     } else if (line.startsWith("# branch.oid ")) {
       result.head = line.slice("# branch.oid ".length).trim();
     } else if (line.startsWith("1 ") || line.startsWith("2 ")) {

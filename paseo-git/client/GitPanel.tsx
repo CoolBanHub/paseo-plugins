@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
 import {
   Icon,
@@ -23,7 +23,7 @@ import {
   PathDropdown,
 } from "./filters";
 import { collectAuthors, identityKey } from "./identity";
-import { HoverPressable, MONO_FONT, type PanelTheme } from "./parts";
+import { HoverPressable, IconButton, MONO_FONT, TouchContext, useTouchLayout, type PanelTheme } from "./parts";
 import {
   gitBranchCreateRpc,
   gitBranchDeleteRpc,
@@ -72,6 +72,8 @@ const NARROW_WIDTH = 640;
 const MEDIUM_WIDTH = 860;
 /** Below this the working-tree tab stacks files above the message area. */
 const STACK_WIDTH = 760;
+/** Below this — a phone held upright — rows take two lines and controls grow to finger size. */
+const PHONE_WIDTH = 480;
 /** Repository picked per workspace folder, so reopening the panel returns to it. */
 const pickedRepo = new Map<string, string>();
 
@@ -647,6 +649,47 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
   const widthMode: "full" | "medium" | "narrow" =
     panelWidth === 0 || panelWidth >= MEDIUM_WIDTH ? "full" : panelWidth >= NARROW_WIDTH ? "medium" : "narrow";
   const branchesInModal = layout.compact || narrow;
+  // Until the panel is measured, the host's own idea of a compact layout decides.
+  const phone = panelWidth > 0 ? panelWidth < PHONE_WIDTH : layout.compact;
+
+  /** Opens the branch pane where it lives in a modal, labelled with where the branch stands. */
+  const branchButton = branchesInModal ? (
+    <HoverPressable
+      accessibilityRole="button"
+      accessibilityLabel="查看分支"
+      onPress={() => setShowBranchesModal(true)}
+      style={({ hovered }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        paddingHorizontal: 8,
+        paddingVertical: phone ? 6 : 4,
+        borderRadius: 6,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: hovered ? theme.colors.surface1 : "transparent",
+        // Beside the search on a phone the button yields to long branch names first.
+        alignSelf: phone ? "stretch" : undefined,
+        maxWidth: phone ? 180 : undefined,
+        flexShrink: phone ? 1 : undefined,
+        minWidth: 0,
+      })}
+    >
+      <Icon name="GitBranch" size={12} color={theme.colors.accent} />
+      <Text
+        numberOfLines={1}
+        style={{ color: theme.colors.foreground, fontSize: phone ? 11.5 : 11, fontFamily: MONO_FONT, flexShrink: 1 }}
+      >
+        {status?.currentBranch ?? (status?.detached ? "分离头指针" : "…")}
+      </Text>
+      {status?.ok && status.ahead !== null && status.ahead > 0 ? (
+        <Text style={{ color: theme.colors.statusSuccess, fontSize: 10, fontFamily: MONO_FONT }}>↑{status.ahead}</Text>
+      ) : null}
+      {status?.ok && status.behind !== null && status.behind > 0 ? (
+        <Text style={{ color: theme.colors.accent, fontSize: 10, fontFamily: MONO_FONT }}>↓{status.behind}</Text>
+      ) : null}
+    </HoverPressable>
+  ) : null;
 
   /** Narrow layouts keep the switcher in the tab bar; while a sequence banner fills that row it moves into the branch pane's header. */
   const pickerInTabBar = branchesInModal && !sequenceActive;
@@ -695,10 +738,10 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
   ) : null;
 
   return (
-    <View
-      style={{ flex: 1, backgroundColor: theme.colors.surface0, minWidth: 0 }}
-      onLayout={(event) => {
-        const { width, height } = event.nativeEvent.layout;
+    <PanelFrame
+      theme={theme}
+      touch={phone}
+      onLayout={(width, height) => {
         setPanelWidth(width);
         setPanelHeight(height);
       }}
@@ -710,7 +753,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
           alignItems: "center",
           gap: 2,
           paddingHorizontal: 6,
-          minHeight: 30,
+          minHeight: phone ? 42 : 30,
           borderBottomWidth: 1,
           borderBottomColor: theme.colors.border,
         }}
@@ -763,110 +806,160 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
             />
           ) : (
             <>
-              {/* Toolbar — filters sit inline, like IDEA's Git Log filter bar.
-                  Narrow panels keep them on one horizontally scrollable row
-                  instead of wrapping into a second line. */}
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  paddingHorizontal: 8,
-                  paddingVertical: 5,
-                  borderBottomWidth: 1,
-                  borderBottomColor: theme.colors.border,
-                }}
-              >
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  style={{ flex: 1, minWidth: 0 }}
-                  contentContainerStyle={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    columnGap: 6,
-                    flexGrow: 1,
+              {phone ? (
+                /* Phone: where the branch stands and the search stay in view, and the
+                   filters scroll on a row of their own. */
+                <View
+                  style={{
+                    flexDirection: "column",
+                    gap: 7,
+                    paddingHorizontal: 8,
+                    paddingVertical: 8,
+                    borderBottomWidth: 1,
+                    borderBottomColor: theme.colors.border,
                   }}
                 >
-                  {branchesInModal ? (
-                    <HoverPressable
-                      accessibilityRole="button"
-                      accessibilityLabel="查看分支"
-                      onPress={() => setShowBranchesModal(true)}
-                      style={({ hovered }) => ({
+                  <View style={{ flexDirection: "row", alignItems: "stretch", gap: 6 }}>
+                    {branchButton}
+                    <View
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        paddingLeft: 8,
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        borderRadius: 6,
+                        backgroundColor: theme.colors.surface1,
+                      }}
+                    >
+                      <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
+                      <TextInput
+                        value={search}
+                        onChangeText={setSearch}
+                        placeholder="搜索提交 / 作者 / 哈希…"
+                        placeholderTextColor={theme.colors.foregroundMuted}
+                        style={{ color: theme.colors.foreground, fontSize: 13, flex: 1, minWidth: 0, paddingVertical: 8 }}
+                      />
+                      {search.length > 0 ? (
+                        <IconButton icon="X" size={13} label="清除搜索" theme={theme} onPress={() => setSearch("")} />
+                      ) : null}
+                    </View>
+                  </View>
+
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={{ flexDirection: "row", alignItems: "center", columnGap: 6 }}
+                  >
+                    <BranchScopeDropdown
+                      theme={theme}
+                      branches={branches}
+                      tags={tags}
+                      status={status}
+                      scope={scope}
+                      onChange={(ref) => setScope(ref)}
+                    />
+
+                    <AuthorDropdown
+                      theme={theme}
+                      authors={authors.slice(0, 12)}
+                      value={authorFilter}
+                      onChange={(value) => setAuthorFilter(value === authorFilter ? "" : value)}
+                    />
+
+                    <DateRangeDropdown theme={theme} from={dateFrom} to={dateTo} onFrom={setDateFrom} onTo={setDateTo} />
+
+                    <PathDropdown theme={theme} repoPath={repoPath} value={pathFilter} onChange={setPathFilter} />
+                  </ScrollView>
+                </View>
+
+              ) : (
+                /* Toolbar — filters sit inline, like IDEA's Git Log filter bar. Narrow panels
+                   keep them on one horizontally scrollable row instead of wrapping into a
+                   second line. */
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    paddingHorizontal: 8,
+                    paddingVertical: 5,
+                    borderBottomWidth: 1,
+                    borderBottomColor: theme.colors.border,
+                  }}
+                >
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    style={{ flex: 1, minWidth: 0 }}
+                    contentContainerStyle={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      columnGap: 6,
+                      flexGrow: 1,
+                    }}
+                  >
+                    {branchButton}
+
+                    <BranchScopeDropdown
+                      theme={theme}
+                      branches={branches}
+                      tags={tags}
+                      status={status}
+                      scope={scope}
+                      onChange={(ref) => setScope(ref)}
+                    />
+
+                    <AuthorDropdown
+                      theme={theme}
+                      authors={authors.slice(0, 12)}
+                      value={authorFilter}
+                      onChange={(value) => setAuthorFilter(value === authorFilter ? "" : value)}
+                    />
+
+                    <DateRangeDropdown theme={theme} from={dateFrom} to={dateTo} onFrom={setDateFrom} onTo={setDateTo} />
+
+                    <PathDropdown theme={theme} repoPath={repoPath} value={pathFilter} onChange={setPathFilter} />
+
+                    <View
+                      style={{
                         flexDirection: "row",
                         alignItems: "center",
                         gap: 4,
-                        paddingHorizontal: 8,
-                        paddingVertical: 4,
-                        borderRadius: 6,
                         borderWidth: 1,
                         borderColor: theme.colors.border,
-                        backgroundColor: hovered ? theme.colors.surface1 : "transparent",
-                      })}
-                    >
-                      <Icon name="GitBranch" size={12} color={theme.colors.accent} />
-                      <Text style={{ color: theme.colors.foreground, fontSize: 11, fontFamily: MONO_FONT }} numberOfLines={1}>
-                        {status?.currentBranch ?? (status?.detached ? "分离头指针" : "…")}
-                      </Text>
-                    </HoverPressable>
-                  ) : null}
-
-                  <BranchScopeDropdown
-                    theme={theme}
-                    branches={branches}
-                    tags={tags}
-                    status={status}
-                    scope={scope}
-                    onChange={(ref) => setScope(ref)}
-                  />
-
-                  <AuthorDropdown
-                    theme={theme}
-                    authors={authors.slice(0, 12)}
-                    value={authorFilter}
-                    onChange={(value) => setAuthorFilter(value === authorFilter ? "" : value)}
-                  />
-
-                  <DateRangeDropdown theme={theme} from={dateFrom} to={dateTo} onFrom={setDateFrom} onTo={setDateTo} />
-
-                  <PathDropdown theme={theme} repoPath={repoPath} value={pathFilter} onChange={setPathFilter} />
-
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 4,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                      borderRadius: 6,
-                      paddingHorizontal: 6,
-                      paddingVertical: 4,
-                      backgroundColor: theme.colors.surface1,
-                      minWidth: 130,
-                      maxWidth: 230,
-                    }}
-                  >
-                    <Icon name="Search" size={11} color={theme.colors.foregroundMuted} />
-                    <TextInput
-                      value={search}
-                      onChangeText={setSearch}
-                      placeholder="搜索提交 / 作者 / 哈希…"
-                      placeholderTextColor={theme.colors.foregroundMuted}
-                      style={{
-                        color: theme.colors.foreground,
-                        fontSize: 11,
-                        paddingVertical: 1,
-                        width: narrow ? 110 : undefined,
-                        minWidth: 0,
+                        borderRadius: 6,
+                        paddingHorizontal: 6,
+                        paddingVertical: 4,
+                        backgroundColor: theme.colors.surface1,
+                        minWidth: 130,
+                        maxWidth: 230,
                       }}
-                    />
-                  </View>
-                </ScrollView>
+                    >
+                      <Icon name="Search" size={11} color={theme.colors.foregroundMuted} />
+                      <TextInput
+                        value={search}
+                        onChangeText={setSearch}
+                        placeholder="搜索提交 / 作者 / 哈希…"
+                        placeholderTextColor={theme.colors.foregroundMuted}
+                        style={{
+                          color: theme.colors.foreground,
+                          fontSize: 11,
+                          paddingVertical: 1,
+                          width: narrow ? 110 : undefined,
+                          minWidth: 0,
+                        }}
+                      />
+                    </View>
+                  </ScrollView>
 
-                <View style={{ minWidth: 20, alignItems: "center", marginLeft: 4 }}>
-                  {busy !== null ? <ActivityIndicator size="small" color={theme.colors.foregroundMuted} /> : null}
+                  <View style={{ minWidth: 20, alignItems: "center", marginLeft: 4 }}>
+                    {busy !== null ? <ActivityIndicator size="small" color={theme.colors.foregroundMuted} /> : null}
+                  </View>
                 </View>
-              </View>
+
+              )}
 
               {/* Main area */}
               <View style={{ flex: 1, flexDirection: "column", minWidth: 0 }}>
@@ -887,6 +980,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
                     actions={commitActions}
                     authorLabels={authorLabels}
                     widthMode={widthMode}
+                    phone={phone}
                   />
                 </ScrollView>
                 {selectedHash ? (
@@ -965,7 +1059,37 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
         defaultRef={tagFromCommit ?? "HEAD"}
         onCreate={(name, ref, message) => onCreateTag(name, ref, message)}
       />
-    </View>
+    </PanelFrame>
+  );
+}
+
+/**
+ * Root of the panel: it measures itself — the layout follows from its width —
+ * and tells everything below whether it is laid out for touch.
+ */
+function PanelFrame({
+  theme,
+  touch,
+  onLayout,
+  children,
+}: {
+  theme: PanelTheme;
+  touch: boolean;
+  onLayout: (width: number, height: number) => void;
+  children: ReactNode;
+}) {
+  return (
+    <TouchContext.Provider value={touch}>
+      <View
+        style={{ flex: 1, backgroundColor: theme.colors.surface0, minWidth: 0 }}
+        onLayout={(event) => {
+          const { width, height } = event.nativeEvent.layout;
+          onLayout(width, height);
+        }}
+      >
+        {children}
+      </View>
+    </TouchContext.Provider>
   );
 }
 
@@ -984,6 +1108,7 @@ function MainTab({
   active: boolean;
   onPress: () => void;
 }) {
+  const touch = useTouchLayout();
   return (
     <HoverPressable
       accessibilityRole="button"
@@ -994,7 +1119,7 @@ function MainTab({
         alignItems: "center",
         gap: 5,
         paddingHorizontal: 10,
-        paddingVertical: 4,
+        paddingVertical: touch ? 7 : 4,
         borderRadius: 6,
         backgroundColor: active ? theme.colors.surface2 : hovered ? theme.colors.surface1 : "transparent",
       })}

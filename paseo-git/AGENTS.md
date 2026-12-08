@@ -15,3 +15,9 @@
 - Tests load `server/git-ops.ts` straight into Node, so the modules it
   imports need the explicit `.ts` extension (`./repo-discovery.ts`); only
   the bundled entry points may import without one.
+- Layout follows the measured panel width. GitPanel decides whether the
+  panel is phone-width (`PHONE_WIDTH`) and publishes it through
+  `TouchContext`; size controls with `useTouchLayout()` and text inputs
+  with `useInputMetrics()` instead of reading `layout.compact` again, and
+  keep the desktop sizes as they are. A phone has no hover: anything that
+  is only reachable by hovering needs a tap equivalent (see `RefSheet`).

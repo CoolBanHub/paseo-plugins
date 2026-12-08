@@ -8,7 +8,7 @@ import { DiffView, type DiffRequest } from "./DiffView";
 import { ConfirmDialog } from "./dialogs";
 import { basename, dirname, formatRelativeTime, formatRollbackPrompt } from "./format";
 import { buildDirTree, collectAllPaths, type TreeDir } from "./filetree";
-import { HoverPressable, IconButton, MONO_FONT, type PanelTheme } from "./parts";
+import { HoverPressable, IconButton, MONO_FONT, type PanelTheme, useTouchLayout } from "./parts";
 import {
   gitChangesRpc,
   gitCommitCreateRpc,
@@ -95,6 +95,8 @@ export function CommitPanel({
   onCommitAndPush: () => void;
 }) {
   const toast = useToast();
+  // Phone-width panels get finger-sized controls and roomier rows.
+  const touch = useTouchLayout();
   const changesRpc = useRpc(gitChangesRpc);
   const stageRpc = useRpc(gitStageRpc);
   const unstageRpc = useRpc(gitUnstageRpc);
@@ -410,9 +412,9 @@ export function CommitPanel({
             flexWrap: "wrap",
             alignItems: "center",
             columnGap: 4,
-            rowGap: 2,
+            rowGap: touch ? 4 : 2,
             paddingHorizontal: 6,
-            paddingVertical: 3,
+            paddingVertical: touch ? 4 : 3,
             borderBottomWidth: 1,
             borderBottomColor: theme.colors.border,
           }}
@@ -448,7 +450,7 @@ export function CommitPanel({
             {nothingToShow ? (
               <View style={{ padding: 18, alignItems: "center", gap: 6 }}>
                 <Icon name="CheckCircle2" size={18} color={theme.colors.statusSuccess} />
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>工作区干净，没有待提交的改动</Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 12.5 : 11 }}>工作区干净，没有待提交的改动</Text>
               </View>
             ) : null}
             {visibleGroups.map((group) => {
@@ -510,30 +512,30 @@ export function CommitPanel({
                           alignItems: "center",
                           gap: 6,
                           paddingHorizontal: 8,
-                          paddingVertical: 6,
+                          paddingVertical: touch ? 9 : 6,
                           backgroundColor: hovered ? theme.colors.surface1 : theme.colors.surface0,
                         })}
                       >
-                        <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={12} color={theme.colors.foregroundMuted} />
-                        <Icon name="Package" size={12} color={theme.colors.accent} />
+                        <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={touch ? 14 : 12} color={theme.colors.foregroundMuted} />
+                        <Icon name="Package" size={touch ? 14 : 12} color={theme.colors.accent} />
                         <View style={{ flex: 1, minWidth: 0 }}>
-                          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: touch ? 12.5 : 11 }}>
                             {stash.subject}
                           </Text>
-                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9 }}>
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9 }}>
                             {stash.label} · {formatRelativeTime(stash.date)} · {stash.files.length} 个文件
                           </Text>
                         </View>
-                        <MenuButton theme={theme} label={`贮藏 ${stash.label} 的操作`} items={stashMenu(stash)} size={12} />
+                        <MenuButton theme={theme} label={`贮藏 ${stash.label} 的操作`} items={stashMenu(stash)} size={touch ? 15 : 12} />
                       </HoverPressable>
                       {expanded ? (
                         <View style={{ borderTopWidth: 1, borderTopColor: theme.colors.border, paddingVertical: 2 }}>
                           {stash.files.map((file) => (
-                            <View key={file.path} style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, paddingVertical: 3 }}>
-                              <View style={{ width: 12, height: 12, borderRadius: 3, backgroundColor: statusColorOf(file.status), alignItems: "center", justifyContent: "center" }}>
-                                <Text style={{ color: theme.colors.surface0, fontSize: 8, fontWeight: "700" }}>{file.status}</Text>
+                            <View key={file.path} style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, paddingVertical: touch ? 6 : 3 }}>
+                              <View style={{ width: touch ? 16 : 12, height: touch ? 16 : 12, borderRadius: 3, backgroundColor: statusColorOf(file.status), alignItems: "center", justifyContent: "center" }}>
+                                <Text style={{ color: theme.colors.surface0, fontSize: touch ? 9.5 : 8, fontWeight: "700" }}>{file.status}</Text>
                               </View>
-                              <Text numberOfLines={1} ellipsizeMode="middle" style={{ color: theme.colors.foreground, fontSize: 10.5, fontFamily: MONO_FONT, flex: 1 }}>
+                              <Text numberOfLines={1} ellipsizeMode="middle" style={{ color: theme.colors.foreground, fontSize: touch ? 12 : 10.5, fontFamily: MONO_FONT, flex: 1 }}>
                                 {file.path}
                               </Text>
                             </View>
@@ -588,7 +590,7 @@ export function CommitPanel({
               alignItems: "center",
               gap: 5,
               paddingHorizontal: 6,
-              paddingVertical: 3,
+              paddingVertical: touch ? 6 : 3,
               borderRadius: 6,
               borderWidth: 1,
               borderColor: amend ? theme.colors.accent : theme.colors.border,
@@ -597,8 +599,8 @@ export function CommitPanel({
           >
             <View
               style={{
-                width: 12,
-                height: 12,
+                width: touch ? 16 : 12,
+                height: touch ? 16 : 12,
                 borderRadius: 3,
                 borderWidth: 1,
                 borderColor: amend ? theme.colors.accent : theme.colors.border,
@@ -607,24 +609,24 @@ export function CommitPanel({
                 justifyContent: "center",
               }}
             >
-              {amend ? <Icon name="Check" size={8} color={theme.colors.accentForeground} /> : null}
+              {amend ? <Icon name="Check" size={touch ? 11 : 8} color={theme.colors.accentForeground} /> : null}
             </View>
-            <Text style={{ color: theme.colors.foreground, fontSize: 10.5 }}>修正上一提交</Text>
+            <Text style={{ color: theme.colors.foreground, fontSize: touch ? 12 : 10.5 }}>修正上一提交</Text>
           </HoverPressable>
           <HoverPressable
             accessibilityRole="button"
             accessibilityLabel="最近提交信息"
             onPress={() => setRecentOpen(true)}
             style={({ hovered }) => ({
-              paddingHorizontal: 6,
-              paddingVertical: 3,
+              paddingHorizontal: touch ? 8 : 6,
+              paddingVertical: touch ? 8 : 3,
               borderRadius: 6,
               backgroundColor: hovered ? theme.colors.surface1 : "transparent",
             })}
           >
-            <Icon name="History" size={13} color={theme.colors.foregroundMuted} />
+            <Icon name="History" size={touch ? 16 : 13} color={theme.colors.foregroundMuted} />
           </HoverPressable>
-          <Text style={{ marginLeft: "auto", color: theme.colors.foregroundMuted, fontSize: 9.5 }}>
+          <Text style={{ marginLeft: "auto", color: theme.colors.foregroundMuted, fontSize: touch ? 11 : 9.5 }}>
             勾选 {checkedPaths.length} 个文件
           </Text>
         </View>
@@ -637,15 +639,15 @@ export function CommitPanel({
           multiline
           style={{
             color: theme.colors.foreground,
-            fontSize: 11.5,
+            fontSize: touch ? 13.5 : 11.5,
             fontFamily: MONO_FONT,
             backgroundColor: theme.colors.surface1,
             borderRadius: 6,
             borderWidth: 1,
             borderColor: theme.colors.border,
             paddingHorizontal: 8,
-            paddingVertical: 6,
-            minHeight: compact ? 56 : 96,
+            paddingVertical: touch ? 8 : 6,
+            minHeight: compact ? (touch ? 64 : 56) : 96,
             maxHeight: compact ? 120 : undefined,
             textAlignVertical: "top",
             flex: compact ? 0 : undefined,
@@ -725,6 +727,7 @@ export function CommitPanel({
 }
 
 function SubTab({ theme, label, active, onPress }: { theme: PanelTheme; label: string; active: boolean; onPress: () => void }) {
+  const touch = useTouchLayout();
   return (
     <HoverPressable
       accessibilityRole="button"
@@ -732,12 +735,12 @@ function SubTab({ theme, label, active, onPress }: { theme: PanelTheme; label: s
       onPress={onPress}
       style={({ hovered }) => ({
         paddingHorizontal: 10,
-        paddingVertical: 4,
+        paddingVertical: touch ? 8 : 4,
         borderRadius: 6,
         backgroundColor: active ? theme.colors.surface2 : hovered ? theme.colors.surface1 : "transparent",
       })}
     >
-      <Text style={{ color: active ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 11, fontWeight: active ? "600" : "400" }}>
+      <Text style={{ color: active ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: touch ? 12.5 : 11, fontWeight: active ? "600" : "400" }}>
         {label}
       </Text>
     </HoverPressable>
@@ -761,9 +764,10 @@ function GroupHeader({
   onSelectAll: () => void;
   action?: React.ReactNode;
 }) {
+  const touch = useTouchLayout();
   const state = checked === 0 ? "none" : checked === count ? "all" : "some";
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 6, paddingVertical: 2, marginTop: 4 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 6, paddingVertical: touch ? 3 : 2, marginTop: 4 }}>
       <HoverPressable
         accessibilityRole="button"
         accessibilityLabel={`${title}（${count}）`}
@@ -774,15 +778,15 @@ function GroupHeader({
           gap: 3,
           flex: 1,
           minWidth: 0,
-          paddingVertical: 3,
+          paddingVertical: touch ? 6 : 3,
           borderRadius: 4,
           backgroundColor: hovered ? theme.colors.surface1 : "transparent",
         })}
       >
-        <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+        <Icon name="ChevronDown" size={touch ? 14 : 12} color={theme.colors.foregroundMuted} />
         <TriCheckbox theme={theme} state={state} onPress={onSelectAll} />
-        <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}>{title}</Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>{count}</Text>
+        <Text style={{ color: theme.colors.foreground, fontSize: touch ? 12 : 11, fontWeight: "600" }}>{title}</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11 : 10 }}>{count}</Text>
       </HoverPressable>
       {action}
     </View>
@@ -790,15 +794,16 @@ function GroupHeader({
 }
 
 function TriCheckbox({ theme, state, onPress }: { theme: PanelTheme; state: "none" | "some" | "all"; onPress: () => void }) {
+  const touch = useTouchLayout();
   return (
     <HoverPressable
       accessibilityRole="button"
       accessibilityLabel={state === "all" ? "取消全选" : "全选"}
       onPress={onPress}
-      hitSlop={4}
+      hitSlop={touch ? 6 : 4}
       style={() => ({
-        width: 13,
-        height: 13,
+        width: touch ? 18 : 13,
+        height: touch ? 18 : 13,
         borderRadius: 3,
         borderWidth: 1,
         borderColor: state === "none" ? theme.colors.border : theme.colors.accent,
@@ -807,8 +812,10 @@ function TriCheckbox({ theme, state, onPress }: { theme: PanelTheme; state: "non
         justifyContent: "center",
       })}
     >
-      {state === "all" ? <Icon name="Check" size={9} color={theme.colors.accentForeground} /> : null}
-      {state === "some" ? <View style={{ width: 7, height: 7, borderRadius: 2, backgroundColor: theme.colors.accent }} /> : null}
+      {state === "all" ? <Icon name="Check" size={touch ? 12 : 9} color={theme.colors.accentForeground} /> : null}
+      {state === "some" ? (
+        <View style={{ width: touch ? 10 : 7, height: touch ? 10 : 7, borderRadius: 2, backgroundColor: theme.colors.accent }} />
+      ) : null}
     </HoverPressable>
   );
 }
@@ -834,6 +841,7 @@ function ChangeGroupBody({
   onOpenDiff: (entry: ChangeEntry) => void;
   menuFor: (entry: ChangeEntry) => MenuItem[];
 }) {
+  const touch = useTouchLayout();
   if (!groupByDir) {
     return (
       <View>
@@ -869,18 +877,18 @@ function ChangeGroupBody({
             alignItems: "center",
             gap: 6,
             paddingHorizontal: 8,
-            paddingVertical: 3,
-            marginLeft: 8 + depth * 12,
+            paddingVertical: touch ? 7 : 3,
+            marginLeft: 8 + depth * (touch ? 14 : 12),
             borderRadius: 4,
             backgroundColor: hovered ? theme.colors.surface1 : "transparent",
           })}
         >
-          <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={11} color={theme.colors.foregroundMuted} />
-          <Icon name="Folder" size={11} color={theme.colors.foregroundMuted} />
-          <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, fontFamily: MONO_FONT, flexShrink: 1 }}>
+          <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={touch ? 13 : 11} color={theme.colors.foregroundMuted} />
+          <Icon name="Folder" size={touch ? 13 : 11} color={theme.colors.foregroundMuted} />
+          <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 12 : 10.5, fontFamily: MONO_FONT, flexShrink: 1 }}>
             {dir.name}
           </Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9, opacity: 0.7 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9, opacity: 0.7 }}>
             {dirChecked}/{dirEntries.length}
           </Text>
         </HoverPressable>
@@ -939,8 +947,12 @@ function ChangeFileRow({
   menu: MenuItem[];
   depth?: number;
 }) {
+  const touch = useTouchLayout();
   const color = statusColorOf(entry.status);
   const letter = statusLetter(entry);
+  // Where the file sits, and what a rename moved it from; empty for a file at the repository root.
+  const dir = dirname(entry.path);
+  const where = `${dir !== "." ? dir : ""}${entry.oldPath ? ` ← ${entry.oldPath}` : ""}`;
   return (
     <HoverPressable
       accessibilityRole="button"
@@ -951,8 +963,8 @@ function ChangeFileRow({
         alignItems: "center",
         gap: 6,
         paddingHorizontal: 8,
-        paddingVertical: 3,
-        marginLeft: 20 + depth * 12,
+        paddingVertical: touch ? 6 : 3,
+        marginLeft: 20 + depth * (touch ? 14 : 12),
         marginRight: 6,
         borderRadius: 4,
         backgroundColor: hovered ? theme.colors.surface1 : "transparent",
@@ -962,10 +974,10 @@ function ChangeFileRow({
         accessibilityRole="button"
         accessibilityLabel={checked ? "取消勾选" : "勾选"}
         onPress={onToggle}
-        hitSlop={4}
+        hitSlop={touch ? 8 : 4}
         style={() => ({
-          width: 13,
-          height: 13,
+          width: touch ? 18 : 13,
+          height: touch ? 18 : 13,
           borderRadius: 3,
           borderWidth: 1,
           borderColor: checked ? theme.colors.accent : theme.colors.border,
@@ -974,31 +986,44 @@ function ChangeFileRow({
           justifyContent: "center",
         })}
       >
-        {checked ? <Icon name="Check" size={9} color={theme.colors.accentForeground} /> : null}
+        {checked ? <Icon name="Check" size={touch ? 12 : 9} color={theme.colors.accentForeground} /> : null}
       </HoverPressable>
       <View
         style={{
-          width: 14,
-          height: 14,
+          width: touch ? 18 : 14,
+          height: touch ? 18 : 14,
           borderRadius: 3,
           alignItems: "center",
           justifyContent: "center",
           backgroundColor: color,
         }}
       >
-        <Text style={{ color: theme.colors.surface0, fontSize: 8.5, fontWeight: "700" }}>{letter}</Text>
+        <Text style={{ color: theme.colors.surface0, fontSize: touch ? 10 : 8.5, fontWeight: "700" }}>{letter}</Text>
       </View>
-      <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6, flex: 1, minWidth: 0 }}>
-        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 10.5, fontFamily: MONO_FONT }}>
-          {basename(entry.path)}
-        </Text>
-        <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 9.5, flexShrink: 1, opacity: 0.8 }}>
-          {dirname(entry.path) !== "." ? dirname(entry.path) : ""}
-          {entry.oldPath ? ` ← ${entry.oldPath}` : ""}
-        </Text>
-      </View>
-      {entry.conflict ? <Icon name="TriangleAlert" size={11} color={color} /> : null}
-      <MenuButton theme={theme} label={`文件 ${basename(entry.path)} 的操作`} items={menu} size={12} />
+      {touch ? (
+        /* Two lines: the name keeps its width, the folder goes below. */
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12.5, fontFamily: MONO_FONT }}>
+            {basename(entry.path)}
+          </Text>
+          {where.length > 0 ? (
+            <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, opacity: 0.8 }}>
+              {where}
+            </Text>
+          ) : null}
+        </View>
+      ) : (
+        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6, flex: 1, minWidth: 0 }}>
+          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 10.5, fontFamily: MONO_FONT }}>
+            {basename(entry.path)}
+          </Text>
+          <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 9.5, flexShrink: 1, opacity: 0.8 }}>
+            {where}
+          </Text>
+        </View>
+      )}
+      {entry.conflict ? <Icon name="TriangleAlert" size={touch ? 13 : 11} color={color} /> : null}
+      <MenuButton theme={theme} label={`文件 ${basename(entry.path)} 的操作`} items={menu} size={touch ? 15 : 12} />
     </HoverPressable>
   );
 }
@@ -1018,6 +1043,7 @@ function CommitButton({
   disabled?: boolean;
   onPress: () => void;
 }) {
+  const touch = useTouchLayout();
   return (
     <HoverPressable
       accessibilityRole="button"
@@ -1030,7 +1056,7 @@ function CommitButton({
         justifyContent: "center",
         gap: 6,
         flex: 1,
-        paddingVertical: 7,
+        paddingVertical: touch ? 10 : 7,
         borderRadius: 6,
         opacity: disabled ? 0.5 : hovered ? 0.88 : 1,
         backgroundColor: ghost ? "transparent" : theme.colors.accent,
@@ -1038,11 +1064,11 @@ function CommitButton({
         borderColor: theme.colors.border,
       })}
     >
-      <Icon name={icon} size={13} color={ghost ? theme.colors.foreground : theme.colors.accentForeground} />
+      <Icon name={icon} size={touch ? 15 : 13} color={ghost ? theme.colors.foreground : theme.colors.accentForeground} />
       <Text
         style={{
           color: ghost ? theme.colors.foreground : theme.colors.accentForeground,
-          fontSize: 11.5,
+          fontSize: touch ? 13 : 11.5,
           fontWeight: "600",
         }}
       >

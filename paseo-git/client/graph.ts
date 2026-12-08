@@ -8,12 +8,29 @@ export const ROW_H = 28;
 export const LANE_W = 10;
 export const GRAPH_PAD = 6;
 
-export function laneX(lane: number): number {
-  return GRAPH_PAD + lane * LANE_W + LANE_W / 2;
+/**
+ * Row pitch and lane spacing of the drawn graph. Rows tile it vertically, so
+ * every row of a list shares one geometry.
+ */
+export interface GraphGeometry {
+  rowHeight: number;
+  laneWidth: number;
+  pad: number;
+  /** Widest the graph column gets; lanes beyond it run past the column. */
+  maxWidth: number;
 }
 
-export function graphWidth(laneCount: number): number {
-  return Math.min(180, GRAPH_PAD * 2 + Math.max(1, laneCount) * LANE_W);
+/** The desktop graph: one text line per row. */
+export const DESKTOP_GRAPH: GraphGeometry = { rowHeight: ROW_H, laneWidth: LANE_W, pad: GRAPH_PAD, maxWidth: 180 };
+/** The phone graph: two text lines per row, lanes packed tighter to leave the message its width. */
+export const PHONE_GRAPH: GraphGeometry = { rowHeight: 46, laneWidth: 8, pad: 5, maxWidth: 96 };
+
+export function laneX(lane: number, geometry: GraphGeometry = DESKTOP_GRAPH): number {
+  return geometry.pad + lane * geometry.laneWidth + geometry.laneWidth / 2;
+}
+
+export function graphWidth(laneCount: number, geometry: GraphGeometry = DESKTOP_GRAPH): number {
+  return Math.min(geometry.maxWidth, geometry.pad * 2 + Math.max(1, laneCount) * geometry.laneWidth);
 }
 
 export interface GraphEdge {
@@ -101,38 +118,40 @@ export function computeGraph(commits: readonly GraphCommit[]): GraphModel {
  */
 export function rowSegments(
   row: GraphRow,
+  geometry: GraphGeometry = DESKTOP_GRAPH,
 ): {
   verticals: { lane: number; top: number; height: number }[];
   diagonals: { fromLane: number; toLane: number; fromY: number; toY: number }[];
 } {
-  const midY = ROW_H / 2;
+  const rowHeight = geometry.rowHeight;
+  const midY = rowHeight / 2;
   const verticals: { lane: number; top: number; height: number }[] = [];
   const diagonals: { fromLane: number; toLane: number; fromY: number; toY: number }[] = [];
 
   for (const [topIndex, hash] of row.topLanes.entries()) {
     if (topIndex === row.nodeLane) continue;
     const bottomIndex = row.bottomLanes.indexOf(hash);
-    verticals.push({ lane: topIndex, top: 0, height: ROW_H });
+    verticals.push({ lane: topIndex, top: 0, height: rowHeight });
     if (bottomIndex !== -1 && bottomIndex !== topIndex) {
-      const dx = Math.abs(laneX(bottomIndex) - laneX(topIndex));
-      const dy = Math.min(dx, ROW_H / 2 - 2);
-      verticals.push({ lane: bottomIndex, top: ROW_H - dy, height: dy });
-      diagonals.push({ fromLane: topIndex, toLane: bottomIndex, fromY: ROW_H - dy, toY: ROW_H });
+      const dx = Math.abs(laneX(bottomIndex, geometry) - laneX(topIndex, geometry));
+      const dy = Math.min(dx, rowHeight / 2 - 2);
+      verticals.push({ lane: bottomIndex, top: rowHeight - dy, height: dy });
+      diagonals.push({ fromLane: topIndex, toLane: bottomIndex, fromY: rowHeight - dy, toY: rowHeight });
     }
   }
 
   for (const edge of row.edges) {
     if (edge.from === edge.to) {
       const startY = row.isNew ? midY : 0;
-      verticals.push({ lane: edge.to, top: startY, height: ROW_H - startY });
+      verticals.push({ lane: edge.to, top: startY, height: rowHeight - startY });
     } else {
-      const dx = Math.abs(laneX(edge.to) - laneX(edge.from));
-      const dy = Math.min(dx, ROW_H - midY);
+      const dx = Math.abs(laneX(edge.to, geometry) - laneX(edge.from, geometry));
+      const dy = Math.min(dx, rowHeight - midY);
       const stubTop = row.isNew ? midY : 0;
-      if (ROW_H - dy > stubTop) {
-        verticals.push({ lane: edge.from, top: stubTop, height: ROW_H - dy - stubTop });
+      if (rowHeight - dy > stubTop) {
+        verticals.push({ lane: edge.from, top: stubTop, height: rowHeight - dy - stubTop });
       }
-      diagonals.push({ fromLane: edge.from, toLane: edge.to, fromY: ROW_H - dy, toY: ROW_H });
+      diagonals.push({ fromLane: edge.from, toLane: edge.to, fromY: rowHeight - dy, toY: rowHeight });
     }
   }
   return { verticals, diagonals };

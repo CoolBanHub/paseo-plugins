@@ -6,7 +6,7 @@ import { DiffView, type DiffRequest } from "./DiffView";
 import { formatFullTime, formatRelativeTime } from "./format";
 import { buildDirTree, type TreeDir } from "./filetree";
 import { committerDiffers } from "./identity";
-import { HoverPressable, MONO_FONT, StatText, type PanelTheme } from "./parts";
+import { HoverPressable, MONO_FONT, StatText, type PanelTheme, useTouchLayout } from "./parts";
 import type { CommitDetail, CommitFile } from "../shared/types";
 
 function ScrollViewFlex({ children }: { children: React.ReactNode }) {
@@ -35,6 +35,8 @@ export function CommitDetails({
 }) {
   const [diffRequest, setDiffRequest] = useState<DiffRequest | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
+  // Phone-width panels get finger-sized controls and roomier rows.
+  const touch = useTouchLayout();
 
   // Drag handle on the top edge: dragging up grows the details pane.
   const pctRef = useRef(heightPct);
@@ -72,7 +74,7 @@ export function CommitDetails({
       }}
     >
       {onHeightPct ? (
-        <View {...pan.panHandlers} style={{ height: 7, justifyContent: "center", alignItems: "center" }}>
+        <View {...pan.panHandlers} style={{ height: touch ? 12 : 7, justifyContent: "center", alignItems: "center" }}>
           <View
             style={{
               width: 36,
@@ -89,15 +91,15 @@ export function CommitDetails({
           alignItems: "center",
           gap: 6,
           paddingHorizontal: 10,
-          paddingVertical: 6,
+          paddingVertical: touch ? 2 : 6,
           borderBottomWidth: 1,
           borderBottomColor: theme.colors.border,
         }}
       >
-        <Icon name="FileText" size={13} color={theme.colors.foregroundMuted} />
+        <Icon name="FileText" size={touch ? 15 : 13} color={theme.colors.foregroundMuted} />
         <Text
           numberOfLines={1}
-          style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600", flex: 1 }}
+          style={{ color: theme.colors.foreground, fontSize: touch ? 13.5 : 12, fontWeight: "600", flex: 1 }}
         >
           {detail?.subject ?? (loading ? "加载提交详情…" : "提交详情")}
         </Text>
@@ -109,13 +111,13 @@ export function CommitDetails({
               void copyText(detail.hash).catch(() => undefined);
             }}
             style={({ hovered }) => ({
-              paddingHorizontal: 6,
-              paddingVertical: 2,
+              paddingHorizontal: touch ? 8 : 6,
+              paddingVertical: touch ? 6 : 2,
               borderRadius: 4,
               backgroundColor: hovered ? theme.colors.surface2 : "transparent",
             })}
           >
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontFamily: MONO_FONT }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11.5 : 10, fontFamily: MONO_FONT }}>
               {detail.shortHash} ⧉
             </Text>
           </HoverPressable>
@@ -125,15 +127,15 @@ export function CommitDetails({
           accessibilityLabel="关闭详情"
           onPress={onClose}
           style={({ hovered }) => ({
-            width: 22,
-            height: 22,
+            width: touch ? 32 : 22,
+            height: touch ? 32 : 22,
             borderRadius: 4,
             alignItems: "center",
             justifyContent: "center",
             backgroundColor: hovered ? theme.colors.surface2 : "transparent",
           })}
         >
-          <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+          <Icon name="X" size={touch ? 16 : 13} color={theme.colors.foregroundMuted} />
         </HoverPressable>
       </View>
 
@@ -154,7 +156,7 @@ export function CommitDetails({
         />
       ) : !loading ? (
         <View style={{ padding: 14 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 12.5 : 11 }}>
             点击上方任意提交查看详情：作者、时间、改动文件与增删行数。
           </Text>
         </View>
@@ -174,6 +176,7 @@ function DetailBody({
   detail: CommitDetail;
   onOpenDiff: (path: string) => void;
 }) {
+  const touch = useTouchLayout();
   const files = detail.files;
   const tree = useMemo(
     () => buildDirTree(files.map((file) => ({ path: file.path, value: file }))),
@@ -190,36 +193,36 @@ function DetailBody({
         flexDirection: "row",
         alignItems: "center",
         gap: 6,
-        paddingVertical: 2,
-        paddingHorizontal: 4,
-        marginLeft: depth * 12,
+        paddingVertical: touch ? 8 : 2,
+        paddingHorizontal: touch ? 6 : 4,
+        marginLeft: depth * (touch ? 14 : 12),
         borderRadius: 4,
         backgroundColor: hovered ? theme.colors.surface1 : "transparent",
       })}
     >
       <View
         style={{
-          width: 14,
-          height: 14,
+          width: touch ? 18 : 14,
+          height: touch ? 18 : 14,
           borderRadius: 3,
           alignItems: "center",
           justifyContent: "center",
           backgroundColor: statusColorOf(file.status),
         }}
       >
-        <Text style={{ color: theme.colors.surface0, fontSize: 9, fontWeight: "700" }}>{file.status}</Text>
+        <Text style={{ color: theme.colors.surface0, fontSize: touch ? 10 : 9, fontWeight: "700" }}>{file.status}</Text>
       </View>
       <Text
         numberOfLines={1}
         ellipsizeMode="middle"
         selectable
-        style={{ color: theme.colors.foreground, fontSize: 10.5, fontFamily: MONO_FONT, flex: 1 }}
+        style={{ color: theme.colors.foreground, fontSize: touch ? 12 : 10.5, fontFamily: MONO_FONT, flex: 1 }}
       >
         {file.path}
         {file.oldPath ? `  ← ${file.oldPath}` : ""}
       </Text>
       {file.binary ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9 }}>二进制</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9 }}>二进制</Text>
       ) : (
         <View style={{ flexDirection: "row", gap: 4 }}>
           <StatText value={file.additions ?? 0} kind="add" theme={theme} />
@@ -231,12 +234,21 @@ function DetailBody({
 
   const renderDir = (dir: TreeDir<CommitFile>, depth: number): React.ReactNode => (
     <View key={dir.path}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 2, marginLeft: depth * 12, paddingHorizontal: 4 }}>
-        <Icon name="Folder" size={11} color={theme.colors.foregroundMuted} />
-        <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontFamily: MONO_FONT, flexShrink: 1 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingVertical: touch ? 7 : 2,
+          marginLeft: depth * (touch ? 14 : 12),
+          paddingHorizontal: touch ? 6 : 4,
+        }}
+      >
+        <Icon name="Folder" size={touch ? 13 : 11} color={theme.colors.foregroundMuted} />
+        <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11.5 : 10, fontFamily: MONO_FONT, flexShrink: 1 }}>
           {dir.name}
         </Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9, opacity: 0.7 }}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9, opacity: 0.7 }}>
           {dir.files.length + dir.dirs.length}
         </Text>
       </View>
@@ -260,14 +272,14 @@ function DetailBody({
                 paddingVertical: 1,
               }}
             >
-              <Text style={{ color: theme.colors.accent, fontSize: 10, fontFamily: MONO_FONT, fontWeight: "700" }}>
+              <Text style={{ color: theme.colors.accent, fontSize: touch ? 11.5 : 10, fontFamily: MONO_FONT, fontWeight: "700" }}>
                 {detail.shortHash}
               </Text>
             </View>
             <Text
               selectable
               numberOfLines={1}
-              style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontFamily: MONO_FONT, flexShrink: 1 }}
+              style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11.5 : 10, fontFamily: MONO_FONT, flexShrink: 1 }}
             >
               {detail.hash}
             </Text>
@@ -278,37 +290,37 @@ function DetailBody({
                 void copyText(detail.hash).catch(() => undefined);
               }}
               style={({ hovered }) => ({
-                paddingHorizontal: 4,
-                paddingVertical: 1,
+                paddingHorizontal: touch ? 6 : 4,
+                paddingVertical: touch ? 5 : 1,
                 borderRadius: 4,
                 backgroundColor: hovered ? theme.colors.surface2 : "transparent",
               })}
             >
-              <Icon name="Copy" size={11} color={theme.colors.foregroundMuted} />
+              <Icon name="Copy" size={touch ? 14 : 11} color={theme.colors.foregroundMuted} />
             </HoverPressable>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontFamily: MONO_FONT }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11.5 : 10, fontFamily: MONO_FONT }}>
               父 {detail.parents.length > 0 ? detail.parents.map((parent) => parent.slice(0, 8)).join(" ") : "（根提交）"}
             </Text>
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 10.5, flexShrink: 1 }}>
+            <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: touch ? 12 : 10.5, flexShrink: 1 }}>
               {detail.authorName}
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}> &lt;{detail.authorEmail}&gt;</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11.5 : 10 }}> &lt;{detail.authorEmail}&gt;</Text>
             </Text>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontFamily: MONO_FONT }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11.5 : 10, fontFamily: MONO_FONT }}>
               {formatFullTime(detail.authorDate)}（{formatRelativeTime(detail.authorDate)}）
             </Text>
             {detail.committerDate !== detail.authorDate ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontFamily: MONO_FONT }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11.5 : 10, fontFamily: MONO_FONT }}>
                 提交于 {formatFullTime(detail.committerDate)}
               </Text>
             ) : null}
           </View>
           {committerDiffers(detail) ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 10.5, flexShrink: 1 }}>
+              <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: touch ? 12 : 10.5, flexShrink: 1 }}>
                 提交者 {detail.committerName}
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}> &lt;{detail.committerEmail}&gt;</Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11.5 : 10 }}> &lt;{detail.committerEmail}&gt;</Text>
               </Text>
             </View>
           ) : null}
@@ -324,20 +336,20 @@ function DetailBody({
               borderColor: theme.colors.border,
             }}
           >
-            <Text style={{ color: theme.colors.foreground, fontSize: 11, lineHeight: 16 }}>{detail.body}</Text>
+            <Text style={{ color: theme.colors.foreground, fontSize: touch ? 12.5 : 11, lineHeight: touch ? 19 : 16 }}>{detail.body}</Text>
           </View>
         ) : null}
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}>
+          <Text style={{ color: theme.colors.foreground, fontSize: touch ? 12.5 : 11, fontWeight: "600" }}>
             改动文件 {files.length}
           </Text>
           <StatText value={detail.totalAdditions} kind="add" theme={theme} />
           <StatText value={detail.totalDeletions} kind="del" theme={theme} />
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9.5, marginLeft: "auto" }}>点击文件查看差异</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9.5, marginLeft: "auto" }}>点击文件查看差异</Text>
         </View>
 
-        <View style={{ gap: 2 }}>
+        <View style={{ gap: touch ? 0 : 2 }}>
           {tree.rootFiles.map((file) => renderFile(file.value, 0))}
           {tree.dirs.map((dir) => renderDir(dir, 0))}
         </View>
