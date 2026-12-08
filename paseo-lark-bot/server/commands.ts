@@ -1,10 +1,5 @@
 import { DSH_DEFAULT_PERMISSION, DSH_PERMISSION_OPTIONS, isDshProvider, type BotValues, type ChatBinding } from "../shared/settings.ts";
-import type {
-  SessionAgentSummary,
-  SessionProviderSnapshot,
-  SessionRunResult,
-  TopicOverrides,
-} from "./sessions.ts";
+import { sameDirectory, type SessionAgentSummary, type SessionProviderSnapshot, type SessionRunResult, type TopicOverrides } from "./sessions.ts";
 import type { LarkChatBot, LarkChatDirectoryEntry } from "./lark.ts";
 import { formatCronTime, nextCronTime } from "./cron.ts";
 import type { CronScheduler, CronJob } from "./cron.ts";
@@ -117,6 +112,8 @@ export interface CommandSessionInfo {
   permission: string;
   thinking: string;
   cwd: string;
+  /** Directory the topic's current agent runs in, when known. */
+  sessionCwd?: string | null;
   remaining: number;
 }
 
@@ -251,6 +248,12 @@ function formatSessionStatus(context: CommandContext): string {
     `权限：\`${session.permission || "默认"}\`${overrides.permission ? "（话题覆盖）" : ""}`,
     `思考：\`${session.thinking || "默认"}\`${overrides.thinkingOptionId ? "（话题覆盖）" : ""}`,
     `目录：\`${session.cwd}\``,
+    // Shown only while they differ: the next @ rebuilds the session there.
+    ...(session.sessionCwd && !sameDirectory(session.sessionCwd, session.cwd)
+      ? [
+          `会话所在目录：\`${session.sessionCwd}\`（与绑定目录不同，下一条消息会在绑定目录重建会话）`,
+        ]
+      : []),
     `状态：${session.busy ? "处理中" : "空闲"}${session.queued > 0 ? ` · 排队 ${session.queued} 条` : ""}`,
     `智能体：\`${session.agentId ?? "尚未创建"}\``,
   ];

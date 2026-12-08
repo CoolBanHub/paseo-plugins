@@ -1952,6 +1952,54 @@ describe("p2p and delivery hygiene", () => {
     assert.ok(prompt.includes("【上次消息之后】"), prompt);
   });
 
+  it("rebuilds the topic session in the binding's new directory with the topic context", async () => {
+    let values = baseValues();
+    const h = makeHarness(values);
+    const notices: string[] = [];
+    const dispatch = createDispatcher({
+      paseo: h.paseoRef,
+      readValues: async () => values,
+      resolveCli: () => "/fake/lark-cli",
+      readOpenId: async () => BOT,
+      reply: async (options) => {
+        notices.push(options.text);
+        return null;
+      },
+    });
+    await dispatch.handleMessageEvent(groupEvent({ message_id: "om_root", content: "@测试机器人 第一问" }));
+    await flush();
+    dispatch.handleTurnEnded(turnEnded("agent-1", "答一"));
+    await flush();
+
+    // The binding moves to another directory while the topic already has a session.
+    values = baseValues({ chats: [{ ...baseValues().chats[0]!, cwd: "/tmp/project-two" }] });
+    await dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_second", root_id: "om_root", content: "@测试机器人 第二问" }),
+    );
+    await flush();
+
+    assert.equal(h.created.length, 2, "the topic continues on a session in the new directory");
+    assert.equal(h.created[1]?.cwd, "/tmp/project-two");
+    assert.equal(h.runCalls.length, 0, "the old agent does not run the message");
+    const prompt = h.created[1]?.prompt ?? "";
+    assert.ok(prompt.includes("第二问"), prompt);
+    assert.ok(prompt.includes("【话题主题】"), prompt);
+    assert.ok(prompt.includes("第一问"), "a rebuilt session needs the earlier turns again");
+    const moves = notices.filter((text) => text.includes("工作目录已从"));
+    assert.equal(moves.length, 1, notices.join("\n"));
+    assert.match(moves[0] ?? "", /工作目录已从 `\/tmp\/project` 改为 `\/tmp\/project-two`/);
+
+    // From there the session is continuous again: only what came after.
+    dispatch.handleTurnEnded(turnEnded("agent-2", "答二"));
+    await flush();
+    await dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_third", root_id: "om_root", content: "@测试机器人 第三问" }),
+    );
+    await flush();
+    assert.equal(h.created.length, 2);
+    assert.ok(!(h.runCalls[0]?.text ?? "").includes("【话题主题】"), h.runCalls[0]?.text);
+  });
+
   it("waits for a slow image ingest before the next @ in the same topic", async () => {
     const h = makeHarness();
     const dispatch = createDispatcher({

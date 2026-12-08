@@ -123,6 +123,37 @@ describe("command handlers", () => {
     assert.match(h.replies[0] ?? "", /当前会话/);
     assert.match(h.replies[0] ?? "", /排队 2 条/);
     assert.match(h.replies[0] ?? "", /agent-1/);
+    assert.doesNotMatch(h.replies[0] ?? "", /会话所在目录/);
+  });
+
+  it("shows where the topic session still runs once the binding moves", async () => {
+    const session = {
+      agentId: "agent-1",
+      busy: false,
+      queued: 0,
+      provider: "dsh",
+      model: "",
+      permission: "",
+      thinking: "",
+      cwd: "/tmp/project-two",
+      remaining: 19,
+    };
+    const h = context({
+      command: { name: "status", args: "" },
+      binding: { ...binding, cwd: "/tmp/project-two" },
+      session: { ...session, sessionCwd: "/tmp/project" },
+    });
+    await runCommand(h.value);
+    assert.match(h.replies[0] ?? "", /目录：`\/tmp\/project-two`/);
+    assert.match(h.replies[0] ?? "", /会话所在目录：`\/tmp\/project`/);
+
+    // The same directory under another spelling is not a move.
+    const same = context({
+      command: { name: "status", args: "" },
+      session: { ...session, cwd: "/tmp/project/", sessionCwd: "/tmp/project" },
+    });
+    await runCommand(same.value);
+    assert.doesNotMatch(same.replies[0] ?? "", /会话所在目录/);
   });
 
   it("sets a topic-level model and rebuilds the session", async () => {

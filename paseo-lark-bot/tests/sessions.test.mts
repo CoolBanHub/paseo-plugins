@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createSessionRegistry,
+  sameDirectory,
   type SessionAgentHandle,
   type SessionAgentRefreshResult,
   type SessionPaseoApi,
@@ -1047,6 +1048,353 @@ describe("shared workspace", () => {
     assert.equal(h.created.length, 1);
     assert.equal(h.created[0].cwd, "/tmp/project");
     assert.equal(h.created[0].prompt, "第一条");
+  });
+});
+
+describe("binding directory changes", () => {
+  const moved: ChatBinding = { ...binding, cwd: "/tmp/project-two" };
+
+  it("rebuilds the topic session in the binding's new directory", async () => {
+    const h = makeHarness();
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    h.registry.handleTurnEnded("agent-1", completed("第一轮答复"));
+    await flush();
+
+    assert.equal(h.registry.needsRebuild("om_1", binding), false);
+    assert.equal(h.registry.needsRebuild("om_1", moved), true, "the rebuilt session needs the topic history again");
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", moved);
+    await flush();
+
+    assert.equal(h.created.length, 2, "the topic continues on a session in the new directory");
+    assert.equal(h.created[1].cwd, "/tmp/project-two");
+    assert.equal(h.created[1].prompt, "第二条");
+    assert.equal(h.runCalls.length, 0, "the old agent does not run the message");
+    assert.equal(h.registry.ownsAgent("agent-1"), false);
+    assert.equal(h.registry.agentIdForTopic("om_1"), "agent-2");
+    assert.equal(h.registry.needsRebuild("om_1", moved), false, "the next message continues this session");
+    assert.equal(h.notices.length, 1);
+    assert.equal(h.notices[0].messageId, "om_2");
+    assert.match(h.notices[0].text, /\/tmp\/project-two/);
+
+    // One rebuild per directory change: the session built there is reused.
+    h.registry.handleTurnEnded("agent-2", completed("第二轮答复"));
+    await flush();
+    h.registry.enqueue("om_1", "oc_group", "om_3", "第三条", moved);
+    await flush();
+    assert.equal(h.created.length, 2);
+    assert.deepEqual(h.runCalls, [{ agentId: "agent-2", text: "第三条" }]);
+    assert.equal(h.notices.length, 1);
+  });
+
+  it("keeps the session when the binding cwd is only spelled differently", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-cwd-"));
+    try {
+      const real = join(dir, "project");
+      mkdirSync(real);
+      symlinkSync(real, join(dir, "link"));
+      const h = makeHarness();
+      h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", { ...binding, cwd: real });
+      await flush();
+      h.registry.handleTurnEnded("agent-1", completed("第一轮答复"));
+      await flush();
+
+      const spellings = [real + "/", join(real, "..", "project"), join(dir, "link")];
+      for (const [index, cwd] of spellings.entries()) {
+        h.registry.enqueue("om_1", "oc_group", `om_respelled_${index}`, "换个写法", { ...binding, cwd });
+        await flush();
+        h.registry.handleTurnEnded("agent-1", completed("答复"));
+        await flush();
+      }
+      assert.equal(h.created.length, 1, "another spelling of the same directory keeps the session");
+      assert.deepEqual(
+        h.runCalls.map((call) => call.agentId),
+        ["agent-1", "agent-1", "agent-1"],
+      );
+      assert.deepEqual(h.notices, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("moves a busy session only after its running turn ends", async () => {
+    const h = makeHarness();
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    assert.equal(h.registry.needsRebuild("om_1", moved), true, "the queued message is assembled as a first one");
+
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", moved);
+    await flush();
+    assert.equal(h.created.length, 1, "the running turn keeps its agent");
+    assert.equal(h.registry.ownsAgent("agent-1"), true);
+
+    h.registry.handleTurnEnded("agent-1", completed("第一轮答复"));
+    await flush();
+    assert.equal(h.created.length, 2);
+    assert.equal(h.created[1].cwd, "/tmp/project-two");
+    assert.equal(h.created[1].prompt, "第二条");
+    // The "queued" notice, then the one about the moved session.
+    assert.deepEqual(
+      h.notices.map((notice) => notice.messageId),
+      ["om_2", "om_2"],
+    );
+  });
+
+  it("moves a guest session without announcing it", async () => {
+    const guest = {
+      openId: "ou_guest",
+      name: "张三",
+      scope: "只看本话题进度",
+      expiresAt: 1_700_003_600_000,
+      permission: "plan",
+    };
+    const h = makeHarness();
+    h.registry.enqueue("om_1::guest", "oc_group", "om_1", "进度如何？", binding, undefined, null, guest);
+    await flush();
+    h.registry.handleTurnEnded("agent-1", completed("答复"));
+    await flush();
+
+    h.registry.enqueue("om_1::guest", "oc_group", "om_2", "现在呢？", moved, undefined, null, guest);
+    await flush();
+    assert.equal(h.created.length, 2);
+    assert.equal(h.created[1].cwd, "/tmp/project-two");
+    assert.deepEqual(h.notices, []);
+  });
+
+  it("records the session directory in the topic store", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-sessions-"));
+    const storePath = join(dir, "topic-agents.json");
+    try {
+      const handle: SessionAgentHandle = {
+        id: "agent-1",
+        send: async () => {},
+        run: async () => ({ status: "idle", error: null, lastMessage: "ok" }),
+      };
+      const registry = createSessionRegistry({
+        paseo: {
+          agents: {
+            create: async () => handle,
+            ref: () => {
+              throw new Error("no ref");
+            },
+          },
+        },
+        getAiTitle: () => false,
+        topicStorePath: storePath,
+        topicStoreDebounceMs: 10,
+        callbacks: { onReply: () => {}, onNotice: () => {} },
+      });
+      registry.enqueue("om_1", "oc_group", "om_1", "第一条", { ...binding, cwd: "~/project" });
+      await flush();
+      registry.dispose();
+      const stored = JSON.parse(readFileSync(storePath, "utf8")).topics[0];
+      assert.equal(stored.cwd, join(homedir(), "project"), "the resolved directory is what gets stored");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("moves a restored session whose stored directory no longer matches the binding", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-sessions-"));
+    const storePath = join(dir, "topic-agents.json");
+    try {
+      writeFileSync(storePath, JSON.stringify({
+        version: 1,
+        topics: [{
+          topicKey: "om_1",
+          chatId: "oc_group",
+          agentId: "agent-old",
+          lastActivityAt: 0,
+          cwd: "/tmp/project",
+        }],
+      }));
+      const notices: string[] = [];
+      const runCalls: string[] = [];
+      const created: string[] = [];
+      const registry = createSessionRegistry({
+        paseo: {
+          agents: {
+            create: async (request) => {
+              created.push(request.cwd);
+              return {
+                id: "agent-new",
+                send: async () => {},
+                run: async () => ({ status: "idle", error: null, lastMessage: "ok" }),
+              };
+            },
+            ref: (id) => ({
+              id,
+              send: async () => {},
+              run: async (text: string) => {
+                runCalls.push(text);
+                return { status: "idle", error: null, lastMessage: "ok" };
+              },
+            }),
+          },
+        },
+        getAiTitle: () => false,
+        topicStorePath: storePath,
+        topicStoreDebounceMs: 10,
+        callbacks: { onReply: () => {}, onNotice: (_chatId, _messageId, text) => notices.push(text) },
+      });
+
+      // Same directory: the stored session is resumed as before.
+      registry.enqueue("om_1", "oc_group", "om_1", "第一问", binding);
+      await flush();
+      assert.deepEqual(runCalls, ["第一问"]);
+      assert.deepEqual(created, []);
+      registry.handleTurnEnded("agent-old", completed("答一"));
+      await flush();
+
+      // The binding moved meanwhile: the next message starts over there.
+      registry.enqueue("om_1", "oc_group", "om_2", "第二问", moved);
+      await flush();
+      assert.deepEqual(runCalls, ["第一问"]);
+      assert.deepEqual(created, ["/tmp/project-two"]);
+      assert.equal(notices.length, 1);
+      assert.match(notices[0], /从 `\/tmp\/project` 改为 `\/tmp\/project-two`/);
+      registry.dispose();
+      const stored = JSON.parse(readFileSync(storePath, "utf8")).topics[0];
+      assert.equal(stored.agentId, "agent-new");
+      assert.equal(stored.cwd, "/tmp/project-two");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("learns a stored session's directory from the agent when the mapping has none", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-sessions-"));
+    const storePath = join(dir, "topic-agents.json");
+    try {
+      // Written before the directory was recorded.
+      writeFileSync(storePath, JSON.stringify({
+        version: 1,
+        topics: [{ topicKey: "om_1", chatId: "oc_group", agentId: "agent-old", lastActivityAt: 0 }],
+      }));
+      const notices: string[] = [];
+      const created: string[] = [];
+      const registry = createSessionRegistry({
+        paseo: {
+          agents: {
+            create: async (request) => {
+              created.push(request.cwd);
+              return {
+                id: "agent-new",
+                send: async () => {},
+                run: async () => ({ status: "idle", error: null, lastMessage: "ok" }),
+              };
+            },
+            ref: (id) => ({
+              id,
+              send: async () => {},
+              run: async () => {
+                throw new Error("a session in another directory must not run the message");
+              },
+              refresh: async () => {
+                const snapshot = makeRefreshResult({ id });
+                return { ...snapshot, agent: { ...snapshot.agent, cwd: "/tmp/old-project" } };
+              },
+            }),
+          },
+        },
+        getAiTitle: () => false,
+        topicStorePath: storePath,
+        topicStoreDebounceMs: 10,
+        callbacks: { onReply: () => {}, onNotice: (_chatId, _messageId, text) => notices.push(text) },
+      });
+
+      registry.enqueue("om_1", "oc_group", "om_1", "第一问", binding);
+      await flush();
+      assert.deepEqual(created, ["/tmp/project"], "the session moves to the binding's directory");
+      assert.equal(notices.length, 1);
+      assert.match(notices[0], /\/tmp\/old-project/);
+      registry.dispose();
+      const stored = JSON.parse(readFileSync(storePath, "utf8")).topics[0];
+      assert.equal(stored.agentId, "agent-new");
+      assert.equal(stored.cwd, "/tmp/project");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a stored session whose directory cannot be learned", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-sessions-"));
+    const storePath = join(dir, "topic-agents.json");
+    try {
+      const legacy = () =>
+        writeFileSync(storePath, JSON.stringify({
+          version: 1,
+          topics: [{ topicKey: "om_1", chatId: "oc_group", agentId: "agent-old", lastActivityAt: 0 }],
+        }));
+      const makeRegistry = (refresh?: SessionAgentHandle["refresh"]) =>
+        createSessionRegistry({
+          paseo: {
+            agents: {
+              create: async () => {
+                throw new Error("an unknown directory is not a move");
+              },
+              ref: (id) => ({
+                id,
+                send: async () => {},
+                run: async () => ({ status: "idle", error: null, lastMessage: "ok" }),
+                ...(refresh ? { refresh } : {}),
+              }),
+            },
+          },
+          getAiTitle: () => false,
+          topicStorePath: storePath,
+          topicStoreDebounceMs: 10,
+          callbacks: { onReply: () => {}, onNotice: () => {} },
+        });
+
+      // An older host offers no refresh(): the directory stays unknown.
+      legacy();
+      const older = makeRegistry();
+      older.enqueue("om_1", "oc_group", "om_1", "第一问", moved);
+      await flush();
+      assert.equal(older.ownsAgent("agent-old"), true);
+      assert.equal(older.agentIdForTopic("om_1"), "agent-old");
+      assert.equal(older.needsRebuild("om_1", moved), false);
+      older.dispose();
+
+      // A failed probe (offline, say) must not read as a move either.
+      legacy();
+      const offline = makeRegistry(async () => {
+        throw new Error("daemon unreachable");
+      });
+      offline.enqueue("om_1", "oc_group", "om_1", "第一问", moved);
+      await flush();
+      assert.equal(offline.agentIdForTopic("om_1"), "agent-old");
+      assert.equal(offline.needsRebuild("om_1", moved), false);
+      offline.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("sameDirectory", () => {
+  it("matches the spellings of one directory and tells others apart", () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-cwd-"));
+    try {
+      const real = join(dir, "project");
+      mkdirSync(real);
+      symlinkSync(real, join(dir, "link"));
+      assert.equal(sameDirectory(real, real), true);
+      assert.equal(sameDirectory(real, real + "/"), true);
+      assert.equal(sameDirectory(real, join(real, "..", "project")), true);
+      assert.equal(sameDirectory(real, join(dir, "link")), true, "a symlink to the directory");
+      assert.equal(sameDirectory(join(dir, "link"), real), true);
+      assert.equal(sameDirectory("/", "//"), true);
+      assert.equal(sameDirectory(real, dir), false, "the parent is another directory");
+      assert.equal(sameDirectory(real, join(dir, "other")), false);
+      // Paths that do not exist can only match by spelling.
+      assert.equal(sameDirectory("/tmp/missing-a", "/tmp/missing-a"), true);
+      assert.equal(sameDirectory("/tmp/missing-a", "/tmp/missing-a/"), true);
+      assert.equal(sameDirectory("/tmp/missing-a", "/tmp/missing-b"), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

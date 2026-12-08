@@ -1816,6 +1816,7 @@ export function createDispatcher(options: DispatcherOptions) {
         permission: overrides.permission ?? binding.permission,
         thinking: overrides.thinkingOptionId ?? binding.thinkingOptionId,
         cwd: resolveCwd(overrides.cwd ?? binding.cwd),
+        sessionCwd: info.cwd,
         remaining: limiter.remaining(`${event.chat_id}:${event.sender_id}`),
       },
       providers,
@@ -2244,7 +2245,7 @@ export function createDispatcher(options: DispatcherOptions) {
       // only ask for text when there is truly nothing to work on.
       let instruction = decision.prompt;
       if (!instruction) {
-        const probe = await withThreadContext(cliPath, event, "");
+        const probe = await withThreadContext(cliPath, event, "", undefined, decision.binding);
         if (!probe.hasContext && images.length === 0 && files.length === 0) {
           await send(
             cliPath,
@@ -2280,6 +2281,7 @@ export function createDispatcher(options: DispatcherOptions) {
         event,
         instruction,
         sessionKey,
+        decision.binding,
       );
       const attachmentsNote = describeAttachments(images, files);
       // Memory is a control-plane instruction from an allowlisted member; it
@@ -2356,6 +2358,7 @@ export function createDispatcher(options: DispatcherOptions) {
     event: LarkMessageEvent,
     prompt: string,
     sessionKey = topicKeyFor(event),
+    binding?: ChatBinding,
   ): Promise<{
     text: string;
     hasContext: boolean;
@@ -2385,9 +2388,12 @@ export function createDispatcher(options: DispatcherOptions) {
     // A fresh/rebuilt agent has no prior turns in its own context, so treat
     // this as the first message and include the topic root/history again.
     // The trigger cursor is per session, so a guest session never advances
-    // the owner session's incremental context.
-    if (sessions.needsRebuild(sessionKey)) lastTriggerMessage.delete(sessionKey);
-    const previousTrigger = lastTriggerMessage.get(sessionKey);
+    // the owner session's incremental context. The cursor itself stays: a
+    // turn may still be running on the session about to be rebuilt, and
+    // enqueue() moves the cursor once this message is queued.
+    const previousTrigger = sessions.needsRebuild(sessionKey, binding)
+      ? undefined
+      : lastTriggerMessage.get(sessionKey);
     const previousIndex = previousTrigger
       ? history.findIndex((entry) => entry.messageId === previousTrigger)
       : -1;

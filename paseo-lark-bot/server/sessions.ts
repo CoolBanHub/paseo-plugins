@@ -1,6 +1,6 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   DSH_DEFAULT_PERMISSION,
@@ -20,6 +20,27 @@ export function resolveCwd(cwd: string): string {
   if (trimmed === "~") return homedir();
   if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) return join(homedir(), trimmed.slice(2));
   return trimmed;
+}
+
+/**
+ * True when two spellings denote the same directory. A binding's cwd is typed
+ * by the user (trailing slash, a symlinked parent, another letter case on a
+ * case-insensitive disk) while the daemon reports the directory the agent was
+ * created in, so the resolved spelling is compared first and the filesystem's
+ * own identity (device + inode) settles the rest. A path that does not exist
+ * can only match by spelling.
+ */
+export function sameDirectory(left: string, right: string): boolean {
+  const a = resolve(left);
+  const b = resolve(right);
+  if (a === b) return true;
+  try {
+    const first = statSync(a);
+    const second = statSync(b);
+    return first.ino !== 0 && first.dev === second.dev && first.ino === second.ino;
+  } catch {
+    return false;
+  }
 }
 
 /** Accept only known string keys from persisted/command-supplied overrides. */
@@ -313,6 +334,8 @@ export interface SessionAgentHandle {
   readonly id: string;
   /** Owning workspace, when the host reports it on creation/refetch. */
   readonly workspaceId?: string | null;
+  /** Directory the agent runs in, once the host has delivered a snapshot. */
+  readonly cwd?: string | null;
   send(text: string): Promise<void>;
   run(text: string, options?: { timeoutMs?: number; images?: SessionImage[] }): Promise<SessionRunResult>;
   /**
@@ -528,6 +551,11 @@ interface TopicState {
    * instead of creating a standalone workspace per one-shot turn.
    */
   workspace: SessionWorkspaceHandle | null;
+  /**
+   * Directory the current agent was created for. Null when it is unknown: a
+   * mapping stored before this was recorded whose agent could not be asked.
+   */
+  cwd: string | null;
   /** FIFO of trigger message ids awaiting a thread reply. */
   pendingTargets: string[];
   queue: QueueItem[];
@@ -617,6 +645,8 @@ interface StoredTopic {
   lastSeenMessageId?: string | null;
   /** Chat-command overrides, persisted with the mapping. */
   overrides?: TopicOverrides;
+  /** Directory the agent was created for, so a later binding change is noticed. */
+  cwd?: string;
   /** Set while a turn is in flight; recovered on the next plugin startup. */
   pendingTurn?: StoredPendingTurn;
 }
@@ -635,6 +665,15 @@ function parsePendingTurn(value: unknown): StoredPendingTurn | null {
 function snapshotStatus(value: SessionAgentRefreshResult | null | undefined): string | null {
   const status = value?.agent?.status;
   return typeof status === "string" && status ? status : null;
+}
+
+/** The directory an agent runs in, as its latest snapshot reports it. */
+function agentDirectory(
+  handle: SessionAgentHandle,
+  snapshot: SessionAgentRefreshResult | null | undefined,
+): string | null {
+  const reported = snapshot?.agent?.cwd ?? handle.cwd;
+  return typeof reported === "string" && reported.trim() ? reported.trim() : null;
 }
 
 function snapshotTimestamp(value: SessionAgentRefreshResult | null | undefined): number | null {
@@ -950,6 +989,7 @@ export function createSessionRegistry(options: {
       agentId: null,
       handle: null,
       workspace: null,
+      cwd: null,
       pendingTargets: [],
       queue: [],
       busy: false,
@@ -1010,6 +1050,7 @@ export function createSessionRegistry(options: {
               ? record.lastSeenMessageId
               : null;
           state.overrides = sanitizeOverrides(record.overrides);
+          state.cwd = typeof record.cwd === "string" && record.cwd.trim() ? record.cwd : null;
           const pendingTurn = parsePendingTurn(record.pendingTurn);
           if (pendingTurn) {
             // Restore the turn as busy immediately so a completion that races
@@ -1047,6 +1088,7 @@ export function createSessionRegistry(options: {
           lastActivityAt: state.lastActivityAt,
           lastSeenMessageId: state.lastSeenMessageId,
           ...(Object.keys(state.overrides).length > 0 ? { overrides: state.overrides } : {}),
+          ...(state.cwd ? { cwd: state.cwd } : {}),
           ...(state.pendingTurn ? { pendingTurn: state.pendingTurn } : {}),
         });
       }
@@ -1451,6 +1493,7 @@ export function createSessionRegistry(options: {
     state.agentId = null;
     state.handle = null;
     state.workspace = null;
+    state.cwd = null;
     // The old turn is abandoned: its pending targets must not be consumed by
     // the next turn. Keep the queue itself so newly arrived messages survive.
     state.pendingTargets = [];
@@ -1693,6 +1736,7 @@ export function createSessionRegistry(options: {
       state.agentId = null;
       state.handle = null;
       state.workspace = null;
+      state.cwd = null;
       // The new agent gets a fresh retry budget.
       state.turnRetries = 0;
       state.queue.unshift(item);
@@ -1863,6 +1907,8 @@ export function createSessionRegistry(options: {
     item: QueueItem,
   ): Promise<{ handle: SessionAgentHandle; created: boolean }> {
     const state = stateFor(topicKey, "");
+    const effective = effectiveBinding(item.binding, state.overrides);
+    const cwd = resolveCwd(effective.cwd);
     // A mapping restored from the topic store after a daemon restart has no
     // live handle yet: re-attach by id. ref() itself is lazy (it does not
     // validate), so when the handle supports refresh(), confirm the agent is
@@ -1880,9 +1926,11 @@ export function createSessionRegistry(options: {
         );
       }
       let alive = restored !== null;
+      let snapshot: SessionAgentRefreshResult | null | undefined;
       if (restored?.refresh) {
         try {
-          alive = (await restored.refresh()) !== null;
+          snapshot = await restored.refresh();
+          alive = snapshot !== null;
         } catch (error) {
           // A transient refetch failure must not discard a live mapping; let
           // run() decide and recover there if the agent is really gone.
@@ -1895,14 +1943,22 @@ export function createSessionRegistry(options: {
       if (alive && restored) {
         state.handle = restored;
         state.workspace = workspaceFromAgent(restored);
+        // A mapping stored before the directory was recorded carries none:
+        // learn it from the agent so a later binding change is still noticed.
+        if (!state.cwd) {
+          state.cwd = agentDirectory(restored, snapshot);
+          if (state.cwd) scheduleTopicStoreSave();
+        }
       } else {
         options.callbacks.log?.(`topic ${topicKey} stored agent ${storedId} no longer exists; creating a new session`);
         agentToTopic.delete(storedId);
         state.agentId = null;
         state.handle = null;
         state.workspace = null;
+        state.cwd = null;
       }
     }
+    if (state.handle && state.cwd && !sameDirectory(state.cwd, cwd)) moveSession(topicKey, item, state, cwd);
     if (state.handle) {
       attachTimeline(topicKey, state, state.handle);
       return { handle: state.handle, created: false };
@@ -1912,9 +1968,7 @@ export function createSessionRegistry(options: {
       detachTimeline(state);
       agentToTopic.delete(state.agentId);
     }
-    const effective = effectiveBinding(item.binding, state.overrides);
     const provider = await resolveProvider(effective.provider, effective.model);
-    const cwd = resolveCwd(effective.cwd);
     // Topic agents share one "飞书任务" workspace when the daemon supports
     // it (or one workspace per binding when configured); the agent cwd then
     // comes from the workspace directory. Without the workspaces slice (older
@@ -1965,9 +2019,41 @@ export function createSessionRegistry(options: {
     state.agentId = handle.id;
     state.handle = handle;
     state.workspace = workspace;
+    state.cwd = cwd;
     attachTimeline(topicKey, state, handle);
     scheduleTopicStoreSave();
     return { handle, created: true };
+  }
+
+  /**
+   * The binding's directory changed since this topic's session was created.
+   * An agent cannot change directory, so the topic continues on a new session
+   * there, the way /new does; the old agent and its history stay in Paseo.
+   * Runs in the middle of a drain, so the turn being started keeps its queue
+   * item and busy state, unlike resetTopic().
+   */
+  function moveSession(topicKey: string, item: QueueItem, state: TopicState, cwd: string): void {
+    const previous = state.cwd ?? "";
+    options.callbacks.log?.(
+      `topic ${topicKey} session directory ${previous} no longer matches the binding cwd ${cwd}; rebuilding the session there`,
+    );
+    // A guest session is not the owner's to explain: it moves silently.
+    if (!item.guest) {
+      options.callbacks.onNotice(
+        state.chatId,
+        item.messageId,
+        `本会话绑定的工作目录已从 \`${previous}\` 改为 \`${cwd}\`，已在新目录重建会话：之前轮次的上下文不再延续，聊天记录仍会带上。`,
+      );
+    }
+    detachTimeline(state);
+    if (state.agentId) agentToTopic.delete(state.agentId);
+    state.agentId = null;
+    state.handle = null;
+    state.workspace = null;
+    state.cwd = null;
+    state.lastRunText = null;
+    // The new session gets a fresh retry budget.
+    state.turnRetries = 0;
   }
 
   /**
@@ -2215,9 +2301,18 @@ export function createSessionRegistry(options: {
     return best?.key ?? null;
   }
 
-  /** True when no live handle is attached; include the full topic history. */
-  function needsRebuild(topicKey: string): boolean {
-    return !topics.get(topicKey)?.handle;
+  /**
+   * True when the next turn starts a session with no prior turns of its own,
+   * so the prompt must carry the full topic history: no live handle is
+   * attached, or the live session is about to be rebuilt because the binding
+   * now points at another directory.
+   */
+  function needsRebuild(topicKey: string, binding?: ChatBinding): boolean {
+    const state = topics.get(topicKey);
+    if (!state?.handle) return true;
+    if (!binding || !state.cwd) return false;
+    const cwd = resolveCwd(effectiveBinding(binding, state.overrides).cwd);
+    return !sameDirectory(state.cwd, cwd);
   }
 
   function overridesFor(topicKey: string): TopicOverrides {
@@ -2240,6 +2335,8 @@ export function createSessionRegistry(options: {
     busy: boolean;
     queued: number;
     overrides: TopicOverrides;
+    /** Directory the topic's agent runs in, when known. */
+    cwd: string | null;
   } {
     const state = topics.get(topicKey) ?? stateFor(topicKey, chatId);
     return {
@@ -2247,6 +2344,7 @@ export function createSessionRegistry(options: {
       busy: state.busy,
       queued: state.queue.length,
       overrides: { ...state.overrides },
+      cwd: state.cwd,
     };
   }
 
