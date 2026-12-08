@@ -12,3 +12,6 @@
 - New git read paths: add the parsing as an exported pure-ish function in
   `server/git-ops.ts` plus a fixture-repo test before wiring an RPC contract
   in `shared/contracts.ts` and a handler in `index.server.ts`.
+- Tests load `server/git-ops.ts` straight into Node, so the modules it
+  imports need the explicit `.ts` extension (`./repo-discovery.ts`); only
+  the bundled entry points may import without one.

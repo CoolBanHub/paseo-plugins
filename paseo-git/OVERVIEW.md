@@ -66,23 +66,40 @@ merge/rebase/cherry-pick banners.
 
 ### 通用
 
+- **多仓库目录** — 工作区目录本身不是 Git 仓库时，发现其中的子仓库：扫描
+  两层（`<工作区>/a/.git`、`<工作区>/a/b/.git`），跳过隐藏目录与
+  `node_modules`，命中仓库后不再深入，候选逐个经 git 确认（残留的 `.git`
+  目录、失去主仓库的 worktree 不会被列出）。默认显示第一个，点分支窗格
+  顶部的仓库名切换（窄布局下在顶栏），列表可搜索；日志、分支、改动、
+  贮藏都针对所选仓库，切换时重置针对上一个仓库的分支 / 作者 / 路径
+  筛选与提交信息草稿。手动刷新会重新扫描，新克隆或已删除的仓库随之
+  增减；所选仓库在应用运行期间被记住。
 - **网络代理** — 设置页（Paseo 设置 > Git 代理）填写代理地址，
   拉取/推送时注入 `HTTP(S)_PROXY`/`ALL_PROXY`；`git@` SSH 远端可选经
   `nc` 走代理。
-- 非 Git 工作区显示友好空态；git 报错以 toast 展示原文。
+- 非 Git 工作区显示友好空态（子目录中也没发现仓库时会注明）；git 报错
+  以 toast 展示原文。
 
 ## How it works
 
 - Client: a workspace panel (`addWorkspacePanel`, workspace + explorer
   locations) with a top tab bar (日志/改动). It resolves the workspace
-  `directory` via `useWorkspace` and calls the daemon over typed zod RPC
-  contracts (`shared/contracts.ts`).
+  `directory` via `useWorkspace`, asks the daemon what that folder holds
+  (`git.repos`), and calls the daemon over typed zod RPC contracts
+  (`shared/contracts.ts`). A workspace inside a repository is used as it
+  is; a folder that only holds repositories offers them, and the panel
+  targets the selected one — the rule that picks the path is
+  `client/repos.ts` (pure, tested). Responses for a repository the panel
+  has since left are dropped.
 - Server: handlers run `git` through the SDK's `execCommand`
   (`server/git-runner.ts`) with `LC_ALL=C`, `GIT_OPTIONAL_LOCKS=0`,
   `GIT_EDITOR=true`, and `GIT_SEQUENCE_EDITOR=true`;
   every invocation also carries `-c core.quotepath=false` so non-ASCII
   paths print verbatim. Parsing lives in `server/git-ops.ts` with runner
-  injection so tests exercise the real git binary. Working-tree changes
+  injection so tests exercise the real git binary. Repositories nested in
+  a plain-folder workspace are found by a `.git` probe two levels deep
+  (`server/repo-discovery.ts`) and confirmed by git in `gitRepos`.
+  Working-tree changes
   parse `status --porcelain=v1 -z -uall` (double-status files become two
   rows); the sequence state (merge/rebase/cherry-pick/revert) reads `.git`
   bookkeeping files (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
@@ -119,6 +136,9 @@ merge/rebase/cherry-pick banners.
   （`--force-with-lease` 已在服务端支持，UI 暂未暴露）。
 - 标签仅管理本地引用；没有远端标签的 push/delete。
 - Cherry-pick 一次一个提交（菜单逐个触发）。
+- 多仓库目录一次只展示一个仓库：没有跨仓库的改动汇总，切换列表里也
+  不显示各仓库的分支与改动数；只扫两层、最多列出 50 个；工作区目录
+  自身是仓库时不扫描其中嵌套的仓库。
 
 ## Development
 
@@ -130,7 +150,9 @@ rename -z order), stage/unstage round-trips, checked-files commit via
 `commit --only`, stash push/list/apply/drop (incl. pathspec), merge/rebase/
 cherry-pick conflict flows with continue/abort, reset/revert/rollback,
 diff modes with truncation, author/committer identity parsing with
-same-name grouping, and the graph lane + IDEA segment models).
+same-name grouping, the graph lane + IDEA segment models, repository
+discovery under a folder of repositories, and the workspace-to-repository
+path rule).
 After editing, `paseo plugin reload git-manager` picks up server changes.
 
 ## 参数校验（2026-11 加固）

@@ -11,6 +11,20 @@ export interface RawError {
 
 export type GitRun = (args: readonly string[], cwd: string, timeoutMs?: number) => Promise<string>;
 
+export interface RepoCandidate {
+  /** Working-tree folder of the repository. */
+  path: string;
+  /** Path below the workspace folder, "/"-separated. */
+  name: string;
+}
+
+export interface ReposResult extends RawError {
+  /** Repositories nested in the workspace folder; empty when the workspace itself sits inside a repository. */
+  repos: RepoCandidate[];
+  /** More repositories exist than are listed. */
+  truncated: boolean;
+}
+
 export interface StatusResult extends RawError {
   root: string | null;
   currentBranch: string | null;

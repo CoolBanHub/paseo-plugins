@@ -19,6 +19,7 @@ import {
   gitPush,
   gitRecentMessages,
   gitRebase,
+  gitRepos,
   gitReset,
   gitRevert,
   gitRollbackFile,
@@ -63,6 +64,7 @@ import {
   gitPushRpc,
   gitRecentMessagesRpc,
   gitRebaseRpc,
+  gitReposRpc,
   gitResetRpc,
   gitRevertRpc,
   gitRollbackFileRpc,
@@ -99,6 +101,7 @@ export default function contribute(server: PluginServerContext) {
 
   const run: GitRun = (args, cwd, timeoutMs) => runGit(args, cwd, timeoutMs, proxyEnv);
 
+  server.handle(gitReposRpc, ({ workspacePath }) => gitRepos(run, workspacePath));
   server.handle(gitStatusRpc, ({ repoPath }) => gitStatus(run, repoPath));
   server.handle(gitBranchesRpc, ({ repoPath }) => gitBranches(run, repoPath));
   server.handle(gitLogRpc, ({ repoPath, ref, limit, skip, path }) =>

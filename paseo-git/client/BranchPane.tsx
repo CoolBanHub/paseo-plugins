@@ -50,6 +50,7 @@ export function BranchPane({
   onPruneWorktrees,
   actions,
   onOpenChanges,
+  repoPicker,
 }: {
   theme: PanelTheme;
   directory: string;
@@ -75,6 +76,8 @@ export function BranchPane({
   actions: BranchActions;
   /** Open the working-tree tab from the change-count chip. */
   onOpenChanges: () => void;
+  /** Replaces the header's repository title when the workspace offers several repositories. */
+  repoPicker?: ReactNode;
 }) {
   const [filter, setFilter] = useState("");
   const [localsExpanded, setLocalsExpanded] = useState(true);
@@ -164,13 +167,17 @@ export function BranchPane({
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 6, gap: 6 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Icon name="Folder" size={13} color={theme.colors.foregroundMuted} />
-          <Text
-            numberOfLines={1}
-            style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}
-          >
-            {basename(status?.root ?? directory)}
-          </Text>
+          {repoPicker ?? (
+            <>
+              <Icon name="Folder" size={13} color={theme.colors.foregroundMuted} />
+              <Text
+                numberOfLines={1}
+                style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}
+              >
+                {basename(status?.root ?? directory)}
+              </Text>
+            </>
+          )}
           <View style={{ flexDirection: "row", marginLeft: "auto", gap: 2 }}>
             {busy === "fetch" ? (
               <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />

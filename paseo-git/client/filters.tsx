@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Dimensions, Text, View } from "react-native";
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
 import { useRpc } from "@getpaseo/plugin/client";
@@ -94,7 +94,7 @@ function ClearButton({ theme, label, onPress }: { theme: PanelTheme; label: stri
   );
 }
 
-function OptionRow({
+export function OptionRow({
   theme,
   icon,
   label,
@@ -726,6 +726,7 @@ export function PathDropdown({
   const [loading, setLoading] = useState(false);
   const [manual, setManual] = useState("");
   const pathsRpc = useRpc(gitPathsRpc);
+  const repoRef = useRef<string | null>(null);
 
   const load = useCallback(
     async (target: string) => {
@@ -733,9 +734,12 @@ export function PathDropdown({
       setLoading(true);
       try {
         const next = await pathsRpc({ repoPath, dir: target });
+        // The panel may have moved to another repository while git was running.
+        if (repoRef.current !== repoPath) return;
         setResult(next);
         if (next.ok) setDir(next.dir);
       } catch {
+        if (repoRef.current !== repoPath) return;
         setResult({ ok: false, error: "读取目录失败", dir: target, dirs: [], files: [] });
       } finally {
         setLoading(false);
@@ -743,6 +747,13 @@ export function PathDropdown({
     },
     [pathsRpc, repoPath],
   );
+
+  // Another repository: the browser must show its tree, starting at the root.
+  useEffect(() => {
+    repoRef.current = repoPath;
+    setResult(null);
+    setDir("");
+  }, [repoPath]);
 
   useEffect(() => {
     if (open && result === null) {

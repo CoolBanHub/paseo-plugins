@@ -12,6 +12,8 @@ import { BranchPane, type BranchActions } from "./BranchPane";
 import { CommitList, type CommitActions } from "./CommitList";
 import { CommitDetails } from "./CommitDetails";
 import { CommitPanel } from "./CommitPanel";
+import { RepoPicker } from "./RepoPicker";
+import { resolveRepoPath, type RepoDiscovery } from "./repos";
 import { BranchCreateDialog, ConfirmDialog, TagCreateDialog } from "./dialogs";
 import { isDateKey, localDateKey } from "./format";
 import {
@@ -36,6 +38,7 @@ import {
   gitPullRpc,
   gitPushRpc,
   gitRebaseRpc,
+  gitReposRpc,
   gitResetRpc,
   gitRevertRpc,
   gitSequenceActionRpc,
@@ -69,10 +72,13 @@ const NARROW_WIDTH = 640;
 const MEDIUM_WIDTH = 860;
 /** Below this the working-tree tab stacks files above the message area. */
 const STACK_WIDTH = 760;
+/** Repository picked per workspace folder, so reopening the panel returns to it. */
+const pickedRepo = new Map<string, string>();
 
 export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelProps) {
   const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
   const toast = useToast();
+  const reposRpc = useRpc(gitReposRpc);
   const statusRpc = useRpc(gitStatusRpc);
   const branchesRpc = useRpc(gitBranchesRpc);
   const logRpc = useRpc(gitLogRpc);
@@ -110,6 +116,10 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
   const [worktrees, setWorktrees] = useState<WorktreesResult | null>(null);
   const [log, setLog] = useState<LogResult | null>(null);
   const [sequence, setSequence] = useState<SequenceState | null>(null);
+  /** What the workspace folder holds; null until the daemon answers. */
+  const [repos, setRepos] = useState<RepoDiscovery>(null);
+  /** Repository the user picked from the workspace folder, when they picked one. */
+  const [picked, setPicked] = useState<string | null>(null);
   const [scope, setScope] = useState<string>("ALL");
   const [search, setSearch] = useState("");
   const [authorFilter, setAuthorFilter] = useState<string>("");
@@ -130,10 +140,51 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
   const [tagFromCommit, setTagFromCommit] = useState<string | null>(null);
   const repoPathRef = useRef<string | null>(null);
 
+  /** Ask the daemon what the workspace folder holds: the repository it sits in, or the ones nested in it. */
+  const discover = useCallback(async (): Promise<RepoDiscovery> => {
+    if (!directory) return "failed";
+    try {
+      return await reposRpc({ workspacePath: directory });
+    } catch {
+      // e.g. a daemon still running the previous build: the panel then sticks to the workspace folder.
+      return "failed";
+    }
+  }, [directory, reposRpc]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setRepos(null);
+    setPicked(directory ? (pickedRepo.get(directory) ?? null) : null);
+    void discover().then((result) => {
+      if (!cancelled) setRepos(result);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [directory, discover]);
+
+  /** Repositories nested in a plain-folder workspace; none for the classic one-repository workspace. */
+  const nestedRepos = useMemo(() => (repos && repos !== "failed" && repos.ok ? repos.repos : []), [repos]);
+  const reposTruncated = repos && repos !== "failed" && repos.ok ? repos.truncated : false;
+  /** The path every RPC targets: the workspace folder, or one of the repositories it holds. */
+  const repoPath = useMemo(() => resolveRepoPath(directory, repos, picked), [directory, repos, picked]);
+
+  /** Remember the pick for this workspace folder; the effect below swaps the repository. */
+  const switchRepo = useCallback(
+    (path: string) => {
+      if (!directory || path === repoPathRef.current) return;
+      pickedRepo.set(directory, path);
+      setPicked(path);
+    },
+    [directory],
+  );
+
   const refresh = useCallback(
     async (options: { quiet?: boolean } = {}) => {
       const repoPath = repoPathRef.current;
       if (!repoPath) return;
+      // The panel may have moved to another repository while git was running.
+      const moved = () => repoPathRef.current !== repoPath;
       if (!options.quiet) setBusy("refresh");
       try {
         const [nextStatus, nextBranches, nextTags, nextWorktrees, nextSequence] = await Promise.all([
@@ -143,6 +194,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
           worktreesRpc({ repoPath }),
           sequenceStateRpc({ repoPath }),
         ]);
+        if (moved()) return;
         setStatus(nextStatus);
         setBranches(nextBranches);
         setTags(nextTags);
@@ -150,6 +202,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
         setSequence(nextSequence.ok ? nextSequence : null);
         if (nextStatus.ok) {
           const nextLog = await logRpc({ repoPath, ref: scope, limit: PAGE_SIZE, skip: 0, path: pathFilter });
+          if (moved()) return;
           setLog(nextLog);
           setCommitRefreshKey((key) => key + 1);
         }
@@ -162,40 +215,69 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
           }
         }
       } catch (err) {
-        if (!options.quiet) {
+        if (!options.quiet && !moved()) {
           toast.error(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (!options.quiet) setBusy(null);
+        if (!options.quiet && !moved()) setBusy(null);
       }
     },
     [branchesRpc, logRpc, pathFilter, scope, sequenceStateRpc, statusRpc, tagsRpc, toast, worktreesRpc],
   );
 
+  /** A manual refresh also re-reads the workspace folder, so repositories cloned in or removed since show up. */
+  const reload = useCallback(async () => {
+    const next = await discover();
+    // A failed re-read must not undo what the panel already knows.
+    if (next && next !== "failed" && next.ok) setRepos(next);
+    void refresh();
+  }, [discover, refresh]);
+
   useEffect(() => {
-    repoPathRef.current = directory ?? null;
-    if (directory) {
-      void refresh();
-    } else {
+    const previous = repoPathRef.current;
+    repoPathRef.current = repoPath;
+    const clear = () => {
       setStatus(null);
       setBranches(null);
       setTags(null);
       setWorktrees(null);
       setLog(null);
       setSequence(null);
+    };
+    if (repoPath) {
+      if (previous && previous !== repoPath) {
+        // Another repository: what was shown, and the filters naming its branches and paths, belong to the previous one.
+        clear();
+        setSelectedHash(null);
+        setDetail(null);
+        setScope("ALL");
+        setAuthorFilter("");
+        setPathFilter("");
+      }
+      void refresh();
+    } else {
+      clear();
     }
     // scope intentionally excluded: changing scope reloads below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [directory]);
+  }, [repoPath]);
 
   useEffect(() => {
     const repoPath = repoPathRef.current;
     if (!repoPath || status?.ok !== true) return;
+    // The panel may have moved to another repository while git was running.
+    const moved = () => repoPathRef.current !== repoPath;
     setBusy("refresh");
     logRpc({ repoPath, ref: scope, limit: PAGE_SIZE, skip: 0, path: pathFilter })
-      .then(setLog)
-      .catch((err: unknown) => toast.error(err instanceof Error ? err.message : String(err)))
-      .finally(() => setBusy(null));
+      .then((next) => {
+        if (!moved()) setLog(next);
+      })
+      .catch((err: unknown) => {
+        if (!moved()) toast.error(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!moved()) setBusy(null);
+      });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scope, pathFilter]);
 
@@ -437,6 +519,8 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
         skip: log.commits.length,
         path: pathFilter,
       });
+      // The panel may have moved to another repository while git was running.
+      if (repoPathRef.current !== repoPath) return;
       if (next.ok) {
         setLog({ ...next, commits: [...log.commits, ...next.commits] });
       } else if (next.error) {
@@ -564,10 +648,25 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
     panelWidth === 0 || panelWidth >= MEDIUM_WIDTH ? "full" : panelWidth >= NARROW_WIDTH ? "medium" : "narrow";
   const branchesInModal = layout.compact || narrow;
 
+  /** Narrow layouts keep the switcher in the tab bar; while a sequence banner fills that row it moves into the branch pane's header. */
+  const pickerInTabBar = branchesInModal && !sequenceActive;
+  const repoPicker = nestedRepos.length > 0 && repoPath ? (
+    <RepoPicker
+      theme={theme}
+      repos={nestedRepos}
+      truncated={reposTruncated}
+      value={repoPath}
+      onChange={switchRepo}
+      pill={pickerInTabBar}
+    />
+  ) : null;
+  /** The daemon looked for nested repositories and found none, which the empty state can say. */
+  const nothingNested = repos !== null && repos !== "failed" && repos.ok && repos.repos.length === 0;
+
   const branchPane = directory ? (
     <BranchPane
       theme={theme}
-      directory={directory}
+      directory={repoPath ?? directory}
       status={status}
       branches={branches}
       tags={tags}
@@ -581,7 +680,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
       onFetch={onFetch}
       onPull={onPull}
       onPush={onPush}
-      onRefresh={() => void refresh()}
+      onRefresh={() => void reload()}
       onCreateBranch={onCreateBranch}
       onDeleteBranch={onDeleteBranch}
       onCreateTag={onCreateTag}
@@ -591,6 +690,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
       onPruneWorktrees={onPruneWorktrees}
       actions={branchActions}
       onOpenChanges={() => setMainTab("changes")}
+      repoPicker={pickerInTabBar ? null : repoPicker}
     />
   ) : null;
 
@@ -627,6 +727,9 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
         {sequenceActive ? (
           <SequenceBanner theme={theme} sequence={sequenceActive} busy={busy !== null} onAction={onSequenceAction} />
         ) : null}
+        {pickerInTabBar && repoPicker ? (
+          <View style={{ marginLeft: "auto", flexShrink: 0 }}>{repoPicker}</View>
+        ) : null}
         <View style={{ marginLeft: "auto", minWidth: 20, alignItems: "center", paddingRight: 4 }}>
           {busy !== null && !sequenceActive ? (
             <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
@@ -647,11 +750,11 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
 
         <View style={{ flex: 1, flexDirection: "column", minWidth: 0 }}>
           {notARepo ? (
-            <EmptyState theme={theme} directory={directory ?? ""} />
+            <EmptyState theme={theme} directory={directory ?? ""} nothingNested={nothingNested} />
           ) : mainTab === "changes" ? (
             <CommitPanel
               theme={theme}
-              repoPath={directory}
+              repoPath={repoPath}
               compact={layout.compact || (panelWidth > 0 && panelWidth < STACK_WIDTH)}
               refreshKey={commitRefreshKey}
               sequenceKind={sequenceActive?.kind ?? "none"}
@@ -726,7 +829,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
 
                   <DateRangeDropdown theme={theme} from={dateFrom} to={dateTo} onFrom={setDateFrom} onTo={setDateTo} />
 
-                  <PathDropdown theme={theme} repoPath={directory} value={pathFilter} onChange={setPathFilter} />
+                  <PathDropdown theme={theme} repoPath={repoPath} value={pathFilter} onChange={setPathFilter} />
 
                   <View
                     style={{
@@ -792,7 +895,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
                     detail={detail}
                     loading={detailLoading}
                     onClose={() => setSelectedHash(null)}
-                    repoPath={directory}
+                    repoPath={repoPath}
                     heightPct={detailPct}
                     panelHeight={panelHeight}
                     onHeightPct={setDetailPct}
@@ -1028,7 +1131,7 @@ function BannerButton({
   );
 }
 
-function EmptyState({ theme, directory }: { theme: PanelTheme; directory: string }) {
+function EmptyState({ theme, directory, nothingNested }: { theme: PanelTheme; directory: string; nothingNested: boolean }) {
   return (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 8 }}>
       <Icon name="Folder" size={22} color={theme.colors.foregroundMuted} />
@@ -1038,6 +1141,11 @@ function EmptyState({ theme, directory }: { theme: PanelTheme; directory: string
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: MONO_FONT }}>
         {directory}
       </Text>
+      {nothingNested ? (
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, paddingHorizontal: 24, textAlign: "center" }}>
+          两层内的子目录中也没有找到 Git 仓库
+        </Text>
+      ) : null}
     </View>
   );
 }

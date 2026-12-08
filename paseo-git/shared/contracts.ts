@@ -3,7 +3,8 @@ import { z } from "zod";
 
 /**
  * RPC contracts shared between the panel client and the daemon-side handler.
- * Every call takes the repository path resolved from the workspace snapshot;
+ * Every call takes the repository path the panel resolved for the workspace
+ * (`git.repos` takes the workspace folder itself to find those repositories);
  * the plugin is trusted (unsandboxed) so paths travel as plain strings.
  */
 
@@ -76,6 +77,22 @@ const commitSummary = z.object({
   refs: z.array(z.string()),
   subject: z.string(),
   body: z.string(),
+});
+
+export const gitReposRpc = defineRpc({
+  name: "git.repos",
+  input: z.object({ workspacePath: z.string().min(1) }),
+  output: gitError.extend({
+    repos: z.array(
+      z.object({
+        path: z.string(),
+        /** Path below the workspace folder, "/"-separated. */
+        name: z.string(),
+      }),
+    ),
+    /** More repositories exist than are listed. */
+    truncated: z.boolean(),
+  }),
 });
 
 export const gitStatusRpc = defineRpc({

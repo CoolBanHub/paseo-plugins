@@ -131,41 +131,60 @@ export function CommitPanel({
   const [rollbackTarget, setRollbackTarget] = useState<ChangeEntry | null>(null);
   const [stashConfirm, setStashConfirm] = useState<null | { kind: "drop"; stash: StashEntry }>(null);
 
+  /** Repository whose changes are loaded (or loading); a response for any other one is dropped. */
+  const loadedRepoRef = useRef<string | null>(null);
+
   const load = useCallback(
     async (quiet = false) => {
       if (!repoPath) return;
+      // The panel may have moved to another repository while git was running.
+      const moved = () => loadedRepoRef.current !== repoPath;
       if (!quiet) setLoading(true);
       try {
         const [nextChanges, nextStashes] = await Promise.all([
           changesRpc({ repoPath }),
           stashListRpc({ repoPath }),
         ]);
+        if (moved()) return;
         setChanges(nextChanges);
         setStashes(nextStashes);
         if (!nextChanges.ok && !quiet && !/not a git repository/i.test(nextChanges.error ?? "")) {
           toast.error(nextChanges.error?.split("\n")[0] ?? "读取改动失败");
         }
       } catch (err) {
-        if (!quiet) toast.error(err instanceof Error ? err.message : String(err));
+        if (!quiet && !moved()) toast.error(err instanceof Error ? err.message : String(err));
       } finally {
-        if (!quiet) setLoading(false);
+        if (!quiet && !moved()) setLoading(false);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [repoPath],
   );
 
-  const loadedRepoRef = useRef<string | null>(null);
-
   useEffect(() => {
-    const quiet = loadedRepoRef.current === repoPath;
+    const sameRepo = loadedRepoRef.current === repoPath;
     loadedRepoRef.current = repoPath;
-    void load(quiet);
+    if (!sameRepo) {
+      // Another repository: nothing of the previous one's commit flow may carry over —
+      // least of all an amend that would rewrite this one's last commit.
+      setChanges(null);
+      setStashes(null);
+      setRecentMessages([]);
+      setMessage("");
+      setAmend(false);
+    }
+    void load(sameRepo);
+    let cancelled = false;
     if (repoPath) {
       recentRpc({ repoPath })
-        .then((result) => setRecentMessages(result.ok ? result.messages : []))
+        .then((result) => {
+          if (!cancelled) setRecentMessages(result.ok ? result.messages : []);
+        })
         .catch(() => undefined);
     }
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repoPath, refreshKey]);
 

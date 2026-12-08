@@ -11,6 +11,7 @@ import {
   isAbsolute as pathIsAbsolute,
   join as pathJoin,
 } from "node:path";
+import { repositoryName, scanRepositoryDirs } from "./repo-discovery.ts";
 import type {
   ActionResult,
   BranchEntry,
@@ -27,6 +28,8 @@ import type {
   PathsResult,
   RawError,
   RecentMessagesResult,
+  RepoCandidate,
+  ReposResult,
   SequenceKind,
   SequenceState,
   StashEntry,
@@ -54,6 +57,8 @@ export type {
   PathsResult,
   RawError,
   RecentMessagesResult,
+  RepoCandidate,
+  ReposResult,
   SequenceKind,
   SequenceState,
   StashEntry,
@@ -136,6 +141,61 @@ async function runChecked(run: GitRun, args: readonly string[], cwd: string, tim
     //execFile rejects on non-zero exits; surface git's own words.
     throw new Error(describeError(err));
   }
+}
+
+// ---------------------------------------------------------------------------
+// repositories of the workspace folder
+// ---------------------------------------------------------------------------
+
+/** git processes confirming candidates at once. */
+const DISCOVERY_CONFIRM_BATCH = 8;
+
+/**
+ * git's verdict that a folder holds no repository at all. Any other refusal
+ * comes from a repository it will not operate on (dubious ownership, say).
+ */
+export function isNotARepository(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /not a git repository|invalid gitfile format/i.test(message);
+}
+
+/**
+ * Confirm with git that a candidate is a working repository: a stray `.git`
+ * folder (an aborted clone) or a worktree whose main repository is gone
+ * would otherwise be offered and fail on first use. Any other refusal keeps
+ * the repository listed, so the panel shows git's reason instead of hiding it.
+ */
+async function isWorkingRepository(run: GitRun, dir: string): Promise<boolean> {
+  try {
+    return (await runChecked(run, ["rev-parse", "--is-inside-work-tree"], dir)).trim() === "true";
+  } catch (err) {
+    return !isNotARepository(err);
+  }
+}
+
+/**
+ * Repositories a workspace folder offers to the panel. A workspace opened
+ * inside a repository is the classic single-repository case and has nothing
+ * to pick, so only a plain folder is scanned for the repositories nested in it.
+ */
+export async function gitRepos(run: GitRun, cwd: string): Promise<ReposResult> {
+  const failed = (error: string): ReposResult => ({ ok: false, error, repos: [], truncated: false });
+  try {
+    await runChecked(run, ["rev-parse", "--show-toplevel"], cwd);
+    return { ok: true, error: null, repos: [], truncated: false };
+  } catch (err) {
+    if (!isNotARepository(err)) return failed(err instanceof Error ? err.message : String(err));
+  }
+  const scan = await scanRepositoryDirs(cwd);
+  const repos: RepoCandidate[] = [];
+  for (let start = 0; start < scan.dirs.length; start += DISCOVERY_CONFIRM_BATCH) {
+    const batch = scan.dirs.slice(start, start + DISCOVERY_CONFIRM_BATCH);
+    const confirmed = await Promise.all(batch.map((dir) => isWorkingRepository(run, dir)));
+    batch.forEach((dir, index) => {
+      if (confirmed[index]) repos.push({ path: dir, name: repositoryName(cwd, dir) });
+    });
+  }
+  return { ok: true, error: null, repos, truncated: scan.truncated };
 }
 
 // ---------------------------------------------------------------------------
