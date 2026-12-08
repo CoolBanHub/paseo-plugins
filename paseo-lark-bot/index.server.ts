@@ -22,11 +22,15 @@ import {
   applyAppCredentials,
   listChatMembers,
   listChats,
+  readBotOpenId,
   readCliVersion,
   readCurrentAppId,
+  replyMessage,
   resolveLarkCli,
   stopLarkEventBus,
 } from "./server/lark.ts";
+import { loadBotIdentity } from "./server/bot-identity.ts";
+import { createPreconnectNotifier } from "./server/preconnect.ts";
 import { createAppCreationController } from "./server/app-creation.ts";
 import { createDispatcher, type Dispatcher } from "./server/dispatcher.ts";
 import { enrichUnmatchedChats } from "./server/peer.ts";
@@ -311,6 +315,37 @@ export default function contribute(server: PluginServerContext) {
     console.log("[lark-bot] " + message, detail === undefined ? "" : detail);
   };
 
+  const botIdentityPath = join(PLUGIN_DATA_ROOT, "bot-identity.json");
+  // Works without a dispatcher: it may have to answer a reload's first @
+  // before the daemon has handed the plugin a PaseoApi.
+  const preconnect = createPreconnectNotifier({
+    reply: async (_chatId, messageId, text) => {
+      const values = await readValues();
+      const cliPath = resolveLarkCli(values.larkCliPath);
+      if (!cliPath) return;
+      await replyMessage({
+        cliPath,
+        messageId,
+        text,
+        format: "text",
+        replyInThread: values.replyInThread,
+        idempotencyKey: `preconnect:${messageId}`,
+      });
+    },
+    identity: async () => {
+      const cliPath = resolveLarkCli((await readValues()).larkCliPath);
+      if (!cliPath) return { openId: null, appId: null };
+      // The cached ids survive a reload; only a missing one costs an lark-cli call.
+      const cached = loadBotIdentity(botIdentityPath);
+      const [openId, appId] = await Promise.all([
+        cached.openId ?? readBotOpenId(cliPath).catch(() => null),
+        cached.appId ?? readCurrentAppId(cliPath).catch(() => null),
+      ]);
+      return { openId, appId };
+    },
+    log,
+  });
+
   /** `/doctor` — reports the silent-degradation states this plugin can hit. */
   const buildDoctor = async (): Promise<string> => {
     const values = await readValues();
@@ -533,6 +568,10 @@ export default function contribute(server: PluginServerContext) {
     // PaseoApi. Buffer a bounded window instead of silently dropping messages.
     if (pendingEvents.length >= MAX_PENDING_EVENTS) pendingEvents.shift();
     pendingEvents.push(event);
+    // From the chat this looks like the bot ignoring the @: say so once.
+    void readValues()
+      .then((values) => preconnect.announce(event, values))
+      .catch(() => undefined);
   };
 
   const deliverCardAction = (event: LarkCardActionEvent): void => {
