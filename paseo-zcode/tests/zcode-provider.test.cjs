@@ -111,7 +111,7 @@ async function fixture(t, options = {}) {
   // One-shot protocol failure keyed by method, for runtime-activation races.
   const nextFailure = new Map();
   // Swappable model list: tests simulate ZCode-side provider changes.
-  let currentAvailable = available;
+  let currentAvailable = options.available ?? available;
   const snapshot = (sessionId) => {
     const state = states.get(sessionId);
     return {
@@ -302,7 +302,7 @@ async function fixture(t, options = {}) {
     }
     return { result: {} };
   });
-  const connection = await createZcodeProvider().connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: ["prompt.message", "prompt.command", "prompt.image", "session.configure", "session.persistence", "session.archive", "session.unarchive", ...(options.revert === false ? [] : ["session.revert.conversation", "session.revert.files", "session.revert.both"]), ...(options.subsessions === false ? [] : ["session.subsession"])] });
+  const connection = await createZcodeProvider(options.providerOptions).connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: ["prompt.message", "prompt.command", "prompt.image", "session.configure", "session.persistence", "session.archive", "session.unarchive", ...(options.revert === false ? [] : ["session.revert.conversation", "session.revert.files", "session.revert.both"]), ...(options.subsessions === false ? [] : ["session.subsession"])] });
   t.after(() => connection.close());
   const events = [];
   connection.onEvent((event) => events.push(structuredClone(event)));
@@ -3171,4 +3171,440 @@ test("history rows without a ZCode message id offer no rewind", () => {
   ], "sess_x");
   assert.equal(withId.revertToken, "msg_u1");
   assert.equal(withoutId.revertToken, undefined);
+});
+
+// ---- Account failover ----
+
+const { FAILOVER_RESUME_TEXT, describeResetTime } = require("../server/zcode-failover.ts");
+const PLAN_BINGLM = "zai-api";
+const PLAN_LGXGLM = "zai-api-2";
+const PLAN_LDLGLM = "zai-api-3";
+/** Three coding plans behind one upstream, as the desktop app lists them. */
+const POOL = [
+  { providerId: PLAN_BINGLM, providerName: "binglm", apiKey: "key-binglm", origin: "https://api.z.ai" },
+  { providerId: PLAN_LGXGLM, providerName: "lgxglm", apiKey: "key-lgxglm", origin: "https://api.z.ai" },
+  { providerId: PLAN_LDLGLM, providerName: "ldlglm", apiKey: "key-ldlglm", origin: "https://api.z.ai" },
+];
+const POOL_MODELS = POOL.map(({ providerId, providerName }) => ({
+  ref: { providerId, modelId: "GLM-5.3" }, label: "GLM-5.3", providerLabel: providerName, contextWindow: 1_000_000,
+  reasoning: { levels: ["low", "high", "max"].map((value) => ({ value })), defaultLevel: "max" },
+}));
+/** When the spent plan returns; three hours on, so it is never "now". */
+const RESET_AT = new Date(Date.now() + 3 * 60 * 60_000);
+/** What a plan's quota endpoint says: the share of each window that is used. */
+const quotaOf = (fiveHour, weekly = 10) => ({
+  fiveHour: { usedPct: fiveHour, resetsAt: RESET_AT },
+  weekly: { usedPct: weekly },
+});
+/** Zhipu's weekly limit as ZCode passes it on, reset time in Beijing time. */
+const WEEKLY_LIMIT = `[1310][Weekly/Monthly Limit Exhausted] 您的 GLM Coding Plan 周额度已用完，将于 ${RESET_AT.toLocaleString("sv-SE", { timeZone: "Asia/Shanghai" }).slice(0, 19)} 后重置`;
+const FIVE_HOUR_LIMIT = "[1308] 您当前使用 GLM Coding Plan 的 5 小时额度已用完";
+/** `binglm 额度已用完（13:50 重置）`: what every notice about the spent plan says. */
+const SPENT = `binglm 额度已用完（${describeResetTime(RESET_AT)}重置）`;
+
+/**
+ * A provider connected to an app-server whose session offers three coding
+ * plans, with the failover switch on and the quota endpoint answering from
+ * `quotas` (a plan left out reads as unknown). Every upstream call is the
+ * fixture's: nothing leaves the process.
+ */
+async function failoverFixture(t, options = {}) {
+  const failover = {
+    enabled: options.enabled ?? true,
+    quotas: options.quotas ?? { [PLAN_LGXGLM]: quotaOf(20), [PLAN_LDLGLM]: quotaOf(60) },
+    /** The plans each allowance read asked about, in order. */
+    reads: [],
+  };
+  const f = await fixture(t, {
+    available: [...available.filter((model) => model.ref.providerId !== PLAN_BINGLM), ...POOL_MODELS],
+    providerOptions: {
+      failoverEnabled: () => failover.enabled,
+      readFailoverAccounts: () => POOL,
+      fetchAccountQuotas: async (accounts) => {
+        failover.reads.push(accounts.map((account) => account.providerId));
+        return new Map(accounts.map((account) => [account.providerId, failover.quotas[account.providerId]]));
+      },
+    },
+  });
+  const noticesOf = (sessionId) => f.events
+    .filter((event) => event.type === "timeline.item" && event.item.type === "notification" && event.sessionId === sessionId)
+    .map((event) => event.item.message);
+  return Object.assign(f, {
+    failover,
+    /** Opens a session on a plan of the pool. */
+    openOn: (providerId = PLAN_BINGLM, sessionId = "paseo-session") =>
+      f.open({ model: `${providerId}::GLM-5.3` }, undefined, "skip", sessionId),
+    /** The ZCode session ids Paseo sessions were opened on, in order. */
+    zcodes: () => f.events.filter((event) => event.type === "session.persistence").map((event) => event.persistence.data.zcodeSessionId),
+    zcode: (at = 0) => f.events.filter((event) => event.type === "session.persistence")[at].persistence.data.zcodeSessionId,
+    promptOn: (sessionId, text = "second") => f.connection.send({
+      type: "session.prompt", sessionId,
+      prompt: { clientMessageId: `message-${sessionId}`, delivery: "auto", input: { type: "message", content: [{ type: "text", text }] } },
+    }),
+    configureOn: (sessionId, changes) => f.connection.send({ type: "session.configure", requestId: `configure-${sessionId}`, sessionId, changes }),
+    interrupt: (sessionId = "paseo-session") => f.connection.send({ type: "session.interrupt", requestId: `interrupt-${sessionId}`, sessionId }),
+    noticesOf,
+    /** Every `session/send`, in order. */
+    sends: () => f.calls("session/send"),
+    /** Every model ZCode was asked to select, in order. */
+    setModels: () => f.calls("session/setModel").map((call) => call.model),
+    setModelsOn: (zcodeSessionId) => f.calls("session/setModel").filter((call) => call.sessionId === zcodeSessionId).map((call) => call.model),
+    turnStates: (turnId) => f.events.filter((event) => event.type === "session.turn" && event.turnId === turnId).map((event) => event.state),
+    errors: (sessionId = "paseo-session") => f.events
+      .filter((event) => event.type === "timeline.item" && event.item.type === "error" && event.sessionId === sessionId)
+      .map((event) => event.item.message),
+    itemsOn: (sessionId = "paseo-session") => f.events.filter((event) => event.type === "timeline.item" && event.sessionId === sessionId).map((event) => event.item),
+    configsOn: (sessionId = "paseo-session") => f.events.filter((event) => event.type === "session.config" && event.sessionId === sessionId).map((event) => event.config),
+    fail: (sessionId, turnId, message = WEEKLY_LIMIT) => f.sessionEvent({
+      type: "turn.failed", sessionId, turnId, payload: { error: { type: "provider", message }, turnPhase: "model" },
+    }),
+  });
+}
+
+test("with the failover switch off, a spent allowance fails the turn as before", async (t) => {
+  const f = await failoverFixture(t, { enabled: false });
+  await f.openOn();
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.fail(sessionId, "turn_1");
+  await flush();
+
+  assert.deepEqual(f.turnStates("turn_1"), ["started", "failed"]);
+  assert.equal(f.setModels().length, 1, "only the model chosen at open");
+  assert.deepEqual(f.failover.reads, [], "no allowance is read");
+  assert.equal(f.sends().length, 1, "nothing is sent to carry on");
+  assert.deepEqual(f.noticesOf("paseo-session"), []);
+});
+
+test("a turn that ran out of allowance carries on, on the plan with the most left, inside the same Paseo turn", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn();
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.sessionEvent({ type: "model.streaming", sessionId, turnId: "turn_1", payload: { kind: "text_delta", delta: "做了一半" } });
+  f.fail(sessionId, "turn_1");
+  await flush();
+
+  assert.deepEqual(f.setModels().at(-1), { providerId: PLAN_LGXGLM, modelId: "GLM-5.3", options: { reasoningLevel: "max" } }, "the same model, same effort, on lgxglm");
+  assert.equal(f.config().model, `${PLAN_LGXGLM}::GLM-5.3`, "Paseo's picker is told what the session runs on now");
+  assert.deepEqual(f.noticesOf("paseo-session"), [`${SPENT}，已切换到 lgxglm/GLM-5.3 继续`]);
+  assert.deepEqual(f.turnStates("turn_1"), ["started"], "the Paseo turn stays open");
+  assert.deepEqual(f.errors(), [], "nothing failed as far as Paseo can see");
+  assert.ok(f.itemsOn().some((item) => item.type === "assistant_message" && item.text === "做了一半"), "what the turn had produced stays on the timeline");
+  assert.deepEqual(f.failover.reads, [[PLAN_BINGLM, PLAN_LGXGLM, PLAN_LDLGLM]], "each plan's allowance is read once");
+  const resume = f.sends().at(-1);
+  assert.equal(f.sends().length, 2);
+  assert.equal(resume.content, FAILOVER_RESUME_TEXT);
+  assert.deepEqual(resume.modelSelection, { providerId: PLAN_LGXGLM, modelId: "GLM-5.3", options: { reasoningLevel: "max" } });
+
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_2", payload: { input: FAILOVER_RESUME_TEXT, messageId: "m2" } });
+  assert.deepEqual(f.turnStates("turn_2"), [], "the turn sent to carry on opens no Paseo turn");
+  assert.ok(!f.itemsOn().some((item) => item.type === "user_message" && item.text === FAILOVER_RESUME_TEXT), "and is not echoed as a prompt");
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn_2", payload: { resultType: "success", response: "做完了", usage: { inputTokens: 10, outputTokens: 5 } } });
+  assert.deepEqual(f.turnStates("turn_1"), ["started", "completed"], "one uninterrupted turn");
+  assert.deepEqual(f.turnStates("turn_2"), []);
+  assert.ok(f.events.some((event) => event.type === "session.usage" && event.turnId === "turn_1"), "its usage lands on that turn");
+});
+
+test("a prompt whose turn ran out before it started is sent again on the new plan", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn();
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.fail(sessionId, "turn_early");
+  await flush();
+
+  assert.deepEqual(f.setModels().at(-1).providerId, PLAN_LGXGLM);
+  const again = f.sends().at(-1);
+  assert.equal(again.content, "hello", "the prompt itself, which left nothing in the transcript");
+  assert.equal(again.modelSelection.providerId, PLAN_LGXGLM);
+  assert.deepEqual(f.errors(), []);
+  assert.ok(!f.events.some((event) => event.type === "session.prompt_result"), "the prompt is still on its way");
+  assert.deepEqual(f.turnStates("turn_early"), [], "no turn is invented for the failure");
+
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  assert.deepEqual(f.turnStates("turn_1"), ["started"]);
+  assert.deepEqual(f.events.find((event) => event.type === "session.prompt_result").result, { type: "turn", turnId: "turn_1" }, "the turn is the prompt's own");
+});
+
+test("when every plan is spent the turn fails, saying when each one returns", async (t) => {
+  const f = await failoverFixture(t, { quotas: { [PLAN_LGXGLM]: quotaOf(100), [PLAN_LDLGLM]: quotaOf(100) } });
+  await f.openOn();
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.fail(sessionId, "turn_1");
+  await flush();
+
+  assert.deepEqual(f.turnStates("turn_1"), ["started", "failed"]);
+  const at = describeResetTime(RESET_AT);
+  assert.deepEqual(f.errors(), [
+    `所有 Coding Plan 账号的额度都已用完：binglm（${at}重置）、lgxglm（${at}重置）、ldlglm（${at}重置）`,
+  ]);
+  assert.equal(f.sends().length, 1, "nothing is sent to carry on");
+  assert.equal(f.setModels().length, 1, "the session stays where it is");
+  assert.deepEqual(f.noticesOf("paseo-session"), [], "there is no move to report");
+});
+
+test("a limit ZCode retries on the same account is no reason to move", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn();
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.fail(sessionId, "turn_1", "[1305] The engine is overloaded, please retry later");
+  await flush();
+
+  assert.deepEqual(f.turnStates("turn_1"), ["started", "failed"]);
+  assert.match(f.errors()[0], /1305/);
+  assert.equal(f.setModels().length, 1);
+  assert.deepEqual(f.failover.reads, []);
+});
+
+test("every other session on the spent plan moves too, spread over the plans that have room", async (t) => {
+  const f = await failoverFixture(t, { quotas: { [PLAN_LGXGLM]: quotaOf(30), [PLAN_LDLGLM]: quotaOf(50) } });
+  await f.openOn(PLAN_BINGLM, "paseo-session");
+  await f.openOn(PLAN_BINGLM, "paseo-session-2");
+  await f.openOn(PLAN_BINGLM, "paseo-session-3");
+  const [first, second, third] = f.zcodes();
+  await f.prompt();
+  f.sessionEvent({ type: "turn.started", sessionId: first, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.fail(first, "turn_1");
+  await flush();
+
+  // The failing session picks first; what it took counts against the plan.
+  assert.deepEqual(f.noticesOf("paseo-session"), [`${SPENT}，已切换到 lgxglm/GLM-5.3 继续`]);
+  assert.deepEqual(f.noticesOf("paseo-session-2"), [`${SPENT}，后续请求改用 ldlglm/GLM-5.3`]);
+  assert.deepEqual(f.noticesOf("paseo-session-3"), [`${SPENT}，后续请求改用 lgxglm/GLM-5.3`]);
+  assert.deepEqual(f.setModelsOn(second).map((model) => model.providerId), [PLAN_BINGLM, PLAN_LDLGLM]);
+  assert.deepEqual(f.setModelsOn(third).map((model) => model.providerId), [PLAN_BINGLM, PLAN_LGXGLM]);
+  assert.equal(f.configsOn("paseo-session-2").at(-1).model, `${PLAN_LDLGLM}::GLM-5.3`);
+  assert.equal(f.configsOn("paseo-session-3").at(-1).model, `${PLAN_LGXGLM}::GLM-5.3`);
+  assert.deepEqual(f.failover.reads, [[PLAN_BINGLM, PLAN_LGXGLM, PLAN_LDLGLM]], "the whole round reads each plan once");
+  assert.equal(f.sends().length, 2, "only the failing session is asked to carry on");
+});
+
+test("a session opened on the spent plan is moved before its first request, unless the user chose the plan since", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn();
+  await f.prompt();
+  f.sessionEvent({ type: "turn.started", sessionId: f.zcode(), turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.fail(f.zcode(), "turn_1");
+  await flush();
+
+  await f.openOn(PLAN_BINGLM, "paseo-session-4");
+  await flush();
+  assert.deepEqual(f.noticesOf("paseo-session-4"), [`${SPENT}，本会话改用 lgxglm/GLM-5.3`]);
+  assert.equal(f.configsOn("paseo-session-4").at(-1).model, `${PLAN_LGXGLM}::GLM-5.3`);
+  assert.deepEqual(f.failover.reads, [[PLAN_BINGLM, PLAN_LGXGLM, PLAN_LDLGLM]], "a move so soon after goes by the allowances already read");
+
+  // The user picks the spent plan on purpose: that choice stands, until it fails.
+  await f.configureOn("paseo-session-4", { model: `${PLAN_BINGLM}::GLM-5.3` });
+  await f.promptOn("paseo-session-4", "fourth");
+  assert.equal(f.sends().at(-1).modelSelection.providerId, PLAN_BINGLM, "sent where the user pointed it");
+  assert.equal(f.noticesOf("paseo-session-4").length, 1, "and not moved away from under them");
+  assert.deepEqual(f.setModelsOn(f.zcode(1)).map((model) => model.providerId), [PLAN_BINGLM, PLAN_LGXGLM, PLAN_BINGLM]);
+
+  const fourth = f.zcode(1);
+  f.sessionEvent({ type: "turn.started", sessionId: fourth, turnId: "turn_4", payload: { input: "fourth", messageId: "m4" } });
+  f.fail(fourth, "turn_4");
+  await flush();
+  assert.deepEqual(f.noticesOf("paseo-session-4").at(-1), `${SPENT}，已切换到 lgxglm/GLM-5.3 继续`, "a failure is still taken care of");
+  assert.equal(f.sends().at(-1).content, FAILOVER_RESUME_TEXT);
+  assert.equal(f.sends().at(-1).modelSelection.providerId, PLAN_LGXGLM);
+  assert.deepEqual(f.turnStates("turn_4"), ["started"]);
+  assert.deepEqual(f.failover.reads, [[PLAN_BINGLM, PLAN_LGXGLM, PLAN_LDLGLM], [PLAN_BINGLM]], "the failed plan's allowance is read afresh, the others as last read");
+});
+
+test("a session another one's failure already moved only carries on when its own turn fails there", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn(PLAN_BINGLM, "paseo-session");
+  await f.openOn(PLAN_BINGLM, "paseo-session-2");
+  const [first, second] = f.zcodes();
+  await f.prompt();
+  await f.promptOn("paseo-session-2");
+  f.sessionEvent({ type: "turn.started", sessionId: first, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.sessionEvent({ type: "turn.started", sessionId: second, turnId: "turn_2", payload: { input: "second", messageId: "m2" } });
+  f.fail(first, "turn_1");
+  await flush();
+  assert.deepEqual(f.setModelsOn(second).map((model) => model.providerId), [PLAN_BINGLM, PLAN_LGXGLM]);
+
+  // Still in flight on the plan it started on, it runs out there too.
+  f.fail(second, "turn_2", FIVE_HOUR_LIMIT);
+  await flush();
+
+  assert.deepEqual(f.setModelsOn(second).map((model) => model.providerId), [PLAN_BINGLM, PLAN_LGXGLM], "moved once, not twice");
+  assert.deepEqual(f.noticesOf("paseo-session-2"), [`${SPENT}，后续请求改用 lgxglm/GLM-5.3`]);
+  assert.equal(f.sends().at(-1).sessionId, second);
+  assert.equal(f.sends().at(-1).content, FAILOVER_RESUME_TEXT);
+  assert.equal(f.sends().at(-1).modelSelection.providerId, PLAN_LGXGLM);
+  assert.deepEqual(f.errors("paseo-session-2"), []);
+  f.sessionEvent({ type: "turn.started", sessionId: second, turnId: "turn_2b", payload: { input: FAILOVER_RESUME_TEXT, messageId: "m2b" } });
+  f.sessionEvent({ type: "turn.completed", sessionId: second, turnId: "turn_2b", payload: { resultType: "success", response: "done" } });
+  assert.deepEqual(f.turnStates("turn_2"), ["started", "completed"]);
+});
+
+test("a resume that runs out on its new plan moves on again, still inside the first Paseo turn", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn();
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.fail(sessionId, "turn_1");
+  await flush();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_2", payload: { input: FAILOVER_RESUME_TEXT, messageId: "m2" } });
+  // This failure names no reset time: when the plan returns is read from its allowance.
+  f.failover.quotas[PLAN_LGXGLM] = quotaOf(100);
+  f.fail(sessionId, "turn_2", FIVE_HOUR_LIMIT);
+  await flush();
+
+  assert.deepEqual(f.setModels().map((model) => model.providerId), [PLAN_BINGLM, PLAN_LGXGLM, PLAN_LDLGLM]);
+  assert.deepEqual(f.noticesOf("paseo-session").at(-1), `lgxglm 额度已用完（${describeResetTime(RESET_AT)}重置），已切换到 ldlglm/GLM-5.3 继续`);
+  assert.equal(f.sends().at(-1).modelSelection.providerId, PLAN_LDLGLM);
+  assert.deepEqual(f.failover.reads, [[PLAN_BINGLM, PLAN_LGXGLM, PLAN_LDLGLM], [PLAN_LGXGLM]]);
+  assert.deepEqual(f.errors(), []);
+
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_3", payload: { input: FAILOVER_RESUME_TEXT, messageId: "m3" } });
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn_3", payload: { resultType: "success", response: "done" } });
+  assert.deepEqual(f.turnStates("turn_1"), ["started", "completed"]);
+});
+
+test("a failure reported twice while it is being moved carries on once", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn();
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.fail(sessionId, "turn_1");
+  // ZCode 4.0's event and the older builds' operation event for the same turn.
+  f.sessionEvent({ type: "zcode.turn_failed", sessionId, turnId: "turn_1" });
+  await flush();
+
+  assert.equal(f.sends().filter((send) => send.content === FAILOVER_RESUME_TEXT).length, 1);
+  assert.deepEqual(f.errors(), []);
+  assert.deepEqual(f.turnStates("turn_1"), ["started"]);
+});
+
+test("stopping the session while its failure is being moved reports the failure instead of carrying on", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn();
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.fail(sessionId, "turn_1");
+  await flush();
+  assert.equal(f.sends().length, 2, "asked to carry on; ZCode has not started the turn");
+
+  await f.interrupt();
+  assert.deepEqual(f.turnStates("turn_1"), ["started", "failed"], "the turn ends with the stop");
+  assert.deepEqual(f.errors(), [`${SPENT}，已停止，未自动继续`]);
+  const stops = f.calls("session/stop").length;
+
+  // ZCode starts the turn anyway: stopped where it shows up, and kept from Paseo.
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_2", payload: { input: FAILOVER_RESUME_TEXT, messageId: "m2" } });
+  assert.equal(f.calls("session/stop").length, stops + 1);
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn_2", payload: { resultType: "cancelled", response: "" } });
+  assert.deepEqual(f.turnStates("turn_2"), []);
+  assert.ok(!f.itemsOn().some((item) => item.type === "assistant_message"), "nothing of it reaches the timeline");
+
+  // The stop does not outlive the failure it answered.
+  await f.prompt();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_3", payload: { input: "hello", messageId: "m3" } });
+  assert.deepEqual(f.turnStates("turn_3"), ["started"], "the next prompt starts its turn as usual");
+});
+
+test("stopping the session while its failure is being seen to reports the failure and sends nothing to carry on", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn();
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.fail(sessionId, "turn_1");
+  // Paseo stops a run with an interrupt, as for Stop and for a message that replaces the turn.
+  await f.interrupt();
+  await flush();
+
+  assert.equal(f.sends().length, 1, "nothing is sent to carry on");
+  assert.deepEqual(f.turnStates("turn_1"), ["started", "failed"]);
+  assert.deepEqual(f.errors(), [`${SPENT}，已停止，未自动继续`]);
+});
+
+test("a message that replaces the stopped run runs as usual, while the resume ZCode had queued is stopped", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn();
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.fail(sessionId, "turn_1");
+  await flush();
+  await f.interrupt();
+  await f.promptOn("paseo-session", "next");
+
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_2", payload: { input: FAILOVER_RESUME_TEXT, messageId: "m2" } });
+  assert.deepEqual(f.turnStates("turn_2"), [], "the old work stays stopped");
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_3", payload: { input: "next", messageId: "m3" } });
+  assert.deepEqual(f.turnStates("turn_3"), ["started"]);
+  assert.deepEqual(
+    f.events.filter((event) => event.type === "session.prompt_result").at(-1).result,
+    { type: "turn", turnId: "turn_3" },
+    "and the message is bound to its own turn",
+  );
+});
+
+test("a prompt of the user's that reads like the resume they stopped is an ordinary prompt", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn();
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.fail(sessionId, "turn_early");
+  await flush();
+  await f.interrupt();
+  assert.ok(f.events.some((event) => event.type === "session.prompt_result" && event.result.type === "failed"));
+
+  await f.promptOn("paseo-session", "hello");
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  assert.deepEqual(f.turnStates("turn_1"), ["started"], "not mistaken for the resend that was stopped");
+});
+
+test("a prompt that cannot be carried on, or that ZCode never starts carrying on, reports the failure instead", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn();
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.rejectSend();
+  f.fail(sessionId, "turn_1");
+  await flush();
+
+  assert.deepEqual(f.turnStates("turn_1"), ["started", "failed"]);
+  assert.deepEqual(f.errors(), [`${SPENT}，切换账号后未能继续，请重新发送`]);
+});
+
+test("a resume ZCode never starts reports the failure instead of leaving the turn open", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn();
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.fail(sessionId, "turn_1");
+  await flush();
+  assert.deepEqual(f.turnStates("turn_1"), ["started"], "while the turn may still start");
+
+  t.mock.timers.tick(20_000);
+  assert.deepEqual(f.turnStates("turn_1"), ["started", "failed"]);
+  assert.deepEqual(f.errors(), [`${SPENT}，切换账号后未能继续，请重新发送`]);
+});
+
+test("a replayed session shows the resume as a notice, not as a prompt of the user's", () => {
+  const [resume, prompt] = zcodeHistoryTimelineItems([
+    { info: { role: "user", messageId: "msg_resume", semantics: { transcriptVisibility: "visible" } }, parts: [{ type: "text", text: FAILOVER_RESUME_TEXT }] },
+    { info: { role: "user", messageId: "msg_u1", semantics: { transcriptVisibility: "visible" } }, parts: [{ type: "text", text: "One" }] },
+  ], "sess_x");
+  assert.equal(resume.type, "notification");
+  assert.equal(resume.id, "msg_resume");
+  assert.match(resume.message, /切换/);
+  assert.equal(prompt.type, "user_message");
 });

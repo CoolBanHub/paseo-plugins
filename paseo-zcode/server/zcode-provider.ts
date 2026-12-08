@@ -1,5 +1,19 @@
 import { mkdirSync } from "node:fs";
 import { zcodeFailurePresentation } from "./zcode-error-present";
+import { readFailoverEnabled } from "./failover-settings-store";
+import {
+  FAILOVER_RESUME_TEXT,
+  FailoverCooldowns,
+  UNKNOWN_RESET_COOLDOWN_MS,
+  describeResetTime,
+  exhaustedWindow,
+  fetchAccountQuotas,
+  parseQuotaExhaustion,
+  readFailoverAccounts,
+  rankFailoverCandidates,
+  type AccountQuota,
+  type FailoverAccount,
+} from "./zcode-failover";
 import { homedir, } from "node:os";
 import { join } from "node:path";
 import {
@@ -325,6 +339,20 @@ interface TurnState {
   stepDecodeMs: number;
   /** Number of live usage rows emitted for this turn's model requests. */
   usageRows: number;
+  /**
+   * Continues the Paseo turn of an earlier ZCode turn that ran out of
+   * allowance: it is reported in that turn's place.
+   */
+  continuation?: { paseoTurnId: string };
+  /** Ran out of allowance and is waiting for the turn sent to resume it. */
+  resumePending?: boolean;
+  /** The account whose model the turn started on; a failure it reports is that account's. */
+  providerId?: string;
+  /**
+   * Sent to resume a failed turn, but the user stopped the session before it
+   * started: it is stopped at once and Paseo hears nothing of it.
+   */
+  stopped?: boolean;
   /** Fingerprint of the usage snapshot already reported by the last row. */
   lastUsageKey?: string;
   /** Whether any model streaming was observed since the last usage row. */
@@ -368,6 +396,40 @@ interface PendingRevert {
   timer: ReturnType<typeof setTimeout>;
 }
 
+/**
+ * A turn sent to resume one that ran out of allowance. When the failed turn
+ * had started, the new turn continues its Paseo turn in its place; when it
+ * failed before starting, the prompt is sent again and the new turn is the
+ * prompt's own.
+ */
+interface PendingResume {
+  /** The text sent: `turn.started` names it as the turn's input. */
+  text: string;
+  /** The failed ZCode turn, which keeps its Paseo turn open until the new one starts. */
+  failedTurnId?: string;
+  /** The failure as ZCode reported it, for when the resume is given up. */
+  reason: string;
+  /** The failure as the timeline notice put it. */
+  notice: string;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/** How long a resuming turn may take to start before the failure it was to spare stands after all. */
+const RESUME_START_TIMEOUT_MS = 20_000;
+
+/** How long an account's allowance as last read still stands in for a fresh read. */
+const ALLOWANCE_TTL_MS = 2 * 60_000;
+
+/** How the provider may be adapted, mainly for tests. */
+export interface ZcodeProviderOptions {
+  /** Whether a session moves to another coding-plan account when its allowance runs out; read for each decision. */
+  failoverEnabled?: () => boolean;
+  /** The API-key coding plans that may stand in for one another. */
+  readFailoverAccounts?: () => FailoverAccount[];
+  /** Allowance lookups used to rank those plans. */
+  fetchAccountQuotas?: typeof fetchAccountQuotas;
+}
+
 interface SessionState {
   /** Session ID assigned by Paseo; all ProviderEvents must use this. */
   paseoSessionId: string;
@@ -379,6 +441,28 @@ interface SessionState {
   pendingClientMessageId?: string;
   /** The rewind Paseo asked for, waiting for the ZCode turn that runs it. */
   revert?: PendingRevert;
+  /** The turn sent to resume one that ran out of allowance, waiting for its `turn.started`. */
+  failoverResume?: PendingResume;
+  /** The failure being moved to another account, and the turn it belonged to; set while one is under way. */
+  failoverBusy?: { turnId?: string; done: Promise<void> };
+  /** A move to another account under way for this session; a later one waits for it. */
+  failoverMoving?: Promise<void>;
+  /**
+   * The user stopped the session while a resume was on its way: a turn that
+   * starts with this text, while the record is young, is stopped at once.
+   * Paseo could not stop a turn that had not started.
+   */
+  failoverStopped?: { text: string; at: number };
+  /** When Paseo last set the model explicitly; a manual choice outranks a cooldown that predates it. */
+  manualModelAt?: number;
+  /** The last prompt sent, to resend it when its turn fails before it starts. */
+  lastPrompt?: {
+    clientMessageId: string;
+    text: string;
+    attachments?: ZcodeImageAttachment[];
+    /** The account it was sent on. */
+    providerId?: string;
+  };
   modelSelection?: ZcodeModelSelection;
   mode?: string;
   /** Plan is an overlay on ZCode's permission mode, reported only by session.updated. */
@@ -1312,6 +1396,17 @@ export function zcodeHistoryTimelineItems(
           : part.type === "image" ? "[图片]" : part.type === "file" ? "[文件]" : "")
         .filter(Boolean)
         .join("");
+      // The message that resumed a turn on another account is a notice on
+      // the timeline, not a prompt of the user's.
+      if (text === FAILOVER_RESUME_TEXT) {
+        items.push({
+          type: "notification",
+          id: messageId,
+          level: "info",
+          message: "账号额度用完，已自动切换到其它账号继续",
+        });
+        continue;
+      }
       // ZCode rewinds to before a message by its id, so a row that has one
       // carries it as the revert token for Paseo's rewind entry point.
       if (text) items.push({
@@ -1394,7 +1489,7 @@ interface RegisteredAccounts {
   builtinConfigPath?: string;
 }
 
-export function createZcodeProvider(): ProviderRegistration {
+export function createZcodeProvider(options: ZcodeProviderOptions = {}): ProviderRegistration {
   return {
     id: "zcode",
     label: "ZCode",
@@ -1413,6 +1508,14 @@ export function createZcodeProvider(): ProviderRegistration {
         );
       }
 
+      const failoverEnabled = options.failoverEnabled ?? readFailoverEnabled;
+      const readPool = options.readFailoverAccounts ?? readFailoverAccounts;
+      const fetchQuotas = options.fetchAccountQuotas ?? fetchAccountQuotas;
+      /** Accounts known to have run out of allowance, for this app-server's lifetime. */
+      const failoverCooldowns = new FailoverCooldowns();
+      /** When each account's allowance was last read, so a wave of moves asks each account once. */
+      const allowanceReads = new Map<string, { at: number; quota: AccountQuota | undefined }>();
+
       const dataDir = join(process.env.PASEO_HOME ?? join(process.env.HOME ?? "~", ".paseo"), "plugin-data", "zcode");
       const bridgeDir = join(dataDir, "bridge");
       mkdirSync(bridgeDir, { recursive: true });
@@ -1427,13 +1530,14 @@ export function createZcodeProvider(): ProviderRegistration {
           if (!state.ready || state.closed || state.child) continue;
           state.ready = false;
           state.pendingClientMessageId = undefined;
+          dropPendingResume(state);
           failRevert(state, `zcode app-server 意外退出${spawnError}，回退未完成`);
           for (const [turnId, turn] of state.turns) {
             if (!turn.started || turn.revert) continue;
             emit({
               type: "session.turn",
               sessionId: state.paseoSessionId,
-              turnId,
+              turnId: turn.continuation?.paseoTurnId ?? turnId,
               state: "failed",
               error: { message: `zcode app-server 意外退出${spawnError}，本轮已中止` },
             });
@@ -2119,12 +2223,37 @@ export function createZcodeProvider(): ProviderRegistration {
         return selectActiveBranch(messages, revert, historyMessageId, excluded);
       };
 
+      /** Forget a turn sent to resume a failed one; the failure stands instead. */
+      const dropPendingResume = (state: SessionState): void => {
+        if (state.failoverResume) clearTimeout(state.failoverResume.timer);
+        state.failoverResume = undefined;
+      };
+
+      /**
+       * The user stopped the session while a failed turn was on its way to
+       * another account. ZCode could not stop a turn that had not started, so
+       * the failure is reported after all, and the turn, should it start
+       * anyway, is stopped where it shows up.
+       */
+      const stopPendingResume = (state: SessionState): void => {
+        const resume = state.failoverResume;
+        if (!state.failoverBusy && !resume) return;
+        // "" stands for a resume not sent yet: no turn's input is empty.
+        state.failoverStopped = { text: resume?.text ?? "", at: Date.now() };
+        if (!resume) return;
+        const { failedTurnId, reason, notice } = resume;
+        dropPendingResume(state);
+        failTurn(state, failedTurnId, reason, `${notice}，已停止，未自动继续`);
+      };
+
       /**
        * Report a failed turn once. ZCode 4.0 emits `turn.failed` on the session
        * stream; older builds report the same failure as a computer-use
        * operation event, and either can arrive after the other has settled it.
+       * `presented` replaces the mapped failure text when the caller knows
+       * better what went wrong.
        */
-      const failTurn = (state: SessionState, turnId: string | undefined, rawReason: string): void => {
+      const failTurn = (state: SessionState, turnId: string | undefined, rawReason: string, presented?: string): void => {
         const turn = turnId ? state.turns.get(turnId) : undefined;
         const clientMessageId = state.pendingClientMessageId;
         // A rewind that fails is reported to the rewind request, not the timeline.
@@ -2133,7 +2262,7 @@ export function createZcodeProvider(): ProviderRegistration {
           return;
         }
         if (!turn && !clientMessageId) return;
-        const reason = zcodeFailurePresentation({ message: rawReason }) || rawReason;
+        const reason = presented ?? zcodeFailurePresentation({ message: rawReason });
         if (turn) {
           flushReasoning(state, turn);
           emitAssistantOnce(state, turn, turn.text);
@@ -2141,6 +2270,7 @@ export function createZcodeProvider(): ProviderRegistration {
         }
         state.pendingClientMessageId = undefined;
         if (turnId) state.turns.delete(turnId);
+        dropPendingResume(state);
         emit({
           type: "timeline.item",
           sessionId: state.paseoSessionId,
@@ -2210,10 +2340,11 @@ export function createZcodeProvider(): ProviderRegistration {
           }
         } else {
           if (outcome === "failed") state.backgroundTurnSuspended = true;
+          // A turn resuming another one ends the Paseo turn that other one started.
           emit({
             type: "session.turn",
             sessionId: state.paseoSessionId,
-            turnId: turn.turnId,
+            turnId: turn.continuation?.paseoTurnId ?? turn.turnId,
             state: outcome,
             error,
           });
@@ -2221,29 +2352,81 @@ export function createZcodeProvider(): ProviderRegistration {
         scheduleBackgroundReconcile(state);
       };
 
+      /**
+       * The account a failed request asked: the one its turn, else the prompt
+       * sent for it, ran on. The session's current model is not it once the
+       * session has been moved since.
+       */
+      const failedAccount = (state: SessionState, turn: TurnState | undefined): string | undefined => {
+        const last = state.lastPrompt;
+        if (!turn && last && last.clientMessageId === state.pendingClientMessageId) return last.providerId;
+        return turn?.providerId ?? state.modelSelection?.providerId;
+      };
+
+      /**
+       * Whether a failure is a spent allowance the session can carry on from
+       * elsewhere. Decided without waiting, so a failure that is not one is
+       * reported where it stands.
+       */
+      const canFailover = (state: SessionState, turn: TurnState | undefined, rawReason: string): boolean => {
+        if (!state.modelSelection || state.child || state.closed || state.revert || turn?.revert || turn?.stopped) return false;
+        if (state.failoverBusy || state.failoverResume) return false;
+        if (!failoverEnabled() || !parseQuotaExhaustion(rawReason)) return false;
+        const failedOn = failedAccount(state, turn);
+        const pool = failedOn ? failoverPoolFor(failedOn) : undefined;
+        return !!pool && pool.length > 1;
+      };
+
       client.onSessionEvent((event: ZcodeSessionEvent) => {
         const state = sessions.get(event.sessionId);
         if (!state) return;
         const payload = (event.payload ?? {}) as Record<string, unknown>;
 
-        if (event.type === "zcode.turn_failed") {
+        if (event.type === "zcode.turn_failed" || event.type === "turn.failed") {
+          // ZCode 4.0 reports execution and provider failures as the first-class
+          // `turn.failed` session event, older builds as a computer-use
+          // operation event. Without either the Paseo turn never ends, so the
+          // agent keeps showing as running after ZCode already settled it.
+          const failed = event.turnId ? state.turns.get(event.turnId) : undefined;
+          // A resume the user stopped before it started is nobody's to report.
+          if (failed?.stopped) {
+            state.turns.delete(event.turnId!);
+            return;
+          }
+          // A failure already being moved to another account, said twice.
+          if (failed?.resumePending
+            || (state.failoverBusy && (event.turnId === undefined || event.turnId === state.failoverBusy.turnId))) {
+            return;
+          }
           // Early failure (model/auth/quota) reported outside the session/event
           // stream; recover the reason from the CLI log when possible.
-          failTurn(state, event.turnId, readLastTurnFailure(event.sessionId) ?? "Turn failed before producing output");
-          return;
-        }
-
-        if (event.type === "turn.failed") {
-          // ZCode 4.0 reports execution and provider failures as a first-class
-          // session event. Without this the Paseo turn never ends, so the agent
-          // keeps showing as running after ZCode already settled it.
           const error = payload.error && typeof payload.error === "object"
             ? payload.error as Record<string, unknown>
             : undefined;
-          const message = typeof error?.message === "string" && error.message.trim()
-            ? error.message
-            : readLastTurnFailure(event.sessionId) ?? "Turn failed";
-          failTurn(state, event.turnId, message);
+          const message = event.type === "turn.failed"
+            ? typeof error?.message === "string" && error.message.trim()
+              ? error.message
+              : readLastTurnFailure(event.sessionId) ?? "Turn failed"
+            : readLastTurnFailure(event.sessionId) ?? "Turn failed before producing output";
+          if (canFailover(state, failed, message)) {
+            const busy = runFailover(state, event.turnId, message)
+              .then((outcome) => {
+                if (!outcome.handled) failTurn(state, event.turnId, message, outcome.reason);
+              })
+              .catch((failoverError) => {
+                log("failover failed", {
+                  sessionId: state.paseoSessionId,
+                  error: failoverError instanceof Error ? failoverError.message : String(failoverError),
+                });
+                failTurn(state, event.turnId, message);
+              })
+              .finally(() => {
+                if (state.failoverBusy?.done === busy) state.failoverBusy = undefined;
+              });
+            state.failoverBusy = { ...(event.turnId ? { turnId: event.turnId } : {}), done: busy };
+          } else {
+            failTurn(state, event.turnId, message);
+          }
           scheduleSubagentSync(state, subagentSyncTiming.settledMs);
           return;
         }
@@ -2264,6 +2447,37 @@ export function createZcodeProvider(): ProviderRegistration {
             starting.started = true;
             starting.requestAnchorAt ??= event.timestamp;
             starting.firstAnchorAt ??= event.timestamp;
+            starting.providerId = state.modelSelection?.providerId;
+            const stopped = state.failoverStopped;
+            if (stopped && payload.input === stopped.text && Date.now() - stopped.at <= RESUME_START_TIMEOUT_MS) {
+              // The resume the user stopped before it started: stop it now, and keep it from Paseo.
+              state.failoverStopped = undefined;
+              starting.stopped = true;
+              void client.request("session/stop", { sessionId: state.zcodeSessionId }).catch(() => undefined);
+              break;
+            }
+            // A turn sent to resume one that ran out of allowance names itself
+            // in its input.
+            const resume = state.failoverResume;
+            if (resume && payload.input === resume.text) {
+              clearTimeout(resume.timer);
+              state.failoverResume = undefined;
+              if (resume.failedTurnId) {
+                // The failed turn stood in for its Paseo turn; this one takes over.
+                const failed = state.turns.get(resume.failedTurnId);
+                state.turns.delete(resume.failedTurnId);
+                if (!failed || failed.absorbed) {
+                  // Like the turn it resumes, it runs behind the background turn.
+                  starting.absorbed = true;
+                  if (failed?.prompted) starting.prompted = true;
+                } else {
+                  starting.continuation = { paseoTurnId: failed.continuation?.paseoTurnId ?? failed.turnId };
+                }
+                break;
+              }
+              // Otherwise the prompt was sent again: what follows announces
+              // this turn as the prompt's own.
+            }
             // The rewind Paseo asked for names itself in the turn's input. It
             // changes the session, not the timeline: Paseo hears nothing of
             // the turn, and the replay that follows rebuilds the timeline.
@@ -2509,6 +2723,11 @@ export function createZcodeProvider(): ProviderRegistration {
           }
           case "turn.completed": {
             if (!turn || !event.turnId) break;
+            // A resume the user stopped was never Paseo's turn.
+            if (turn.stopped) {
+              state.turns.delete(turn.turnId);
+              break;
+            }
             // ZCode's own report of the rewind is all the rewind request waits for.
             if (turn.revert) {
               settleRevert(state, turn.turnId, {
@@ -2547,8 +2766,8 @@ export function createZcodeProvider(): ProviderRegistration {
             emit({
               type: "session.usage",
               sessionId: state.paseoSessionId,
-              // An absorbed turn's usage is not a Paseo turn's.
-              ...(turn.absorbed ? {} : { turnId: event.turnId }),
+                  // An absorbed turn's usage is not a Paseo turn's.
+                  ...(turn.absorbed ? {} : { turnId: turn.continuation?.paseoTurnId ?? event.turnId }),
               usage: {
                 inputTokens: totals.inputTokens,
                 outputTokens: totals.outputTokens,
@@ -2639,6 +2858,357 @@ export function createZcodeProvider(): ProviderRegistration {
         emitVisibleBackgroundJobs(state, snapshot.projection?.backgroundJobs);
         if (state.ready && state.catalog) emitSessionConfig(state, state.catalog);
         return snapshot;
+      };
+
+      // ---- Account failover ----
+
+      /** The plans that can stand in for a provider's: the API-key coding plans sharing its upstream. */
+      const failoverPoolFor = (providerId: string): FailoverAccount[] | undefined => {
+        const accounts = readPool();
+        const from = accounts.find((account) => account.providerId === providerId);
+        return from ? accounts.filter((account) => account.origin === from.origin) : undefined;
+      };
+
+      const accountName = (providerId: string): string =>
+        readPool().find((account) => account.providerId === providerId)?.providerName ?? providerId;
+
+      /** `lgxglm 额度已用完（13:50 重置）`: how every notice about a spent account begins. */
+      const spentNotice = (providerId: string, cooldown: { until: Date }): string =>
+        `${accountName(providerId)} 额度已用完（${describeResetTime(cooldown.until)}重置）`;
+
+      /** Whether the session's current model can be selected under a provider. */
+      const offersCurrentModel = (state: SessionState) => (providerId: string): boolean => {
+        const current = state.modelSelection;
+        return !!current
+          && !!state.catalog?.models.some((model) => model.id === `${providerId}::${current.modelId}`);
+      };
+
+      /**
+       * The plans' allowances. A plan named in `fresh` is read from its own
+       * quota endpoint; every other is answered from its last read while
+       * that is still young, so a wave of moves, and the failures that trail
+       * it, ask each plan once.
+       */
+      const readAllowances = async (
+        accounts: readonly FailoverAccount[],
+        fresh: readonly string[] = [],
+      ): Promise<Map<string, AccountQuota | undefined>> => {
+        const quotas = new Map<string, AccountQuota | undefined>();
+        const now = Date.now();
+        const unread = accounts.filter((account) => {
+          const read = allowanceReads.get(account.providerId);
+          if (!read || now - read.at > ALLOWANCE_TTL_MS || fresh.includes(account.providerId)) return true;
+          quotas.set(account.providerId, read.quota);
+          return false;
+        });
+        if (unread.length === 0) return quotas;
+        for (const [providerId, quota] of await fetchQuotas(unread)) {
+          allowanceReads.set(providerId, { at: Date.now(), quota });
+          quotas.set(providerId, quota);
+        }
+        return quotas;
+      };
+
+      /**
+       * Where a session can continue, best first. `quotas` holds allowances
+       * read for the occasion; a plan missing from them that is not known to
+       * be spent is read here. A plan found spent is left out now and by every
+       * later decision until it resets.
+       */
+      const failoverCandidates = async (
+        state: SessionState,
+        from: string,
+        assigned: Map<string, number>,
+        quotas: Map<string, AccountQuota | undefined> = new Map(),
+      ): Promise<FailoverAccount[]> => {
+        const pool = failoverPoolFor(from);
+        if (!pool || pool.length < 2) return [];
+        const others = pool.filter((account) => account.providerId !== from);
+        const unread = others.filter((account) =>
+          !quotas.has(account.providerId) && !failoverCooldowns.active(account.providerId));
+        for (const [providerId, quota] of await readAllowances(unread)) quotas.set(providerId, quota);
+        for (const account of others) {
+          const spent = exhaustedWindow(quotas.get(account.providerId));
+          if (spent?.resetsAt) failoverCooldowns.mark(account.providerId, spent.resetsAt, "额度已用尽");
+        }
+        return rankFailoverCandidates({
+          accounts: pool,
+          from,
+          origin: pool[0].origin,
+          offers: offersCurrentModel(state),
+          cooldown: (providerId) => failoverCooldowns.active(providerId),
+          quotas,
+          assigned,
+        }).map((candidate) => candidate.account);
+      };
+
+      /**
+       * Move a session off account `from` to the plan with the most
+       * allowance left. `reason` and `whatNext` make the timeline notice, as
+       * in `lgxglm 额度已用完（13:50 重置），已切换到 ldlglm/GLM-5.4 继续`. A plan
+       * that will not take the selection is passed over. Returns the plan
+       * moved to, or nothing when none would or the session left `from`
+       * another way meanwhile.
+       */
+      const switchFailoverAccount = async (
+        state: SessionState,
+        from: string,
+        reason: string,
+        whatNext: (target: string) => string,
+        assigned: Map<string, number>,
+        quotas?: Map<string, AccountQuota | undefined>,
+      ): Promise<FailoverAccount | undefined> => {
+        if (!state.modelSelection || !state.catalog) return undefined;
+        const candidates = await failoverCandidates(state, from, assigned, quotas);
+        for (const account of candidates) {
+          try {
+            await refreshSession(state);
+            const current = state.modelSelection;
+            // Gone from `from` meanwhile, by the user or by another move.
+            if (!current || current.providerId !== from) return undefined;
+            // The same model; the reasoning effort carries over when the plan offers it.
+            const selection = resolveModelSelection(
+              state.catalog!,
+              `${account.providerId}::${current.modelId}`,
+              undefined,
+              current.options?.reasoningLevel,
+            );
+            await applyModel(state, selection);
+          } catch (error) {
+            log("failover: account turned down", {
+              sessionId: state.paseoSessionId,
+              providerId: account.providerId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            continue;
+          }
+          assigned.set(account.providerId, (assigned.get(account.providerId) ?? 0) + 1);
+          if (state.ready && state.catalog) emitSessionConfig(state, state.catalog);
+          log("failover: switched", {
+            sessionId: state.paseoSessionId,
+            to: account.providerId,
+            model: state.modelSelection?.modelId,
+          });
+          emitCommandNotice(emit, state, `${reason}，${whatNext(`${account.providerName}/${state.modelSelection?.modelId}`)}`, "warning");
+          return account;
+        }
+        return undefined;
+      };
+
+      /**
+       * `switchFailoverAccount`, one move at a time per session: a session is
+       * never pulled two ways at once, and a move that finds the session gone
+       * from `from` already has nothing left to do.
+       */
+      const moveOffAccount = async (
+        state: SessionState,
+        from: string,
+        reason: string,
+        whatNext: (target: string) => string,
+        assigned: Map<string, number> = new Map(),
+        quotas?: Map<string, AccountQuota | undefined>,
+      ): Promise<FailoverAccount | undefined> => {
+        while (state.failoverMoving) await state.failoverMoving;
+        if (state.closed || state.modelSelection?.providerId !== from) return undefined;
+        const move = switchFailoverAccount(state, from, reason, whatNext, assigned, quotas);
+        const done = move.then(() => undefined, () => undefined);
+        state.failoverMoving = done;
+        try {
+          return await move;
+        } finally {
+          if (state.failoverMoving === done) state.failoverMoving = undefined;
+        }
+      };
+
+      /** A cooldown that predates the user's own model choice does not override it. */
+      const choseSinceCooldown = (state: SessionState, since: Date): boolean =>
+        state.manualModelAt !== undefined && state.manualModelAt >= since.getTime();
+
+      /**
+       * Move a session off an account that ran out, before it asks anything
+       * of it. Only ahead of a request: a failure is `runFailover`'s to handle.
+       */
+      const leaveSpentAccount = async (state: SessionState): Promise<void> => {
+        const selection = state.modelSelection;
+        if (!selection || state.child || state.closed || state.failoverBusy) return;
+        // Only a session on a plan known to be spent reads the switch at all.
+        const cooldown = failoverCooldowns.active(selection.providerId);
+        if (!cooldown || !failoverEnabled() || choseSinceCooldown(state, cooldown.since)) return;
+        await moveOffAccount(
+          state,
+          selection.providerId,
+          spentNotice(selection.providerId, cooldown),
+          (target) => `本会话改用 ${target}`,
+        );
+      };
+
+      /**
+       * Move every other session on a spent account too, so none of them
+       * fails on it in turn. They go by the allowances read for the occasion
+       * and share out what the failing session left of them.
+       */
+      const moveOtherSessions = async (
+        providerId: string,
+        except: SessionState,
+        assigned: Map<string, number>,
+        quotas: Map<string, AccountQuota | undefined>,
+      ): Promise<void> => {
+        const cooldown = failoverCooldowns.active(providerId);
+        if (!cooldown) return;
+        for (const other of sessions.values()) {
+          if (other === except || other.child || other.closed || !other.ready) continue;
+          if (other.modelSelection?.providerId !== providerId) continue;
+          // A failure of its own on the account is moving it already.
+          if (other.failoverBusy) continue;
+          if (choseSinceCooldown(other, cooldown.since)) continue;
+          try {
+            await moveOffAccount(
+              other,
+              providerId,
+              spentNotice(providerId, cooldown),
+              (target) => `后续请求改用 ${target}`,
+              assigned,
+              quotas,
+            );
+          } catch (error) {
+            log("failover: moving a session failed", {
+              sessionId: other.paseoSessionId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+      };
+
+      /** Why a session can continue nowhere: every plan is spent, and when each returns. */
+      const everyAccountSpent = (pool: readonly FailoverAccount[]): string => {
+        const now = new Date();
+        const plans = pool.map((account) => {
+          const cooldown = failoverCooldowns.active(account.providerId, now);
+          return `${account.providerName}（${cooldown ? `${describeResetTime(cooldown.until, now)}重置` : "额度不足"}）`;
+        });
+        return `所有 Coding Plan 账号的额度都已用完：${plans.join("、")}`;
+      };
+
+      interface FailoverOutcome {
+        /** The failure is taken care of: the session carried on, or was reported here. */
+        handled: boolean;
+        /** What to report instead of the failure when it stands. */
+        reason?: string;
+      }
+
+      /**
+       * A turn failed because its account's allowance is spent: move the
+       * session to another account and carry on. The failed turn keeps its
+       * Paseo turn open; the turn sent to resume it runs in that turn's
+       * place, so Paseo sees one uninterrupted turn. A turn that failed
+       * before it started has its prompt sent again instead.
+       */
+      const runFailover = async (
+        state: SessionState,
+        turnId: string | undefined,
+        rawReason: string,
+      ): Promise<FailoverOutcome> => {
+        // The stop of an earlier failure does not reach this one.
+        state.failoverStopped = undefined;
+        const turn = turnId ? state.turns.get(turnId) : undefined;
+        // Nothing is left to continue: a late report of a failure already settled.
+        if (!turn && !state.pendingClientMessageId) return { handled: false };
+        const failedOn = failedAccount(state, turn);
+        const pool = failedOn ? failoverPoolFor(failedOn) : undefined;
+        if (!failedOn || !pool) return { handled: false };
+        const now = new Date();
+
+        // When the account returns: from the failure when it says so, else from its allowance.
+        const quotas = await readAllowances(pool, [failedOn]);
+        const until = parseQuotaExhaustion(rawReason, now)?.resetAt
+          ?? exhaustedWindow(quotas.get(failedOn))?.resetsAt
+          ?? new Date(now.getTime() + UNKNOWN_RESET_COOLDOWN_MS);
+        failoverCooldowns.mark(failedOn, until, "额度已用尽", now);
+        log("failover: allowance spent", { providerId: failedOn, until: until.toISOString() });
+        if (state.closed) return { handled: true };
+
+        if (turn) {
+          // What the turn produced before it ran out belongs on the timeline.
+          flushReasoning(state, turn);
+          emitAssistantOnce(state, turn, turn.text);
+          closeDecodeWindow(turn);
+          turn.resumePending = true;
+        }
+        const notice = spentNotice(failedOn, failoverCooldowns.active(failedOn, now) ?? { until });
+        // The failure reported where the resume would have been.
+        const giveUp = (what: string): void => failTurn(state, turnId, rawReason, `${notice}，${what}`);
+
+        // The user stopped the session while its failure was seen to.
+        if (state.failoverStopped) {
+          giveUp("已停止，未自动继续");
+          return { handled: true };
+        }
+
+        const assigned = new Map<string, number>();
+        // The failing session picks first; the others on the account share
+        // what is left. A session taken off the account meanwhile, by another
+        // session's move or by the user, only needs to carry on.
+        const elsewhere = (): boolean => state.modelSelection?.providerId !== failedOn;
+        const target = elsewhere()
+          ? undefined
+          : await moveOffAccount(state, failedOn, notice, (target) => `已切换到 ${target} 继续`, assigned, quotas);
+        if (!target && !elsewhere()) {
+          if (turn) turn.resumePending = false;
+          return { handled: false, reason: everyAccountSpent(pool) };
+        }
+        void moveOtherSessions(failedOn, state, assigned, quotas)
+          .catch((error) => log("failover: moving other sessions failed", { error: String(error) }));
+        if (state.closed) return { handled: true };
+        // Stopped while the move was under way.
+        if (state.failoverStopped) {
+          giveUp("已停止，未自动继续");
+          return { handled: true };
+        }
+
+        // A turn that never started left nothing of the prompt in the transcript: send the prompt again.
+        let text = FAILOVER_RESUME_TEXT;
+        let failedTurnId: string | undefined;
+        let attachments: ZcodeImageAttachment[] | undefined;
+        if (turn?.started) {
+          failedTurnId = turn.turnId;
+        } else {
+          const last = state.lastPrompt;
+          if (turn) state.turns.delete(turn.turnId);
+          if (!last || last.clientMessageId !== state.pendingClientMessageId) {
+            // The prompt that failed was settled another way already.
+            return { handled: true };
+          }
+          text = last.text;
+          attachments = last.attachments;
+        }
+        const resume: PendingResume = {
+          text,
+          reason: rawReason,
+          notice,
+          ...(failedTurnId ? { failedTurnId } : {}),
+          timer: setTimeout(() => {
+            log("failover: the resuming turn never started");
+            giveUp("切换账号后未能继续，请重新发送");
+          }, RESUME_START_TIMEOUT_MS),
+        };
+        resume.timer.unref?.();
+        state.failoverResume = resume;
+        try {
+          await client.requestOk("session/send", {
+            sessionId: state.zcodeSessionId,
+            content: text,
+            ...(attachments ? { attachments } : {}),
+            modelSelection: state.modelSelection,
+            expectedRevision: state.revision,
+          });
+        } catch (error) {
+          log("failover: resuming failed", {
+            sessionId: state.paseoSessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          giveUp("切换账号后未能继续，请重新发送");
+        }
+        return { handled: true };
       };
 
       /** Coalesce goal/compaction refreshes into one snapshot read. */
@@ -3528,6 +4098,9 @@ export function createZcodeProvider(): ProviderRegistration {
             state.modeEventSeq = undefined;
             state.planEnabled = undefined;
             state.paseoTurnId = undefined;
+            state.manualModelAt = undefined;
+            state.failoverStopped = undefined;
+            dropPendingResume(state);
             // A replay rebuilds Paseo's timeline, so every task row goes with it.
             if (input.history === "replay") state.backgroundRows = undefined;
             state.cwd = input.config.cwd || bridgeDir;
@@ -3662,6 +4235,8 @@ export function createZcodeProvider(): ProviderRegistration {
             // showing as running, whatever an earlier stop or failure left.
             state.backgroundTurnSuspended = false;
             scheduleBackgroundReconcile(state);
+            // Opened on an account that ran out: off it before the first request.
+            void leaveSpentAccount(state).catch((error) => log("failover: moving a reopened session failed", String(error)));
             return;
           }
           case "session.prompt": {
@@ -3677,7 +4252,25 @@ export function createZcodeProvider(): ProviderRegistration {
               return;
             }
             const prepared = prepareZcodePrompt(input.prompt.input.content);
+            // A move to another account under way sends its turn from where
+            // it ends: the prompt waits for it.
+            while (state.failoverBusy || state.failoverMoving) {
+              await Promise.all([state.failoverBusy?.done, state.failoverMoving]);
+            }
+            if (state.closed || !state.ready || !state.modelSelection) {
+              throw new Error("ZCode session is not ready; reopen it before sending");
+            }
+            // A prompt of the user's is never the resume they stopped, whatever it says.
+            if (state.failoverStopped?.text === prepared.text) state.failoverStopped = undefined;
+            // Off an account that ran out, before the prompt asks anything of it.
+            await leaveSpentAccount(state);
             state.pendingClientMessageId = input.prompt.clientMessageId;
+            state.lastPrompt = {
+              clientMessageId: input.prompt.clientMessageId,
+              text: prepared.text,
+              ...(prepared.attachments ? { attachments: prepared.attachments } : {}),
+              providerId: state.modelSelection?.providerId,
+            };
             log("sending with model", { sessionId: input.sessionId, ...state.modelSelection });
             await client.requestOk("session/send", {
               sessionId: zcodeSessionId,
@@ -3706,6 +4299,7 @@ export function createZcodeProvider(): ProviderRegistration {
               state.backgroundTurnSuspended = true;
               if (state.backgroundTurnId) closeBackgroundTurn(state, "canceled");
               scheduleBackgroundStop(state);
+              stopPendingResume(state);
             }
             emit({ type: "request.completed", requestId: input.requestId });
             return;
@@ -3782,6 +4376,8 @@ export function createZcodeProvider(): ProviderRegistration {
                   state.modelSelection.options?.reasoningLevel,
                 );
                 await applyModel(state, selection);
+                // The user's own choice: a cooldown that began earlier does not move the session again.
+                if (changes.model !== undefined) state.manualModelAt = Date.now();
               }
               if (changes.mode !== undefined) {
                 const mode = changes.mode ?? catalog.defaultMode;
@@ -3863,6 +4459,8 @@ export function createZcodeProvider(): ProviderRegistration {
             if (state) {
               state.closed = true;
               state.ready = false;
+              dropPendingResume(state);
+              state.failoverStopped = undefined;
               closeSubagents(state);
             }
             await client.request("session/close", { sessionId: zcodeSessionId }).catch(() => undefined);
