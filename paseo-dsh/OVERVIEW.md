@@ -6,7 +6,7 @@ Paseo alongside Claude Code, Codex and ZCode: you can start sessions in
 any project directory, send prompts, rewind to an earlier message to
 withdraw or edit it, watch the timeline (reasoning, tool calls, replies),
 answer permission prompts, and switch models, reasoning effort, dsh Agent
-presets, and dsh permission presets independently.
+presets, dsh permission presets and dsh Agent Teams independently.
 
 ## How it works
 
@@ -171,6 +171,29 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   `/permission`, …). A slash command is executed by dsh's command service
   through the bridge instead of being sent to the model; the command's text
   result appears as a Paseo notice.
+- dsh Agent Teams (使用智能体团队) is a **智能体团队** composer toggle beside the
+  权限 setting, offered only where the installed dsh provides the service
+  (the base-backed `acp` profile does). dsh owns the selection: the toggle
+  is applied by the bridge plugin through `ctx.agentTeams.setEnabled` on the
+  session's root agent and saved as a `team/mode` event in the root
+  session's log, so it survives a reopen and dsh Web shows it too. A new
+  session starts with Agent Teams off, as in dsh; once on, the root and
+  every descendant get the four shared task tools (`team_task_create`,
+  `team_task_get`, `team_task_list`, `team_task_update`) and dsh's Team
+  prompt beside the subagent tools they always have. Each change of the
+  selection renders as a timeline notice, and each task revision updates one
+  stable **Team** row (the board's tasks with status, owner, blockers and
+  write scopes); a reopened session replays both from the log. The board is
+  deliberately not Paseo's todo list: that panel shows the latest `todo`
+  item only, so a second list would overwrite the model's own `todo_write`.
+  `team_task_*`, `send_message`, `list_agents`, `interrupt_agent` and
+  `wait_agent` calls render as labelled rows. Turning Agent Teams off keeps
+  the tasks and the subagents, as in dsh. Only the root session's agent can
+  change the selection; dsh's refusal or a failed save fails the change and
+  leaves the toggle where it was. The bridge confirms whether dsh offers
+  Agent Teams and what the session saved after every session open, because
+  a resumed session can be registered after its response has left the
+  connector.
 - Retries and compaction surface as they happen: `llm/retry` becomes a
   warning notice (with the failure's stable code mapped to a short Chinese
   explanation), and `compaction/start|summary|end` becomes Paseo's native

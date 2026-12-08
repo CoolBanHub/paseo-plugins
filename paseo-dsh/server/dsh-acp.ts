@@ -37,8 +37,13 @@ import {
   PERMISSION_SETTING_DESCRIPTION,
   PERMISSION_SETTING_ID,
   PERMISSION_SETTING_NAME,
+  TEAM_SETTING_CATEGORY,
+  TEAM_SETTING_DESCRIPTION,
+  TEAM_SETTING_ID,
+  TEAM_SETTING_NAME,
 } from "./dsh-labels.ts";
 import type { DshModeId } from "./dsh-labels.ts";
+import { foldTeamTask, parseTeamTask, type DshTeamBoard } from "./dsh-team.ts";
 import {
   loadProtectedSessionIds,
   removeEmptyProbeSession,
@@ -319,10 +324,39 @@ async function writeCatalog(ctx) {
       ...catalog,
       options: catalog.options.filter((option) => option.value !== "custom"),
       sessionPermissions,
+      agentTeam: teamCatalog(ctx),
     }));
   } catch (error) {
     ctx.logger.warn("paseo-dsh: permission catalog unavailable", error);
   }
+}
+
+// dsh's Agent Teams service, when the profile provides one (base-backed
+// profiles do). It is read through ctx.get instead of injected so a dsh
+// without it still loads this bridge; the connector then offers no toggle.
+function teamService(ctx) {
+  try {
+    return ctx.get("agentTeams");
+  } catch {
+    return undefined;
+  }
+}
+
+// Whether dsh offers Agent Teams here, and which root sessions turned it on.
+function teamCatalog(ctx) {
+  const team = teamService(ctx);
+  if (!team || typeof team.isEnabled !== "function") return { available: false };
+  const sessions = {};
+  for (const [sessionId, agent] of permissionAgents) {
+    // A descendant uses its root's selection; only a root's own is a setting.
+    if (agent.session.header && agent.session.header.origin === "subagent") continue;
+    try {
+      if (team.isEnabled(agent) === true) sessions[sessionId] = true;
+    } catch (error) {
+      ctx.logger.warn("paseo-dsh: team selection unavailable", { sessionId, error });
+    }
+  }
+  return { available: true, sessions };
 }
 
 async function applyPermission(ctx, agent, preset) {
@@ -517,6 +551,20 @@ function eventMirror(ctx) {
       }
       if (event.type === "working-directory/change") {
         appendEvent("working-directory", sessionId, data);
+        return;
+      }
+      // Agent Teams live in the root session's log: each saved selection
+      // and task revision is mirrored as dsh writes it. The connector folds
+      // the revisions into the board it shows.
+      if (event.type === "team/mode") {
+        appendEvent("team-mode", sessionId, {
+          enabled: data.enabled === true,
+          ...(typeof event.seq === "number" ? { seq: event.seq } : {}),
+        });
+        return;
+      }
+      if (event.type === "team/task") {
+        appendEvent("team-task", sessionId, { task: data.task });
         return;
       }
       if (event.type === "plan/mode") {
@@ -893,6 +941,38 @@ function questionBridge(ctx) {
   });
 }
 
+// The agent a request names. Paseo can ask about a session whose
+// agent/created handling is still running, so give it a moment to appear.
+async function liveAgent(sessionId) {
+  const deadline = Date.now() + 3000;
+  while (!permissionAgents.has(sessionId) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return permissionAgents.get(sessionId);
+}
+
+// What the connector needs for the Team toggle: whether dsh offers Agent
+// Teams here, the selection this session saved, and its current board. A
+// projection that failed to fold is reported instead of hiding the toggle.
+async function teamState(ctx, sessionId) {
+  const team = teamService(ctx);
+  if (!team || typeof team.isEnabled !== "function") return { available: false, enabled: false, tasks: [] };
+  const agent = await liveAgent(sessionId);
+  if (!agent) return { available: true, enabled: false, tasks: [] };
+  let failure;
+  const read = (fallback, operation) => {
+    try {
+      return operation();
+    } catch (error) {
+      failure = error && error.message ? error.message : String(error);
+      return fallback;
+    }
+  };
+  const enabled = read(false, () => team.isEnabled(agent) === true);
+  const tasks = read([], () => team.listTasks(agent) ?? []);
+  return { available: true, enabled, tasks, ...(failure ? { failure } : {}) };
+}
+
 // Commands arrive as request files from the connector.
 async function processRequests(ctx) {
   if (processingRequests || !requestDir || !responseDir) return;
@@ -945,6 +1025,24 @@ async function processRequests(ctx) {
         } else if (request.kind === "locate") {
           const agent = permissionAgents.get(request.sessionId);
           writeJson(responseFile, { ok: true, result: { cut: await locateMessage(agent, request) } });
+        } else if (request.kind === "team-mode") {
+          // Paseo's Team toggle. dsh saves the selection in the root
+          // session's log and takes effect before this answers, so the
+          // connector reports what the session now runs with.
+          const team = teamService(ctx);
+          if (!team || typeof team.setEnabled !== "function") {
+            throw new Error("当前 dsh 配置未提供智能体团队");
+          }
+          const agent = await liveAgent(request.sessionId);
+          if (!agent) throw new Error("会话尚未就绪，暂时无法切换智能体团队");
+          await team.setEnabled(agent, request.enabled === true);
+          writeJson(responseFile, {
+            ok: true,
+            result: { available: true, enabled: team.isEnabled(agent) === true },
+          });
+          await writeCatalog(ctx);
+        } else if (request.kind === "team-state") {
+          writeJson(responseFile, { ok: true, result: await teamState(ctx, request.sessionId) });
         } else {
           writeJson(responseFile, { ok: false, error: "unknown bridge request" });
         }
@@ -1042,16 +1140,26 @@ function dshProfileRoot(profile: string): string {
   return join(process.env.DSH_HOME ?? join(homedir(), ".dsh"), "profiles", profile);
 }
 
-function readPermissionCatalog(file: string): {
+/** The catalog the in-dsh bridge writes for the connector (see its writeCatalog). */
+interface BridgeCatalog {
   options: Array<{ value: string; name: string }>;
   defaultPreset?: string;
   sessionPermissions?: Record<string, string>;
-} {
+  /**
+   * dsh's Agent Teams as the bridge sees them. `available` is false in a
+   * dsh without the service and unknown (absent) until the bridge has
+   * written its catalog; the session open's `team-state` request settles it.
+   */
+  agentTeam?: { available?: boolean; sessions?: Record<string, boolean> };
+}
+
+function readBridgeCatalog(file: string): BridgeCatalog {
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8")) as {
       options?: unknown;
       defaultPreset?: unknown;
       sessionPermissions?: unknown;
+      agentTeam?: unknown;
     };
     const options = Array.isArray(parsed.options)
       ? parsed.options.filter((option): option is { value: string; name: string } =>
@@ -1067,6 +1175,7 @@ function readPermissionCatalog(file: string): {
         sessionPermissions: parsed.sessionPermissions && typeof parsed.sessionPermissions === "object"
           ? parsed.sessionPermissions as Record<string, string>
           : undefined,
+        agentTeam: parseTeamCatalog(parsed.agentTeam),
       };
     }
   } catch {
@@ -1076,6 +1185,32 @@ function readPermissionCatalog(file: string): {
     // express.
   }
   return { options: DEFAULT_PERMISSION_OPTIONS, defaultPreset: "workspace-write" };
+}
+
+/** The bridge's Agent Teams report; only sessions it saw as enabled count. */
+function parseTeamCatalog(value: unknown): BridgeCatalog["agentTeam"] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const team = value as { available?: unknown; sessions?: unknown };
+  const entries = team.sessions && typeof team.sessions === "object" && !Array.isArray(team.sessions)
+    ? Object.entries(team.sessions as Record<string, unknown>).filter(([, enabled]) => enabled === true)
+    : [];
+  return { available: team.available === true, sessions: Object.fromEntries(entries) as Record<string, boolean> };
+}
+
+/** The Team selection a session is shown with: what Paseo last set, else what dsh saved. */
+function teamSelectionOf(catalog: BridgeCatalog, sessionId: string, selections: Map<string, boolean>): boolean {
+  return selections.get(sessionId) ?? catalog.agentTeam?.sessions?.[sessionId] === true;
+}
+
+function teamConfigOption(enabled: boolean): ConfigOption {
+  return {
+    id: TEAM_SETTING_ID,
+    name: TEAM_SETTING_NAME,
+    description: TEAM_SETTING_DESCRIPTION,
+    category: TEAM_SETTING_CATEGORY,
+    type: "boolean",
+    currentValue: enabled,
+  };
 }
 
 function permissionConfigOption(
@@ -1100,6 +1235,8 @@ function decorateConfigOptions(
   source: unknown,
   permissionOptions: Array<{ value: string; name: string }>,
   currentPermission: string,
+  // The Team toggle's value; left out where dsh provides no Agent Teams.
+  team?: boolean,
 ): ConfigOption[] {
   const options = Array.isArray(source) ? source as ConfigOption[] : [];
   const insert = (next: ConfigOption[], setting: ConfigOption): ConfigOption[] => {
@@ -1108,7 +1245,8 @@ function decorateConfigOptions(
     next[existing] = setting;
     return next;
   };
-  return insert([...options], permissionConfigOption(permissionOptions, currentPermission));
+  const decorated = insert([...options], permissionConfigOption(permissionOptions, currentPermission));
+  return team === undefined ? decorated : insert(decorated, teamConfigOption(team));
 }
 
 function writePermissionSelections(file: string, selections: Map<string, string>): void {
@@ -1671,9 +1809,16 @@ export function createDshConnector(
     const sessionCwds = new Map<string, string>();
     const launchPermission = launchContext?.settings?.[PERMISSION_SETTING_ID];
     const configuredPermission = typeof launchPermission === "string" ? launchPermission : undefined;
-    const currentPermissionFor = (sessionId: string, cwd?: string, catalog = readPermissionCatalog(permissionCatalogFile)) =>
+    const currentPermissionFor = (sessionId: string, cwd?: string, catalog = readBridgeCatalog(permissionCatalogFile)) =>
       permissionSelections.get(sessionId) ?? catalog.sessionPermissions?.[sessionId] ?? configuredPermission ??
       projectPermissions.get(cwd) ?? catalog.defaultPreset ?? catalog.options[0]?.value ?? "workspace-write";
+    // Agent Teams. `teamSelections` is what each session's toggle last
+    // showed and `teamChanges` counts the toggle requests a session received,
+    // so a state read that a later change overtakes is discarded. A board is
+    // the connector's fold of the task revisions the bridge mirrors.
+    const teamSelections = new Map<string, boolean>();
+    const teamChanges = new Map<string, number>();
+    const teamBoards = new Map<string, DshTeamBoard>();
     let currentMode = initialMode;
     const processMode = initialMode;
     let fromAgentController: { enqueue(chunk: AcpStreamMessage): void } | undefined;
@@ -1804,7 +1949,7 @@ export function createDshConnector(
               sessionId?: unknown;
               configId?: unknown;
             } | undefined;
-            if (params?.configId !== PERMISSION_SETTING_ID) {
+            if (params?.configId !== PERMISSION_SETTING_ID && params?.configId !== TEAM_SETTING_ID) {
               tracked.set(message.id, {
                 config: true,
                 sessionId: typeof params?.sessionId === "string" ? params.sessionId : undefined,
@@ -1839,8 +1984,23 @@ export function createDshConnector(
             const params = message.params as {
               sessionId?: unknown;
               configId?: unknown;
+              type?: unknown;
               value?: unknown;
             } | undefined;
+            if (params?.configId === TEAM_SETTING_ID) {
+              // The bridge applies it inside dsh and answers when the
+              // selection is saved; the answer is the session's new options.
+              if (typeof params.sessionId !== "string" || params.type !== "boolean" || typeof params.value !== "boolean") {
+                fromAgentController?.enqueue({
+                  jsonrpc: "2.0",
+                  id: message.id,
+                  error: { code: -32602, message: "Agent team setting requires a session id and a boolean value" },
+                });
+                return;
+              }
+              void setTeamMode(message.id, params.sessionId, params.value);
+              return;
+            }
             if (params?.configId === PERMISSION_SETTING_ID) {
               if (typeof params.sessionId !== "string" || typeof params.value !== "string") {
                 fromAgentController?.enqueue({
@@ -1850,7 +2010,7 @@ export function createDshConnector(
                 });
                 return;
               }
-              const catalog = readPermissionCatalog(permissionCatalogFile);
+              const catalog = readBridgeCatalog(permissionCatalogFile);
               if (!catalog.options.some((option) => option.value === params.value)) {
                 fromAgentController?.enqueue({
                   jsonrpc: "2.0",
@@ -2080,12 +2240,15 @@ export function createDshConnector(
               if (update?.sessionUpdate === "config_option_update") {
                 const sessionId = (message.params as { sessionId?: unknown }).sessionId;
                 if (typeof sessionId === "string") {
-                  const catalog = readPermissionCatalog(permissionCatalogFile);
+                  const catalog = readBridgeCatalog(permissionCatalogFile);
                   const current = currentPermissionFor(sessionId, sessionCwds.get(sessionId), catalog);
                   const decorated = decorateConfigOptions(
                     update.configOptions,
                     catalog.options,
                     current,
+                    catalog.agentTeam?.available === true
+                      ? teamSelectionOf(catalog, sessionId, teamSelections)
+                      : undefined,
                   );
                   update.configOptions = decorated;
                   sessionConfigOptions.set(sessionId, decorated);
@@ -2138,21 +2301,31 @@ export function createDshConnector(
                 if (sessionId) {
                   const cwd = request.cwd ?? launchContext?.cwd;
                   if (cwd) sessionCwds.set(sessionId, cwd);
-                  const catalog = readPermissionCatalog(permissionCatalogFile);
+                  const catalog = readBridgeCatalog(permissionCatalogFile);
                   const currentPermission = currentPermissionFor(sessionId, cwd, catalog);
                   permissionSelections.set(sessionId, currentPermission);
+                  // The toggle is offered once the bridge says dsh has Agent
+                  // Teams; a resumed session shows the selection dsh saved.
+                  const team = catalog.agentTeam?.available === true
+                    ? teamSelectionOf(catalog, sessionId, teamSelections)
+                    : undefined;
+                  if (team !== undefined) teamSelections.set(sessionId, team);
                   const decorated = decorateConfigOptions(
                     result.configOptions,
                     catalog.options,
                     currentPermission,
+                    team,
                   );
                   result.configOptions = decorated;
                   sessionConfigOptions.set(sessionId, decorated);
                   log("exposed dsh permission setting", { sessionId, currentPermission });
+                  // The bridge may still be registering a resumed session
+                  // above; its own answer settles the toggle's presence and value.
+                  if (!request.probe) void reconcileTeam(sessionId);
                 }
               }
               if (request?.config && request.sessionId) {
-                const catalog = readPermissionCatalog(permissionCatalogFile);
+                const catalog = readBridgeCatalog(permissionCatalogFile);
                 const currentPermission = currentPermissionFor(
                   request.sessionId,
                   sessionCwds.get(request.sessionId),
@@ -2162,6 +2335,9 @@ export function createDshConnector(
                   result.configOptions,
                   catalog.options,
                   currentPermission,
+                  catalog.agentTeam?.available === true
+                    ? teamSelectionOf(catalog, request.sessionId, teamSelections)
+                    : undefined,
                 );
                 result.configOptions = decorated;
                 sessionConfigOptions.set(request.sessionId, decorated);
@@ -2285,6 +2461,17 @@ export function createDshConnector(
           cancelDshQuestion(toolCallId);
         }
         // Fall through: the transformer also renders a timeout notice.
+      }
+      // A task revision becomes the whole board: the connector folds it and
+      // the transformer only renders what it is given.
+      if (record.kind === "team-task") {
+        const task = parseTeamTask(data.task);
+        if (!task) return true;
+        const board: DshTeamBoard = teamBoards.get(sessionId) ?? new Map();
+        foldTeamTask(board, task);
+        teamBoards.set(sessionId, board);
+        emitDshEvent(sessionId, "team-board", { tasks: [...board.values()] });
+        return true;
       }
       try {
         fromAgentController.enqueue({
@@ -2617,11 +2804,16 @@ export function createDshConnector(
       return revertFilesFromReceiptLog(receiptLogPath(sessionId), afterSeq, count);
     }
 
-    /** Queue one request for the in-dsh bridge and wait for its response file. */
+    /**
+     * Queue one request for the in-dsh bridge and wait for its response file.
+     * `options` names a request in its own failures; the defaults are the
+     * rewind's.
+     */
     async function bridgeRequest(
-      kind: "rewind" | "locate",
+      kind: "rewind" | "locate" | "team-mode" | "team-state",
       sessionId: string,
       fields: Record<string, unknown>,
+      options: { timeoutMs?: number; timeoutMessage?: string; failedMessage?: string } = {},
     ): Promise<Record<string, unknown>> {
       const requestId = `${kind}-${randomUUID()}`;
       const requestFile = join(bridgeRequestDir, `${requestId}.json`);
@@ -2635,7 +2827,7 @@ export function createDshConnector(
       } catch (error) {
         throw new Error(`回退请求无法排队：${error instanceof Error ? error.message : String(error)}`);
       }
-      const deadline = Date.now() + 60_000;
+      const deadline = Date.now() + (options.timeoutMs ?? 60_000);
       let response: Record<string, unknown> | undefined;
       while (!bridgeDisposed && Date.now() < deadline) {
         try {
@@ -2646,10 +2838,12 @@ export function createDshConnector(
         }
       }
       rmSync(responseFile, { force: true });
-      if (!response) throw new Error("回退请求超时，会话未改动");
+      if (!response) throw new Error(options.timeoutMessage ?? "回退请求超时，会话未改动");
       if (response.ok !== true) {
-        const message = typeof response.error === "string" ? response.error : "回退失败，会话未改动";
-        log("rewind rejected", { sessionId, kind, error: message });
+        const message = typeof response.error === "string"
+          ? response.error
+          : options.failedMessage ?? "回退失败，会话未改动";
+        log(kind.startsWith("team-") ? "team request rejected" : "rewind rejected", { sessionId, kind, error: message });
         throw new Error(message);
       }
       return response;
@@ -2681,6 +2875,123 @@ export function createDshConnector(
       const result = (await bridgeRequest("locate", sessionId, { messageId })).result as { cut?: unknown } | undefined;
       if (typeof result?.cut !== "number") throw new Error("dsh 未返回这条消息的位置，未做任何改动");
       return result.cut;
+    }
+
+    // ---- Agent Teams -------------------------------------------------------
+    // dsh owns the selection: the bridge saves it in the root session's log
+    // through ctx.agentTeams, so it survives a reopen and dsh Web sees it
+    // too. The connector only shows it and reports what dsh answered.
+
+    /** The session's options with its Team toggle set to `enabled`, or without a toggle. */
+    function teamDecoratedOptions(sessionId: string, enabled: boolean | undefined): ConfigOption[] {
+      const others = (sessionConfigOptions.get(sessionId) ?? []).filter((option) => option.id !== TEAM_SETTING_ID);
+      return enabled === undefined ? others : [...others, teamConfigOption(enabled)];
+    }
+
+    /** Push the options a session is shown with as a config_option_update. */
+    function publishSessionConfig(sessionId: string): void {
+      if (!liveSessions.has(sessionId) || !fromAgentController) return;
+      try {
+        fromAgentController.enqueue({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "config_option_update",
+              configOptions: sessionConfigOptions.get(sessionId) ?? [],
+            },
+          },
+        });
+      } catch {
+        // The stream is gone; nothing is shown any more.
+      }
+    }
+
+    /** Show the toggle as `enabled`, or drop it when undefined; publish the change. */
+    function showTeam(sessionId: string, enabled: boolean | undefined): void {
+      sessionConfigOptions.set(sessionId, teamDecoratedOptions(sessionId, enabled));
+      if (enabled === undefined) teamSelections.delete(sessionId);
+      else teamSelections.set(sessionId, enabled);
+      publishSessionConfig(sessionId);
+    }
+
+    /** Fold the board dsh listed for a session under the revisions mirrored since. */
+    function seedTeamBoard(sessionId: string, tasks: unknown): void {
+      if (!Array.isArray(tasks)) return;
+      const board: DshTeamBoard = teamBoards.get(sessionId) ?? new Map();
+      for (const value of tasks) {
+        const task = parseTeamTask(value);
+        if (task && !board.has(task.id)) board.set(task.id, task);
+      }
+      teamBoards.set(sessionId, board);
+    }
+
+    /**
+     * Ask the bridge whether dsh offers Agent Teams and which selection a
+     * session saved, then correct what the session opened with: the bridge
+     * can still be registering a resumed session when its response leaves,
+     * so the catalog read there is only a first guess.
+     */
+    async function reconcileTeam(sessionId: string): Promise<void> {
+      const changes = teamChanges.get(sessionId) ?? 0;
+      let response: Record<string, unknown> | undefined;
+      try {
+        response = await bridgeRequest("team-state", sessionId, {}, {
+          timeoutMs: 10_000,
+          timeoutMessage: "查询智能体团队状态超时",
+          failedMessage: "查询智能体团队状态失败",
+        });
+      } catch {
+        // The bridge is gone or silent; the toggle keeps what it opened with.
+        return;
+      }
+      // A toggle request that started meanwhile reports its own outcome.
+      if ((teamChanges.get(sessionId) ?? 0) !== changes) return;
+      const state = response.result as { available?: unknown; enabled?: unknown; tasks?: unknown } | undefined;
+      const available = state?.available === true;
+      const enabled = state?.enabled === true;
+      seedTeamBoard(sessionId, state?.tasks);
+      if (!available) {
+        if (teamSelections.has(sessionId)) showTeam(sessionId, undefined);
+      } else if (teamSelections.get(sessionId) !== enabled) {
+        showTeam(sessionId, enabled);
+      }
+    }
+
+    /** Apply Paseo's Team toggle inside dsh, then answer the config request. */
+    async function setTeamMode(requestId: string | number, sessionId: string, enabled: boolean): Promise<void> {
+      const respond = (
+        answer: { result: { configOptions: ConfigOption[] } } | { error: { code: number; message: string } },
+      ) => {
+        if (!fromAgentController) return;
+        try {
+          fromAgentController.enqueue({ jsonrpc: "2.0", id: requestId, ...answer });
+        } catch {
+          // The stream is gone, and so is the request.
+        }
+      };
+      teamChanges.set(sessionId, (teamChanges.get(sessionId) ?? 0) + 1);
+      let state: { enabled?: unknown } | undefined;
+      try {
+        state = (await bridgeRequest("team-mode", sessionId, { enabled }, {
+          timeoutMs: 15_000,
+          timeoutMessage: "切换智能体团队超时，请重试",
+          failedMessage: "切换智能体团队失败",
+        })).result as { enabled?: unknown } | undefined;
+      } catch (error) {
+        respond({
+          error: {
+            code: -32603,
+            message: `无法切换智能体团队：${error instanceof Error ? error.message : String(error)}`,
+          },
+        });
+        return;
+      }
+      const current = state?.enabled === true;
+      showTeam(sessionId, current);
+      respond({ result: { configOptions: sessionConfigOptions.get(sessionId) ?? [] } });
+      log("changed dsh agent team", { sessionId, enabled: current });
     }
 
     /** The provider's handle on one dsh session this process hosts. */

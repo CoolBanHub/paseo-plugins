@@ -1,6 +1,7 @@
 import type { AcpTransformer, AcpVendorUpdate } from "@getpaseo/plugin/server/acp";
 import type { ProviderNotice, ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import { dshFailurePresentation } from "./dsh-error-present.ts";
+import { parseTeamTask, teamBoardUpdate, teamModeUpdate } from "./dsh-team.ts";
 
 /**
  * dsh events that the ACP bridge does not project onto its standard
@@ -427,6 +428,16 @@ export function dshEventUpdates(
       return subagentUpdate(kind, data);
     case "goal-change":
       return goalUpdate(data);
+    // Agent Teams: the connector folds task revisions into the whole board
+    // before mirroring it, so the row only needs the tasks it lists.
+    case "team-mode":
+      return teamModeUpdate(sessionId, data.enabled === true, typeof data.seq === "number" ? data.seq : undefined);
+    case "team-board":
+      return teamBoardUpdate(
+        (Array.isArray(data.tasks) ? data.tasks : [])
+          .map(parseTeamTask)
+          .filter((task): task is NonNullable<typeof task> => task !== undefined),
+      );
     case "working-directory": {
       const cwd = text(data.cwd);
       return cwd

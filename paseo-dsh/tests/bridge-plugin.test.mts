@@ -64,7 +64,9 @@ test.after(() => rmSync(home, { recursive: true, force: true }));
 
 type Handler = (...args: unknown[]) => unknown;
 
-function fakeContext() {
+// `team` stands in for dsh's optional agentTeams service; without it the
+// bridge must still load, as it does in a dsh without Agent Teams.
+function fakeContext(team?: unknown) {
   const handlers = new Map<string, Handler[]>();
   const calls = {
     commands: [] as string[],
@@ -85,6 +87,7 @@ function fakeContext() {
     },
     get(name: string) {
       if (name === "commands") return commands;
+      if (name === "agentTeams") return team;
       return undefined;
     },
     logger: { warn() {} },
@@ -672,4 +675,154 @@ test("a timed-out dsh question emits question-cancelled", async () => {
   );
   const cancelled = readEvents().find((event) => event.kind === "question-cancelled");
   assert.ok(cancelled, "the cancellation is mirrored so the connector can dismiss the form");
+});
+
+/** Poll until `read` yields a value; fails the test with `what` after 3s. */
+async function until<T>(read: () => T | undefined, what: string): Promise<T> {
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const value = read();
+    if (value !== undefined) return value;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return assert.fail(`timed out waiting for ${what}`);
+}
+
+test("the bridge mirrors Agent Teams and saves Paseo's toggle through dsh's agentTeams", async (t) => {
+  // Every bridge this file started still polls the shared request directory,
+  // so this one talks over directories of its own.
+  const teamRequestDir = join(home, "bridge-requests-team");
+  const teamResponseDir = join(home, "bridge-responses-team");
+  const catalogFile = join(home, "bridge-catalog.json");
+  mkdirSync(teamRequestDir, { recursive: true });
+  mkdirSync(teamResponseDir, { recursive: true });
+  process.env.DSH_BRIDGE_REQUEST_DIR = teamRequestDir;
+  process.env.DSH_BRIDGE_RESPONSE_DIR = teamResponseDir;
+  process.env.DSH_PERMISSION_CATALOG_FILE = catalogFile;
+  t.after(() => {
+    process.env.DSH_BRIDGE_REQUEST_DIR = requestDir;
+    process.env.DSH_BRIDGE_RESPONSE_DIR = responseDir;
+    delete process.env.DSH_PERMISSION_CATALOG_FILE;
+  });
+  const responseOf = (requestId: string): Record<string, unknown> | undefined => {
+    try {
+      return JSON.parse(readFileSync(join(teamResponseDir, `${requestId}.json`), "utf8")) as Record<string, unknown>;
+    } catch {
+      return undefined;
+    }
+  };
+  const ask = (request: Record<string, unknown>) =>
+    writeFileSync(join(process.env.DSH_BRIDGE_REQUEST_DIR ?? teamRequestDir, `${String(request.requestId)}.json`), JSON.stringify(request));
+  const bridgePath = await generatedBridgePath();
+  const bridge = await import(`${pathToFileURL(bridgePath).href}?v=${Date.now()}`) as {
+    apply(ctx: unknown): void;
+  };
+  // dsh keeps one selection per tree: a descendant reads its root's.
+  let mode = false;
+  let refuseWrites = false;
+  const setCalls: Array<[string, boolean]> = [];
+  const listed: Record<string, unknown>[] = [];
+  const team = {
+    isEnabled: () => mode,
+    setEnabled: async (agent: { session: { id: string } }, value: boolean) => {
+      if (refuseWrites) throw new Error("flush failed");
+      setCalls.push([agent.session.id, value]);
+      mode = value;
+    },
+    listTasks: () => listed,
+  };
+  const fake = fakeContext(team);
+  bridge.apply(fake.ctx);
+  const create = (agent: unknown) =>
+    (fake.handlers("agent/created")[0] as (arg: unknown) => Promise<void>)({ agent });
+  const agent = { session: { id: "session-team", header: { id: "session-team" } }, ctx: {} };
+  await create(agent);
+  await create({ session: { id: "child-1", header: { id: "child-1", origin: "subagent" } }, ctx: {} });
+  const catalog = () => JSON.parse(readFileSync(catalogFile, "utf8")) as { agentTeam?: unknown };
+  assert.deepEqual(catalog().agentTeam, { available: true, sessions: {} });
+
+  // Paseo's toggle is dsh's own setEnabled on the root agent, and the answer
+  // reports what the session now runs with.
+  ask({ kind: "team-mode", requestId: "team-on", sessionId: "session-team", enabled: true });
+  assert.deepEqual(await until(() => responseOf("team-on"), "the toggle's answer"), {
+    ok: true,
+    result: { available: true, enabled: true },
+  });
+  assert.deepEqual(setCalls, [["session-team", true]]);
+  assert.deepEqual(
+    catalog().agentTeam,
+    { available: true, sessions: { "session-team": true } },
+    "only the root's selection is reported; a descendant shares it",
+  );
+
+  const snapshot = {
+    id: "task-1",
+    revision: 1,
+    subject: "审查差异",
+    description: "检查改动",
+    status: "pending",
+    blockedBy: [],
+    writeScopes: ["src/"],
+  };
+  listed.push(snapshot);
+  ask({ kind: "team-state", requestId: "team-look", sessionId: "session-team" });
+  assert.deepEqual(await until(() => responseOf("team-look"), "the state's answer"), {
+    ok: true,
+    result: { available: true, enabled: true, tasks: [snapshot] },
+  });
+
+  // What dsh writes to the root session's log reaches the connector raw.
+  fake.emit("session/event", { header: { id: "session-team" } }, { type: "team/mode", seq: 9, data: { enabled: true } });
+  fake.emit("session/event", { header: { id: "session-team" } }, {
+    type: "team/task",
+    data: { version: 2, teamId: "session-team", task: snapshot },
+  });
+  const events = readEvents();
+  assert.deepEqual(events.find((event) => event.kind === "team-mode")?.data, { enabled: true, seq: 9 });
+  assert.deepEqual(events.find((event) => event.kind === "team-task")?.data, { task: snapshot });
+
+  // dsh's own refusal (here a failed flush) is passed on unanswered as success.
+  refuseWrites = true;
+  ask({ kind: "team-mode", requestId: "team-off", sessionId: "session-team", enabled: false });
+  assert.deepEqual(await until(() => responseOf("team-off"), "the refused toggle's answer"), {
+    ok: false,
+    error: "flush failed",
+  });
+
+  // A dsh without the service loads the same bridge and says so. Its
+  // directories are its own: the bridge above still polls the first pair.
+  const bareRequestDir = join(home, "bridge-requests-bare");
+  const bareResponseDir = join(home, "bridge-responses-bare");
+  mkdirSync(bareRequestDir, { recursive: true });
+  mkdirSync(bareResponseDir, { recursive: true });
+  process.env.DSH_BRIDGE_REQUEST_DIR = bareRequestDir;
+  process.env.DSH_BRIDGE_RESPONSE_DIR = bareResponseDir;
+  const bare = await import(`${pathToFileURL(bridgePath).href}?v=${Date.now()}-bare`) as {
+    apply(ctx: unknown): void;
+  };
+  bare.apply(fakeContext().ctx);
+  assert.deepEqual(
+    await until(() => {
+      const report = catalog().agentTeam as { available?: boolean } | undefined;
+      return report?.available === false ? report : undefined;
+    }, "the bare bridge's catalog"),
+    { available: false },
+  );
+  ask({ kind: "team-mode", requestId: "team-missing", sessionId: "session-team", enabled: true });
+  const bareAnswer = (requestId: string) => {
+    try {
+      return JSON.parse(readFileSync(join(bareResponseDir, `${requestId}.json`), "utf8")) as Record<string, unknown>;
+    } catch {
+      return undefined;
+    }
+  };
+  assert.deepEqual(await until(() => bareAnswer("team-missing"), "the missing service's answer"), {
+    ok: false,
+    error: "当前 dsh 配置未提供智能体团队",
+  });
+  ask({ kind: "team-state", requestId: "team-none", sessionId: "session-team" });
+  assert.deepEqual(await until(() => bareAnswer("team-none"), "the missing service's state"), {
+    ok: true,
+    result: { available: false, enabled: false, tasks: [] },
+  });
 });

@@ -4,7 +4,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
-import type { ProviderConnection, ProviderEvent, ProviderInput, ProviderRegistration } from "@getpaseo/plugin/server/provider";
+import type {
+  ProviderConnection,
+  ProviderEvent,
+  ProviderInput,
+  ProviderRegistration,
+  ProviderTimelineItem,
+} from "@getpaseo/plugin/server/provider";
 import { dshHistoryTimelineItems, withDshHistoryReplay } from "../server/history-replay.ts";
 import { readDshSessionEvents, type DshSessionEvent } from "../server/probe-cleanup.ts";
 
@@ -207,6 +213,73 @@ test("attachment blocks replay with name and size annotations", () => {
   const text = items[0]?.type === "user_message" ? items[0].text : "";
   assert.match(text, /\[图片 image\/png · 2KB\]/);
   assert.match(text, /\[文件 report\.pdf · 3\.0MB\]/);
+});
+
+test("Team selections replay as notices and every task revision as the same board row", () => {
+  const task = (seq: number, task: Record<string, unknown>): DshSessionEvent => ({
+    type: "team/task",
+    seq,
+    data: { version: 2, teamId: "history-team", task },
+  });
+  const events: DshSessionEvent[] = [
+    { type: "team/mode", seq: 1, data: { enabled: true } },
+    task(2, { id: "task-1", revision: 1, subject: "梳理接口", description: "", status: "pending", blockedBy: [], writeScopes: [] }),
+    task(3, {
+      id: "task-1",
+      revision: 2,
+      subject: "梳理接口",
+      description: "",
+      status: "completed",
+      ownerId: "root-id",
+      ownerName: "lead",
+      blockedBy: [],
+      writeScopes: [],
+    }),
+    task(4, { id: "task-2", revision: 1, subject: "写测试", description: "", status: "in_progress", blockedBy: [], writeScopes: ["tests/"] }),
+    // An older revision re-read after a newer one never rolls the board back.
+    task(5, { id: "task-1", revision: 1, subject: "梳理接口", description: "", status: "pending", blockedBy: [], writeScopes: [] }),
+    task(6, { id: "task-2", revision: 2, subject: "写测试", description: "", status: "deleted", blockedBy: [], writeScopes: [] }),
+    { type: "team/mode", seq: 7, data: { enabled: false } },
+  ];
+  const items = dshHistoryTimelineItems("history-team", events);
+  const notices = items.filter((item) => item.type === "notification");
+  assert.deepEqual(
+    notices.map((item) => item.type === "notification" && [item.id, item.message]),
+    [
+      ["dsh:team-mode:history-team:1", "智能体团队：已开启：主会话与子代理共享任务板协作"],
+      ["dsh:team-mode:history-team:7", "智能体团队：已关闭：保留已有任务和子代理，后续步骤不再提供团队工具"],
+    ],
+    "each saved selection keeps its place in the transcript",
+  );
+  type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
+  const boards = items.filter(
+    (item): item is ToolItem => item.type === "tool_call" && item.id === "dsh:team-board",
+  );
+  const boardText = (item: ProviderTimelineItem | undefined) =>
+    item?.type === "tool_call" && item.detail.type === "plain_text" ? item.detail.text : undefined;
+  assert.deepEqual(
+    boards.map(boardText),
+    [
+      "○ task-1 梳理接口",
+      "✓ task-1 梳理接口",
+      "✓ task-1 梳理接口\n● task-2 写测试\n    写入 tests/",
+      "✓ task-1 梳理接口\n● task-2 写测试\n    写入 tests/",
+      "✓ task-1 梳理接口",
+    ],
+    "each revision re-renders the same row with the board as it stood",
+  );
+  const last = boards.at(-1);
+  assert.equal(last?.status, "completed", "the board settles once its tasks are done");
+  assert.equal(
+    last?.detail.type === "plain_text" && last.detail.label,
+    "任务板 · 1/1 完成",
+  );
+  // A board emptied last says so instead of keeping its final task.
+  const emptied = dshHistoryTimelineItems("history-team", [
+    task(2, { id: "task-1", revision: 1, subject: "写测试", status: "pending", blockedBy: [], writeScopes: [] }),
+    task(3, { id: "task-1", revision: 2, subject: "写测试", status: "deleted", blockedBy: [], writeScopes: [] }),
+  ]).at(-1);
+  assert.equal(boardText(emptied), "暂无任务");
 });
 
 test("oversized histories keep the newest window instead of disabling replay", async (t) => {

@@ -13,6 +13,18 @@ const rl = readline.createInterface({ input: process.stdin });
 let nextId = 1;
 const created = [];
 
+// Reproduce the bridge plugin's startup catalog. DSH_MOCK_AGENT_TEAM=1
+// stands for a dsh whose profile provides Agent Teams; unset, no catalog is
+// written at all and the connector falls back to its built-in presets.
+const catalogFile = process.env.DSH_PERMISSION_CATALOG_FILE;
+if (catalogFile && process.env.DSH_MOCK_AGENT_TEAM) {
+  fs.writeFileSync(catalogFile, JSON.stringify({
+    options: [{ value: "read-only", name: "Read only" }, { value: "workspace-write", name: "Workspace" }],
+    defaultPreset: "workspace-write",
+    agentTeam: { available: true, sessions: {} },
+  }));
+}
+
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 
 // Reproduce the bridge plugin's PTC mirror: one started + finished sub-call

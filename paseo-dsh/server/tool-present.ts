@@ -40,6 +40,18 @@ function mcpDetail(name: string, input: Record<string, unknown>): ProviderToolCa
   return plain(`${server} · ${tool}`, args, "wrench");
 }
 
+/** dsh's `team_task_update` actions, named as the row label spells them. */
+const TEAM_TASK_ACTIONS: Record<string, string> = {
+  claim: "认领",
+  release: "释放",
+  edit: "编辑",
+  set_dependencies: "调整依赖",
+  complete: "完成",
+  reopen: "重开",
+  reassign: "改派",
+  delete: "删除",
+};
+
 /**
  * Map one dsh tool invocation to Paseo's structured tool-call detail, the
  * same mapping the ZCode provider uses so rows render identically across
@@ -132,10 +144,45 @@ export function dshToolDetail(name: string, args: Record<string, unknown> | unde
     case "job_list":
     case "job_output":
     case "job_kill":
+      return plain(name, text(input.job_id), "square_terminal");
+    // Agent Teams: the shared task tools and the teammate controls every
+    // member has (dsh's tool-agent-team and tool-subagent-control).
+    case "team_task_create":
+      return plain("新建任务", [text(input.subject), text(input.description)].filter(Boolean).join("\n"), "bot");
+    case "team_task_update": {
+      const action = TEAM_TASK_ACTIONS[text(input.action) ?? ""] ?? text(input.action) ?? "更新";
+      const blockers = Array.isArray(input.blocked_by) && input.blocked_by.length
+        ? `依赖 ${input.blocked_by.join("、")}`
+        : undefined;
+      return plain(`更新任务 · ${action}`, [
+        text(input.task_id),
+        text(input.owner) ? `改派给 ${text(input.owner)}` : undefined,
+        blockers,
+        text(input.subject),
+      ].filter(Boolean).join(" · "), "bot");
+    }
+    case "team_task_list": {
+      const filters = [
+        text(input.status),
+        input.unowned === true ? "未分配" : text(input.owner),
+        input.ready === undefined ? undefined : input.ready === true ? "可认领" : "不可认领",
+      ].filter(Boolean);
+      return plain("任务列表", filters.join(" · "), "bot");
+    }
+    case "team_task_get":
+      return plain("任务详情", text(input.task_id), "bot");
     case "send_message":
-    case "interrupt_agent":
+      return plain(`发消息给 ${text(input.agent) ?? text(input.agent_id) ?? "队友"}`, text(input.message), "bot");
     case "list_agents":
-      return plain(name, text(input.job_id) ?? text(input.message) ?? text(input.description), "square_terminal");
+      return plain("队友列表", undefined, "bot");
+    case "interrupt_agent":
+      return plain(`中断 ${text(input.agent) ?? text(input.agent_id) ?? "队友"}`, undefined, "bot");
+    case "wait_agent": {
+      const timeout = typeof input.timeout_ms === "number" && input.timeout_ms > 0
+        ? `最多等 ${Math.round(input.timeout_ms / 1000)} 秒`
+        : undefined;
+      return plain("等待队友消息", timeout, "bot");
+    }
     case "ask_user_question": {
       const first = Array.isArray(input.questions)
         ? input.questions.find((question): question is Record<string, unknown> =>

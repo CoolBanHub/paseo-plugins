@@ -11,6 +11,7 @@ import { dshPtcTimelineUpdates, DSH_PTC_CALL_METHOD, DSH_PTC_RESULT_METHOD } fro
 import { dshTodoItem, dshToolDetail, dshToolDetailWithOutput } from "./tool-present.ts";
 import { DSH_EVENT_METHOD, dshEventUpdates } from "./dsh-events.ts";
 import { dshHomePath, readDshSessionEventsTail, type DshSessionEvent } from "./probe-cleanup.ts";
+import { foldTeamTask, parseTeamTask, type DshTeamBoard } from "./dsh-team.ts";
 
 const MAX_REPLAY_ITEMS = 4_000;
 
@@ -146,6 +147,7 @@ export function dshHistoryTimelineItems(
   // Calls are removed from `calls` when their result settles, but later job
   // events still need the originating command.
   const knownCalls = new Map<string, { name: string; arguments?: Record<string, unknown> }>();
+  const teamBoard: DshTeamBoard = new Map();
   for (const event of ordered) {
     const data = event.data ?? {};
     const identity = `dsh:history:${sessionId}:${event.seq ?? items.length}`;
@@ -236,6 +238,44 @@ export function dshHistoryTimelineItems(
       // produced it only carries the same arguments.
       const todo = dshTodoItem(object(data), sessionId);
       if (todo) items.push(todo);
+      continue;
+    }
+
+    if (event.type === "team/task") {
+      // The log holds every revision; each one re-renders the same stable
+      // row, so the last stands for the whole board.
+      const task = parseTeamTask(object(data.task));
+      if (task) {
+        foldTeamTask(teamBoard, task);
+        const updates = dshEventUpdates(
+          DSH_EVENT_METHOD,
+          { kind: "team-board", data: { tasks: [...teamBoard.values()] } },
+          sessionId,
+        ) ?? [];
+        for (const update of updates) {
+          if (update.type === "timeline") items.push(update.item);
+        }
+      }
+      continue;
+    }
+
+    if (event.type === "team/mode") {
+      // A replay carries no notices, so a saved Team selection becomes the
+      // timeline row the rewind marker already uses.
+      const updates = dshEventUpdates(
+        DSH_EVENT_METHOD,
+        { kind: "team-mode", data: { enabled: data.enabled === true, seq: event.seq } },
+        sessionId,
+      ) ?? [];
+      const notice = updates.find((update) => update.type === "notice");
+      if (notice && notice.type === "notice") {
+        items.push({
+          type: "notification",
+          id: notice.notice.id,
+          level: "info",
+          message: `${notice.notice.title}：${notice.notice.description ?? ""}`,
+        });
+      }
       continue;
     }
 

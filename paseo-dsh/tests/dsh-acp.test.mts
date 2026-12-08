@@ -10,6 +10,7 @@ import { ClientSideConnection } from "@agentclientprotocol/sdk";
 import {
   PROVIDER_CAPABILITIES,
   PROVIDER_PROTOCOL_VERSION,
+  type ProviderConnection,
   type ProviderEvent,
   type ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
@@ -610,6 +611,187 @@ test("ask_user_question reaches Paseo through the provider the plugin registers"
     );
   } finally {
     await connection.close();
+  }
+});
+
+test("the Agent Teams toggle is saved by dsh and reported back through the provider", async () => {
+  const provider = createDshProvider(noLog);
+  const dataDir = join(home, "plugin-data", "dsh");
+  const connect = async () => {
+    const connection = await provider.connect({
+      versions: [PROVIDER_PROTOCOL_VERSION],
+      capabilities: PROVIDER_CAPABILITIES,
+      clientInfo: { name: "test", version: "1" },
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => {
+      events.push(event);
+    });
+    return { connection, events };
+  };
+  // DSH_MOCK_AGENT_TEAM makes the mock dsh process write the bridge's
+  // startup catalog with an Agent Teams report, as a profile providing it does.
+  const offerTeam = (offered: boolean) => {
+    if (offered) process.env.DSH_MOCK_AGENT_TEAM = "1";
+    else delete process.env.DSH_MOCK_AGENT_TEAM;
+  };
+  const open = (connection: ProviderConnection, sessionId: string) => connection.send({
+    type: "session.open",
+    requestId: `open-${sessionId}`,
+    sessionId,
+    history: "skip",
+    config: { cwd: "/tmp", env: {}, mcpServers: {}, settings: {}, providerOptions: {}, persist: false, mode: "standard" },
+  });
+  type ConfigEvent = Extract<ProviderEvent, { type: "session.config" }>;
+  const configs = (events: ProviderEvent[]) => events.filter((event): event is ConfigEvent => event.type === "session.config");
+  // The composer control the daemon draws for the legacy toggle setting.
+  const teamSetting = (events: ProviderEvent[]) => {
+    const setting = configs(events).at(-1)?.config.settings?.find((entry) => entry.id === "paseo_dsh_agent_team");
+    return setting?.type === "toggle" ? setting : undefined;
+  };
+  // The permission select's value as Paseo is last shown it (earlier tests
+  // in this file leave the /tmp project on another preset).
+  const permissionValue = (events: ProviderEvent[]) => {
+    const setting = configs(events).at(-1)?.config.settings?.find((entry) => entry.id === "paseo_dsh_permission_preset");
+    return setting?.type === "select" ? setting.value : undefined;
+  };
+  const ready = (events: ProviderEvent[]) =>
+    until(() => events.find((event) => event.type === "session.ready"), "session.ready");
+
+  // The bridge's catalog already says dsh offers Agent Teams when the session opens.
+  offerTeam(true);
+  const first = await connect();
+  try {
+    await open(first.connection, "agent-team");
+    await ready(first.events);
+    const offered = teamSetting(first.events);
+    assert.equal(offered?.label, "智能体团队");
+    assert.equal(offered?.value, false, "a new session starts with Agent Teams off, as in dsh");
+    assert.ok(permissionValue(first.events) !== undefined, "the permission setting sits beside the toggle");
+    // Every session open asks the bridge what dsh saved for it.
+    await answerBridge((request) => request.kind === "team-state", {
+      ok: true,
+      result: { available: true, enabled: false, tasks: [] },
+    });
+
+    // The daemon delivers the legacy setting under both option maps.
+    const permissionBefore = permissionValue(first.events);
+    const turningOn = first.connection.send({
+      type: "session.configure",
+      requestId: "team-on",
+      sessionId: "agent-team",
+      changes: { providerOptions: { paseo_dsh_agent_team: true }, settings: { paseo_dsh_agent_team: true } },
+    });
+    const applied = await answerBridge((request) => request.kind === "team-mode", {
+      ok: true,
+      result: { available: true, enabled: true },
+    });
+    assert.equal(applied?.enabled, true, "the toggle is what the bridge hands to dsh's agentTeams");
+    await turningOn;
+    await until(
+      () => first.events.find((event) => event.type === "request.completed" && event.requestId === "team-on"),
+      "the change to complete",
+    );
+    assert.equal(teamSetting(first.events)?.value, true, "Paseo is shown the selection dsh saved");
+    assert.equal(permissionValue(first.events), permissionBefore, "a Team change keeps the permission setting");
+
+    // dsh's own refusal fails the change and leaves the toggle where it was.
+    const turningOff = first.connection.send({
+      type: "session.configure",
+      requestId: "team-off",
+      sessionId: "agent-team",
+      changes: { settings: { paseo_dsh_agent_team: false } },
+    });
+    await answerBridge((request) => request.kind === "team-mode", {
+      ok: false,
+      error: "change Team mode from the root Session",
+    });
+    await turningOff;
+    const failed = await until(
+      () => first.events.find(
+        (event): event is Extract<ProviderEvent, { type: "request.failed" }> =>
+          event.type === "request.failed" && event.requestId === "team-off",
+      ),
+      "the refused change to fail",
+    );
+    assert.equal(failed.error.message, "无法切换智能体团队：change Team mode from the root Session");
+    assert.equal(teamSetting(first.events)?.value, true, "a refused change leaves the toggle at dsh's selection");
+  } finally {
+    await first.connection.close();
+  }
+
+  // A reopened session can be registered after its response leaves, and the
+  // catalog may predate the bridge's report: the bridge's own answer adds the
+  // toggle with the selection dsh saved.
+  offerTeam(false);
+  const second = await connect();
+  try {
+    await open(second.connection, "agent-team-resumed");
+    await ready(second.events);
+    assert.equal(teamSetting(second.events), undefined, "no toggle until dsh is known to offer Agent Teams");
+    const asked = await answerBridge((request) => request.kind === "team-state", {
+      ok: true,
+      result: {
+        available: true,
+        enabled: true,
+        tasks: [{ id: "task-1", revision: 2, subject: "梳理接口", description: "", status: "completed", ownerName: "lead", blockedBy: [], writeScopes: [] }],
+      },
+    });
+    assert.ok(asked, "the session open asks the bridge what dsh saved");
+    const saved = await until(() => {
+      const setting = teamSetting(second.events);
+      return setting?.value === true ? setting : undefined;
+    }, "the saved Team selection");
+    assert.equal(saved.label, "智能体团队");
+
+    // A task revision mirrored later folds over the board the bridge listed.
+    const eventFile = readdirSync(dataDir).find((file) => file.startsWith("dsh-events-"));
+    assert.ok(eventFile, "per-process event sidecar exists");
+    appendFileSync(join(dataDir, eventFile!), `${JSON.stringify({
+      n: 1,
+      kind: "team-task",
+      sessionId: asked.sessionId,
+      data: {
+        task: {
+          id: "task-2",
+          revision: 1,
+          subject: "写测试",
+          description: "",
+          status: "in_progress",
+          ownerName: "reviewer",
+          blockedBy: [],
+          writeScopes: ["tests/"],
+        },
+      },
+    })}\n`);
+    const board = await until(() => {
+      const rows = second.events.filter((event): event is TimelineEvent => event.type === "timeline.item");
+      return rows.find((event) => event.item.type === "tool_call" && event.item.name === "Team")?.item;
+    }, "the task board row");
+    assert.equal(
+      board?.type === "tool_call" && board.detail.type === "plain_text" && board.detail.text,
+      "✓ task-1 梳理接口\n● task-2 写测试\n    负责人 reviewer\n    写入 tests/",
+    );
+  } finally {
+    await second.connection.close();
+  }
+
+  // A dsh that turns out not to offer Agent Teams loses the toggle again.
+  offerTeam(true);
+  const third = await connect();
+  try {
+    await open(third.connection, "agent-team-missing");
+    await ready(third.events);
+    assert.ok(teamSetting(third.events), "the catalog's word is shown first");
+    await answerBridge((request) => request.kind === "team-state", {
+      ok: true,
+      result: { available: false, enabled: false, tasks: [] },
+    });
+    await until(() => (teamSetting(third.events) === undefined ? "withdrawn" : undefined), "the toggle to be withdrawn");
+    assert.ok(permissionValue(third.events) !== undefined, "withdrawing the toggle keeps the other settings");
+  } finally {
+    await third.connection.close();
+    offerTeam(false);
   }
 });
 

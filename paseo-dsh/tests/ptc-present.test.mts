@@ -401,3 +401,44 @@ test("dsh-specific tools get readable structured details", () => {
   const goal = dshToolDetail("create_goal", { objective: "Finish the migration" });
   assert.equal(goal.type === "plain_text" && goal.text, "Finish the migration");
 });
+
+test("Agent Teams tools and teammate controls get readable rows", () => {
+  const row = (name: string, args: Record<string, unknown>) => {
+    const detail = dshToolDetail(name, args);
+    assert.equal(detail.type, "plain_text", name);
+    return detail.type === "plain_text" ? detail : undefined;
+  };
+  const create = row("team_task_create", { subject: "审查差异", description: "检查 src/ 下的改动" });
+  assert.equal(create?.label, "新建任务");
+  assert.equal(create?.text, "审查差异\n检查 src/ 下的改动");
+
+  const claim = row("team_task_update", { task_id: "task-2", expected_revision: 1, action: "claim" });
+  assert.equal(claim?.label, "更新任务 · 认领");
+  assert.equal(claim?.text, "task-2");
+  const reassign = row("team_task_update", {
+    task_id: "task-2",
+    expected_revision: 3,
+    action: "reassign",
+    owner: "reviewer",
+  });
+  assert.equal(reassign?.label, "更新任务 · 改派");
+  assert.equal(reassign?.text, "task-2 · 改派给 reviewer");
+  const dependencies = row("team_task_update", {
+    task_id: "task-3",
+    expected_revision: 1,
+    action: "set_dependencies",
+    blocked_by: ["task-1", "task-2"],
+  });
+  assert.equal(dependencies?.text, "task-3 · 依赖 task-1、task-2");
+
+  assert.equal(row("team_task_list", { status: "pending", unowned: true })?.text, "pending · 未分配");
+  assert.equal(row("team_task_list", { owner: "reviewer", ready: true })?.text, "reviewer · 可认领");
+  assert.equal(row("team_task_get", { task_id: "task-4" })?.label, "任务详情");
+
+  assert.equal(row("send_message", { agent: "reviewer", message: "请先看登录页" })?.label, "发消息给 reviewer");
+  assert.equal(row("list_agents", {})?.label, "队友列表");
+  assert.equal(row("interrupt_agent", { agent: "reviewer/checker" })?.label, "中断 reviewer/checker");
+  assert.equal(row("wait_agent", { timeout_ms: 45_000 })?.text, "最多等 45 秒");
+  // The job tools keep their dsh names next to the renamed rows.
+  assert.equal(row("job_output", { job_id: "job-1" })?.label, "job_output");
+});

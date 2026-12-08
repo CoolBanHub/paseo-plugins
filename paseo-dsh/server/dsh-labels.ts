@@ -1,8 +1,9 @@
 /**
  * Presentation tables this plugin hardcodes into discovery results: the
- * Agent mode list and the permission preset setting. Labels mirror the dsh
- * desktop app's zh-CN strings; the accompanying values are dsh-protocol
- * level and are forwarded to dsh verbatim, never parsed back from labels.
+ * Agent mode list, the permission preset setting and the Agent Teams
+ * toggle. Labels mirror the dsh desktop app's zh-CN strings; the
+ * accompanying values are dsh-protocol level and are forwarded to dsh
+ * verbatim, never parsed back from labels.
  */
 
 export const DSH_MODES = [
@@ -34,6 +35,13 @@ export const PERMISSION_LABELS: Record<string, string> = {
   auto: "Auto review",
 };
 
+// dsh's own switch reads "使用智能体团队" in the model & reasoning menu; the
+// composer toggle is labelled like the 权限 setting beside it.
+export const TEAM_SETTING_ID = "paseo_dsh_agent_team";
+export const TEAM_SETTING_CATEGORY = "dsh_agent_team";
+export const TEAM_SETTING_NAME = "智能体团队";
+export const TEAM_SETTING_DESCRIPTION = "开启后主会话与子代理通过共享任务板协作。";
+
 /**
  * Everything from this file that surfaces through catalog discovery. dsh
  * Catalog cache keys hash this fingerprint, so editing any label here (or
@@ -50,4 +58,9 @@ export const dshCatalogShape = JSON.stringify({
   },
   permissionOptions: DEFAULT_PERMISSION_OPTIONS,
   permissionLabels: PERMISSION_LABELS,
+  teamSetting: {
+    id: TEAM_SETTING_ID,
+    name: TEAM_SETTING_NAME,
+    description: TEAM_SETTING_DESCRIPTION,
+  },
 });
