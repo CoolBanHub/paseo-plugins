@@ -580,14 +580,6 @@ export const botValuesSchema = z.object({
    * about the bot, at several times the latency.
    */
   localModelThinking: localModelThinkingSchema.default("off"),
-  /**
-   * Keep what each local pass asked the local model and what it answered, as
-   * evaluation data: appended under plugin-data (`lark-bot/
-   * local-model-captures/`), the newest 2000 records of each kind. Off by
-   * default because the records hold chat content; migration turns it on for
-   * the settings that already ran passes on the local model.
-   */
-  localModelCapture: z.boolean().default(false),
   chats: z.array(chatBindingSchema).default([]),
 });
 
@@ -619,7 +611,7 @@ export function usesLocalIssueAi(
 export const larkBotSettings = defineSettings({
   id: "lark_bot",
   scope: "host",
-  version: 5,
+  version: 4,
   schema: botValuesSchema,
   /**
    * v1 had independent `ackReaction` / `ackOnReceive` flags, so both could be
@@ -635,10 +627,6 @@ export const larkBotSettings = defineSettings({
    * was using it, so the switch turns on for exactly those settings — unless
    * the address had been cleared, which was v3's way of switching it off.
    * Everyone else starts with it off.
-   *
-   * v5 added the capture of local-model calls, which only means anything
-   * where passes run on the local model, so it turns on for exactly those
-   * settings. Everyone else starts with it off.
    */
   migrate: (values, fromVersion) => {
     if (!values || typeof values !== "object") return values;
@@ -682,19 +670,6 @@ export const larkBotSettings = defineSettings({
               (chat as { issueAiLocal?: unknown }).issueAiLocal === true),
         );
       next = { ...next, localModelEnabled: pickedLocal };
-    }
-    if (fromVersion <= 4) {
-      const chats = Array.isArray(next.chats) ? next.chats : [];
-      const pickedLocal =
-        next.localModelEnabled === true &&
-        chats.some(
-          (chat) =>
-            chat &&
-            typeof chat === "object" &&
-            ((chat as { rewriteLocal?: unknown }).rewriteLocal === true ||
-              (chat as { issueAiLocal?: unknown }).issueAiLocal === true),
-        );
-      next = { ...next, localModelCapture: pickedLocal };
     }
     return next;
   },

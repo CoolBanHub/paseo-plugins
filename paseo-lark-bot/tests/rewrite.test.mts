@@ -1,9 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, it } from "node:test";
-import { readLocalModelCaptures } from "../server/local-capture.ts";
 import {
   DEFAULT_REWRITE_INSTRUCTION,
   NEUTRAL_REWRITE_INSTRUCTION,
@@ -498,37 +494,6 @@ describe("rewriteReplyWithLocalModel", () => {
     });
     assert.equal(result, null);
     assert.ok(logs.some((line) => /本地模型改写失败.*秒内没有返回/.test(line)), logs.join("\n"));
-  });
-
-  it("records the rewrite with its instruction, chat and topic", async () => {
-    const dir = join(mkdtempSync(join(tmpdir(), "lark-bot-rewrite-capture-")), "local-model-captures");
-    try {
-      await rewriteReplyWithLocalModel({
-        ...localOptions,
-        config: { ...localOptions.config, captureDir: dir },
-        chatId: "oc_group",
-        topicKey: "omt_topic_1",
-        fetchImpl: fakeFetch({}, () => answer("短版回答")),
-      });
-      const [record] = readLocalModelCaptures(join(dir, "rewrite.jsonl"));
-      assert.deepEqual(record?.meta, {
-        instruction: "用三句话回答",
-        chatId: "oc_group",
-        topicKey: "omt_topic_1",
-      });
-      assert.deepEqual([record?.request.user, record?.response.text], ["很长很长的原始回答", "短版回答"]);
-
-      // Without a chat or topic there is nothing to name; the instruction stays.
-      await rewriteReplyWithLocalModel({
-        ...localOptions,
-        config: { ...localOptions.config, captureDir: dir },
-        fetchImpl: fakeFetch({}, () => answer("短版回答")),
-      });
-      const [, second] = readLocalModelCaptures(join(dir, "rewrite.jsonl"));
-      assert.deepEqual(second?.meta, { instruction: "用三句话回答" });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   it("returns null when the answer is empty", async () => {

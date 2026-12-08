@@ -1,5 +1,4 @@
 import type { IssueAiTarget } from "./issues.ts";
-import type { LocalCaptureKind } from "./local-capture.ts";
 import { LOCAL_DATA_RULE, requestLocalJson } from "./local-model.ts";
 import { createHelperAgent } from "./workspace.ts";
 
@@ -45,7 +44,7 @@ interface PassPrompts {
 async function runClassifier(
   prompts: PassPrompts,
   options: ClassifierOptions,
-  pass: { title: string; log: string; label: string; fallback: string; capture: LocalCaptureKind },
+  pass: { title: string; log: string; label: string; fallback: string },
 ): Promise<IssueClassification | null> {
   try {
     let raw: string | null;
@@ -55,7 +54,6 @@ async function runClassifier(
         system: prompts.system,
         user: prompts.user,
         label: pass.log,
-        capture: { kind: pass.capture, meta: { chatId: options.chatId, topicKey: options.topicKey } },
         timeoutMs: options.timeoutMs,
         fetchImpl: options.fetchImpl,
         log: options.log,
@@ -153,7 +151,6 @@ export async function classifyIssueWithModel(
     log: "问题分类",
     label: "issue-classify",
     fallback: "回退关键词",
-    capture: "classify",
   });
 }
 
@@ -216,7 +213,6 @@ export async function reviewConsultationWithModel(
     log: "咨询复核",
     label: "issue-consultation",
     fallback: "保持不登记",
-    capture: "consult-review",
   });
 }
 

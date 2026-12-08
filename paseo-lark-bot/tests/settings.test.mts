@@ -156,28 +156,6 @@ describe("chat binding schema", () => {
     );
   });
 
-  it("turns the capture on in migration only where the local model was in use", async () => {
-    const migrate = larkBotSettings.migrate;
-    assert.ok(migrate);
-    const rewrite = { chatId: "oc_1", provider: "dsh", rewriteLocal: true };
-    const tracking = { chatId: "oc_2", provider: "dsh", issueAiLocal: true };
-    const agent = { chatId: "oc_3", provider: "dsh" };
-    const at = async (values: Record<string, unknown>, fromVersion = 4): Promise<BotValues> =>
-      botValuesSchema.parse(await migrate(values, fromVersion));
-
-    assert.equal((await at({ localModelEnabled: true, chats: [agent, rewrite, tracking] })).localModelCapture, true);
-    assert.equal((await at({ localModelEnabled: true, chats: [tracking] })).localModelCapture, true);
-    // On with nobody using the local model, or off as a whole: nothing to capture.
-    assert.equal((await at({ localModelEnabled: true, chats: [agent] })).localModelCapture, false);
-    assert.equal((await at({ localModelEnabled: false, chats: [rewrite] })).localModelCapture, false);
-    assert.equal((await at({})).localModelCapture, false);
-    assert.equal(botValuesSchema.parse({}).localModelCapture, false);
-
-    // Settings older than v4 pass through the earlier migration first.
-    assert.equal((await at({ chats: [rewrite] }, 3)).localModelCapture, true);
-    assert.equal((await at({ localModelBaseUrl: "", chats: [rewrite] }, 3)).localModelCapture, false);
-  });
-
   it("lets a binding send its tracking AI to the local model", () => {
     const binding = botValuesSchema.parse({
       chats: [{ chatId: "oc_group", provider: "dsh", issueAiLocal: true }],
@@ -279,7 +257,7 @@ describe("chat binding schema", () => {
   });
 
   it("migrates v1 ack flags into one mutually exclusive mode", async () => {
-    assert.equal(larkBotSettings.version, 5);
+    assert.equal(larkBotSettings.version, 4);
     const migrate = larkBotSettings.migrate;
     assert.ok(migrate);
     const at = async (values: Record<string, unknown>) =>

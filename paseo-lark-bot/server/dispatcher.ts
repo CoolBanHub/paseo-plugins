@@ -768,10 +768,7 @@ export function createDispatcher(options: DispatcherOptions) {
   ): Promise<IssueAiTarget> {
     const values = await options.readValues();
     if (usesLocalIssueAi(values, binding)) {
-      return {
-        local: localModelConfig(values, { pluginDataDir: options.pluginDataDir }),
-        fetchImpl: options.localModelFetch,
-      };
+      return { local: localModelConfig(values), fetchImpl: options.localModelFetch };
     }
     const issueAi = issueAiModelChoice(binding);
     const provider = options.resolveProvider
@@ -3529,11 +3526,9 @@ export function createDispatcher(options: DispatcherOptions) {
           // Off by its host switch, a chat that picked the local model is
           // rewritten by its agent as if it had not.
           const rewritten = await rewriteLocal({
-            config: localModelConfig(values, { pluginDataDir: options.pluginDataDir }),
+            config: localModelConfig(values),
             text: body,
             instruction,
-            chatId,
-            topicKey: meta.topicKey ?? topicKey,
             log,
           });
           // Whitespace is no rewrite: sending it would post an empty reply.

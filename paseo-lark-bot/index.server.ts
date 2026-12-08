@@ -43,14 +43,8 @@ import { resolveCwd, type SessionPaseoApi } from "./server/sessions.ts";
 import { lastAssistantText } from "./server/timeline.ts";
 import { resolveFfmpeg } from "./server/media.ts";
 import { installMembersHelper, installOutboxHelper, presentedFilesFromTimeline } from "./server/attachments.ts";
-import {
-  checkLocalModelCapture,
-  renderDoctorReport,
-  runDoctorChecks,
-  type DoctorCheck,
-} from "./server/doctor.ts";
+import { renderDoctorReport, runDoctorChecks, type DoctorCheck } from "./server/doctor.ts";
 import { localModelConfig, probeLocalModel } from "./server/local-model.ts";
-import { LOCAL_CAPTURE_DIRNAME } from "./server/local-capture.ts";
 import {
   DSH_DEFAULT_PERMISSION,
   DSH_PERMISSION_OPTIONS,
@@ -190,7 +184,7 @@ function ensureDispatcher(
         try {
           if (usesLocalIssueAi(values, binding)) {
             return await classifyIssueWithModel({
-              local: localModelConfig(values, { pluginDataDir: PLUGIN_DATA_ROOT }),
+              local: localModelConfig(values),
               chatId: binding.chatId,
               topicKey,
               text,
@@ -363,11 +357,6 @@ export default function contribute(server: PluginServerContext) {
           : `${probe.detail}；${localModelUses.join("、")}将回退（改写发原文，跟踪判断回退关键词或保持处理中）`,
       };
     }
-    // Checked only while switched on: the line would otherwise just say that
-    // nothing is being recorded, which the settings screen already shows.
-    const localModelCaptureCheck = values.localModelCapture
-      ? checkLocalModelCapture(join(PLUGIN_DATA_ROOT, LOCAL_CAPTURE_DIRNAME))
-      : null;
     return renderDoctorReport(
       runDoctorChecks({
         cliPath,
@@ -381,7 +370,6 @@ export default function contribute(server: PluginServerContext) {
         bindingCount: values.chats.length,
         providerCount,
         localModel: localModelCheck,
-        localModelCapture: localModelCaptureCheck,
         ffmpegPath: resolveFfmpeg(),
         pluginDataDir: PLUGIN_DATA_ROOT,
         cronJobs: status?.cron ?? [],
