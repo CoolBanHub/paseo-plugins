@@ -41,6 +41,7 @@ import {
   TEAM_SETTING_DESCRIPTION,
   TEAM_SETTING_ID,
   TEAM_SETTING_NAME,
+  TEAM_SETTING_OPTIONS,
 } from "./dsh-labels.ts";
 import type { DshModeId } from "./dsh-labels.ts";
 import { foldTeamTask, parseTeamTask, type DshTeamBoard } from "./dsh-team.ts";
@@ -1208,9 +1209,22 @@ function teamConfigOption(enabled: boolean): ConfigOption {
     name: TEAM_SETTING_NAME,
     description: TEAM_SETTING_DESCRIPTION,
     category: TEAM_SETTING_CATEGORY,
-    type: "boolean",
-    currentValue: enabled,
+    type: "select",
+    currentValue: String(enabled),
+    options: TEAM_SETTING_OPTIONS.map((option) => ({ value: option.value, name: option.name })),
   };
+}
+
+/**
+ * Read a Team selection from ACP. The option is a select so Paseo keeps its
+ * state on the composer, and ACP sends a select write as a plain string. A
+ * boolean is still accepted, because a client that cached the older option
+ * shape keeps sending one.
+ */
+function teamSettingValue(value: unknown): boolean | undefined {
+  if (typeof value === "boolean") return value;
+  if (value === "true" || value === "false") return value === "true";
+  return undefined;
 }
 
 function permissionConfigOption(
@@ -1990,15 +2004,16 @@ export function createDshConnector(
             if (params?.configId === TEAM_SETTING_ID) {
               // The bridge applies it inside dsh and answers when the
               // selection is saved; the answer is the session's new options.
-              if (typeof params.sessionId !== "string" || params.type !== "boolean" || typeof params.value !== "boolean") {
+              const requested = teamSettingValue(params.value);
+              if (typeof params.sessionId !== "string" || requested === undefined) {
                 fromAgentController?.enqueue({
                   jsonrpc: "2.0",
                   id: message.id,
-                  error: { code: -32602, message: "Agent team setting requires a session id and a boolean value" },
+                  error: { code: -32602, message: "Agent team setting requires a session id and an on/off value" },
                 });
                 return;
               }
-              void setTeamMode(message.id, params.sessionId, params.value);
+              void setTeamMode(message.id, params.sessionId, requested);
               return;
             }
             if (params?.configId === PERMISSION_SETTING_ID) {

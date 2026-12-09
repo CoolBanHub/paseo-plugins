@@ -35,12 +35,22 @@ export const PERMISSION_LABELS: Record<string, string> = {
   auto: "Auto review",
 };
 
-// dsh's own switch reads "使用智能体团队" in the model & reasoning menu; the
-// composer toggle is labelled like the 权限 setting beside it.
+// dsh's own switch reads "使用智能体团队" in the model & reasoning menu.
+//
+// Paseo draws a boolean provider setting as an icon-only control: the icon
+// keeps the same muted colour in both states, and only its tooltip names the
+// state, so a toggle for a non-built-in setting is invisible at a glance.
+// A select setting keeps its value on the composer next to 权限 instead, so
+// Team mode is offered as two choices with self-describing labels while the
+// dsh protocol keeps using a boolean.
 export const TEAM_SETTING_ID = "paseo_dsh_agent_team";
 export const TEAM_SETTING_CATEGORY = "dsh_agent_team";
 export const TEAM_SETTING_NAME = "智能体团队";
 export const TEAM_SETTING_DESCRIPTION = "开启后主会话与子代理通过共享任务板协作。";
+export const TEAM_SETTING_OPTIONS = [
+  { value: "true", name: "团队已开启" },
+  { value: "false", name: "团队已关闭" },
+] as const;
 
 /**
  * Everything from this file that surfaces through catalog discovery. dsh
@@ -62,5 +72,6 @@ export const dshCatalogShape = JSON.stringify({
     id: TEAM_SETTING_ID,
     name: TEAM_SETTING_NAME,
     description: TEAM_SETTING_DESCRIPTION,
+    options: TEAM_SETTING_OPTIONS,
   },
 });

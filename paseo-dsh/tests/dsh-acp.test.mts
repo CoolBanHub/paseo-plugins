@@ -644,10 +644,12 @@ test("the Agent Teams toggle is saved by dsh and reported back through the provi
   });
   type ConfigEvent = Extract<ProviderEvent, { type: "session.config" }>;
   const configs = (events: ProviderEvent[]) => events.filter((event): event is ConfigEvent => event.type === "session.config");
-  // The composer control the daemon draws for the legacy toggle setting.
+  // The composer setting the daemon draws for Agent Teams. It is a select so
+  // the current choice stays visible on the composer instead of an icon-only
+  // toggle whose state only shows in a tooltip.
   const teamSetting = (events: ProviderEvent[]) => {
     const setting = configs(events).at(-1)?.config.settings?.find((entry) => entry.id === "paseo_dsh_agent_team");
-    return setting?.type === "toggle" ? setting : undefined;
+    return setting?.type === "select" ? setting : undefined;
   };
   // The permission select's value as Paseo is last shown it (earlier tests
   // in this file leave the /tmp project on another preset).
@@ -666,7 +668,12 @@ test("the Agent Teams toggle is saved by dsh and reported back through the provi
     await ready(first.events);
     const offered = teamSetting(first.events);
     assert.equal(offered?.label, "智能体团队");
-    assert.equal(offered?.value, false, "a new session starts with Agent Teams off, as in dsh");
+    assert.equal(offered?.value, "false", "a new session starts with Agent Teams off, as in dsh");
+    assert.deepEqual(
+      offered?.options.map((option) => option.label),
+      ["团队已开启", "团队已关闭"],
+      "both choices name the state on the control",
+    );
     assert.ok(permissionValue(first.events) !== undefined, "the permission setting sits beside the toggle");
     // Every session open asks the bridge what dsh saved for it.
     await answerBridge((request) => request.kind === "team-state", {
@@ -680,7 +687,7 @@ test("the Agent Teams toggle is saved by dsh and reported back through the provi
       type: "session.configure",
       requestId: "team-on",
       sessionId: "agent-team",
-      changes: { providerOptions: { paseo_dsh_agent_team: true }, settings: { paseo_dsh_agent_team: true } },
+      changes: { providerOptions: { paseo_dsh_agent_team: "true" }, settings: { paseo_dsh_agent_team: "true" } },
     });
     const applied = await answerBridge((request) => request.kind === "team-mode", {
       ok: true,
@@ -692,7 +699,7 @@ test("the Agent Teams toggle is saved by dsh and reported back through the provi
       () => first.events.find((event) => event.type === "request.completed" && event.requestId === "team-on"),
       "the change to complete",
     );
-    assert.equal(teamSetting(first.events)?.value, true, "Paseo is shown the selection dsh saved");
+    assert.equal(teamSetting(first.events)?.value, "true", "Paseo is shown the selection dsh saved");
     assert.equal(permissionValue(first.events), permissionBefore, "a Team change keeps the permission setting");
 
     // dsh's own refusal fails the change and leaves the toggle where it was.
@@ -700,7 +707,7 @@ test("the Agent Teams toggle is saved by dsh and reported back through the provi
       type: "session.configure",
       requestId: "team-off",
       sessionId: "agent-team",
-      changes: { settings: { paseo_dsh_agent_team: false } },
+      changes: { settings: { paseo_dsh_agent_team: "false" } },
     });
     await answerBridge((request) => request.kind === "team-mode", {
       ok: false,
@@ -715,7 +722,7 @@ test("the Agent Teams toggle is saved by dsh and reported back through the provi
       "the refused change to fail",
     );
     assert.equal(failed.error.message, "无法切换智能体团队：change Team mode from the root Session");
-    assert.equal(teamSetting(first.events)?.value, true, "a refused change leaves the toggle at dsh's selection");
+    assert.equal(teamSetting(first.events)?.value, "true", "a refused change leaves the setting at dsh's selection");
   } finally {
     await first.connection.close();
   }
@@ -728,7 +735,7 @@ test("the Agent Teams toggle is saved by dsh and reported back through the provi
   try {
     await open(second.connection, "agent-team-resumed");
     await ready(second.events);
-    assert.equal(teamSetting(second.events), undefined, "no toggle until dsh is known to offer Agent Teams");
+    assert.equal(teamSetting(second.events), undefined, "no setting until dsh is known to offer Agent Teams");
     const asked = await answerBridge((request) => request.kind === "team-state", {
       ok: true,
       result: {
@@ -740,7 +747,7 @@ test("the Agent Teams toggle is saved by dsh and reported back through the provi
     assert.ok(asked, "the session open asks the bridge what dsh saved");
     const saved = await until(() => {
       const setting = teamSetting(second.events);
-      return setting?.value === true ? setting : undefined;
+      return setting?.value === "true" ? setting : undefined;
     }, "the saved Team selection");
     assert.equal(saved.label, "智能体团队");
 

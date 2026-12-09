@@ -56,11 +56,11 @@ type ConfigEvent = Extract<ProviderEvent, { type: "session.config" }>;
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 type NoticeItem = Extract<ProviderTimelineItem, { type: "notification" }>;
 
-/** The composer toggle as Paseo is last shown it; undefined while it is absent. */
+/** The composer setting as Paseo is last shown it; undefined while it is absent. */
 const teamToggle = () => {
   const latest = events.filter((event): event is ConfigEvent => event.type === "session.config").at(-1);
   const setting = latest?.config.settings?.find((entry) => entry.id === TEAM_SETTING_ID);
-  return setting?.type === "toggle" ? setting : undefined;
+  return setting?.type === "select" ? setting : undefined;
 };
 const rowsOf = (sessionId: string) => events.flatMap((event) =>
   event.type === "timeline.item" && event.sessionId === sessionId ? [event.item] : []);
@@ -118,7 +118,10 @@ try {
       type: "session.configure",
       requestId,
       sessionId,
-      changes: { providerOptions: { [TEAM_SETTING_ID]: enabled }, settings: { [TEAM_SETTING_ID]: enabled } },
+      changes: {
+        providerOptions: { [TEAM_SETTING_ID]: String(enabled) },
+        settings: { [TEAM_SETTING_ID]: String(enabled) },
+      },
     });
     return until("the toggle request to settle", () => events.slice(before).find((event) =>
       (event.type === "request.completed" || event.type === "request.failed") && event.requestId === requestId), 60_000);
@@ -140,12 +143,12 @@ try {
 
   // The bridge reports whether this dsh offers Agent Teams once it has the session.
   const offered = await until("the Agent Teams toggle", () => teamToggle(), 30_000);
-  if (offered.value !== false) throw new Error(`a new session opened with Agent Teams ${offered.value}`);
+  if (offered.value !== "false") throw new Error(`a new session opened with Agent Teams ${offered.value}`);
   log("toggle offered", { dshSessionId, label: offered.label });
 
   const turnedOn = await setTeam("team-on", "root-1", true);
   if (turnedOn.type !== "request.completed") throw new Error(`turning Agent Teams on failed: ${JSON.stringify(turnedOn)}`);
-  if (teamToggle()?.value !== true) throw new Error("the toggle does not show the selection dsh saved");
+  if (teamToggle()?.value !== "true") throw new Error("the setting does not show the selection dsh saved");
   await until("the saved selection", async () => ((await savedModes()).join() === "true" ? true : undefined), 15_000);
   const onNotices = teamNoticeEvents();
   log("Agent Teams on", { modes: await savedModes(), notices: onNotices });
@@ -186,7 +189,7 @@ try {
   await ready("root-2");
   const restored = await until("the reopened session's toggle", () => {
     const toggle = teamToggle();
-    return toggle?.value === true ? toggle : undefined;
+    return toggle?.value === "true" ? toggle : undefined;
   }, 30_000);
   // Replayed rows follow session.ready; give the replay a moment to land.
   const replayedBoard = await until("the replayed task board", () => {
@@ -206,7 +209,7 @@ try {
 
   const turnedOff = await setTeam("team-off", "root-2", false);
   if (turnedOff.type !== "request.completed") throw new Error(`turning Agent Teams off failed: ${JSON.stringify(turnedOff)}`);
-  if (teamToggle()?.value !== false) throw new Error("the toggle does not show Agent Teams off");
+  if (teamToggle()?.value !== "false") throw new Error("the setting does not show Agent Teams off");
   await until("the saved selection", async () => ((await savedModes()).join() === "true,false" ? true : undefined), 15_000);
   const offTasks = await savedTasks();
   log("Agent Teams off", { modes: await savedModes(), tasksKept: offTasks.length });
