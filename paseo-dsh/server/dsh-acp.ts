@@ -26,6 +26,7 @@ import { writeFileAtomic } from "./atomic-file.ts";
 import { resolveModelOverlay } from "./dsh-catalog.ts";
 import { DSH_PTC_CALL_METHOD, DSH_PTC_RESULT_METHOD } from "./ptc-present.ts";
 import { DSH_TOOL_CALL_METHOD, DSH_TOOL_RESULT_METHOD } from "./tool-present.ts";
+import { imagesInAcpContent, imagesInDshContent, toolSourceFile } from "./tool-images.ts";
 import { DSH_EVENT_METHOD } from "./dsh-events.ts";
 import { dshSessionLastActivity, dshSessionTitle } from "./dsh-projections.ts";
 import { cancelAllDshQuestions, cancelDshQuestion, registerDshQuestion } from "./dsh-questions.ts";
@@ -1857,12 +1858,15 @@ function parseToolInput(value: unknown): Record<string, unknown> | undefined {
 /**
  * Re-emit one standard dsh tool update as a `dsh/tool/*` vendor
  * notification. dsh reports `kind: "other"` and delivers output in ACP
- * `content` blocks, both of which Paseo's generic adapter cannot turn into
- * a useful row; the transformer rebuilds the structured detail instead.
+ * `content` blocks, both of which Paseo's generic adapter cannot turn into a
+ * useful row; the transformer rebuilds the structured detail instead.
+ * `cwd` is the session's working directory, which a relative file argument
+ * is resolved against.
  */
 function standardToolNotification(
   update: Record<string, unknown>,
   snapshot: { title?: unknown; rawInput?: unknown } | undefined,
+  cwd: string | undefined,
 ): AcpStreamMessage | undefined {
   const callId = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
   if (!callId) return undefined;
@@ -1878,16 +1882,23 @@ function standardToolNotification(
     };
   }
   const status = typeof update.status === "string" ? update.status : undefined;
+  const input = parseToolInput(snapshot?.rawInput) ?? {};
+  const file = toolSourceFile(input, cwd);
   return {
     jsonrpc: "2.0",
     method: DSH_TOOL_RESULT_METHOD,
     params: {
       callId,
       name,
-      arguments: parseToolInput(snapshot?.rawInput) ?? {},
+      arguments: input,
       status,
       isError: status === "failed",
       output: aggregateOutputText(update.content) || aggregateOutputText(update.rawOutput),
+      // dsh sends a result's images inline, beside the text its row shows.
+      images: imagesInAcpContent(update.content),
+      // Paseo's adapter reads the params as JSON, and a property left
+      // `undefined` is not JSON: it would drop the whole notification.
+      ...(file ? { file } : {}),
     },
   };
 }
@@ -2617,7 +2628,11 @@ export function createDshConnector(
               ) {
                 const sessionId = (message.params as { sessionId?: unknown }).sessionId;
                 if (typeof sessionId === "string" && liveSessions.has(sessionId) && fromAgentController) {
-                  const notification = standardToolNotification(update, toolSnapshots.get(update.toolCallId));
+                  const notification = standardToolNotification(
+                    update,
+                    toolSnapshots.get(update.toolCallId),
+                    sessionCwds.get(sessionId),
+                  );
                   if (notification) {
                     try {
                       fromAgentController.enqueue(notification);
@@ -2818,6 +2833,11 @@ export function createDshConnector(
       if (typeof record.sessionId !== "string" || !liveSessions.has(record.sessionId)) return true;
       const data = record.data;
       if (!data || typeof data.subCallId !== "string" || typeof data.name !== "string") return true;
+      const args = data.arguments && typeof data.arguments === "object" && !Array.isArray(data.arguments)
+        ? data.arguments as Record<string, unknown>
+        : {};
+      // As above, a file the call does not name is left out, not sent as `undefined`.
+      const file = toolSourceFile(args, sessionCwds.get(record.sessionId));
       try {
         fromAgentController.enqueue({
           jsonrpc: "2.0",
@@ -2826,11 +2846,11 @@ export function createDshConnector(
             subCallId: data.subCallId,
             rootCallId: typeof data.rootCallId === "string" ? data.rootCallId : undefined,
             name: data.name,
-            arguments: data.arguments && typeof data.arguments === "object" && !Array.isArray(data.arguments)
-              ? data.arguments
-              : {},
+            arguments: args,
             isError: data.isError === true,
             output: ptcResultText(data.content),
+            images: imagesInDshContent(data.content),
+            ...(file ? { file } : {}),
           },
         });
       } catch {

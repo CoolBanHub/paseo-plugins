@@ -1,5 +1,6 @@
 import type { AcpTransformer, AcpVendorUpdate } from "@getpaseo/plugin/server/acp";
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import { dshImageItems, parseToolImages, type DshToolImage } from "./tool-images.ts";
 
 /**
  * Presentation of dsh tool calls on Paseo's timeline.
@@ -11,7 +12,9 @@ import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plu
  * tool lifecycle as `dsh/tool/*` vendor notifications, and the transformer
  * below maps it onto the structured Shell / Read / Edit / Search / Fetch
  * rows the ZCode provider uses. The PTC path uses the same mapping for the
- * sub-calls it mirrors out of dsh (see ptc-present.ts).
+ * sub-calls it mirrors out of dsh (see ptc-present.ts). Images a tool
+ * returned, which no tool row can hold, each become a plugin row after it
+ * (see tool-images.ts).
  */
 
 export const DSH_TOOL_CALL_METHOD = "dsh/tool/call";
@@ -253,6 +256,10 @@ export interface DshToolRecordParams {
   status?: string;
   isError?: boolean;
   output?: string;
+  /** The images the call returned, which follow its row as plugin rows. */
+  images?: DshToolImage[];
+  /** The file the call read, as an absolute path once the session's working directory is known. */
+  file?: string;
 }
 
 /** Reject records that lack the fields the timeline rows need. */
@@ -269,6 +276,8 @@ function parseToolParams(params: unknown): DshToolRecordParams | undefined {
     status: text(record.status),
     isError: record.isError === true,
     output: text(record.output),
+    images: parseToolImages(record.images),
+    file: text(record.file),
   };
 }
 
@@ -342,6 +351,13 @@ export function dshToolTimelineUpdates(
       error: null,
       detail: finalDetail,
     };
+    // Images belong to a finished call: a row that is still running has
+    // not reported its result yet.
+    return [
+      { type: "timeline", item: settledItem },
+      ...dshImageItems(record.callId, record.name, record.file, record.images)
+        .map((item): AcpVendorUpdate => ({ type: "timeline", item })),
+    ];
   }
   return [{ type: "timeline", item: settledItem }];
 }

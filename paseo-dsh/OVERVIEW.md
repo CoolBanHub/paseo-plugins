@@ -4,7 +4,8 @@ Registers the local DeepSeek coding agent (`dsh`, from
 `@deepseek-ai/dsh`) as a native Paseo provider. dsh sessions appear in
 Paseo alongside Claude Code, Codex and ZCode: you can start sessions in
 any project directory, send prompts, rewind to an earlier message to
-withdraw or edit it, watch the timeline (reasoning, tool calls, replies),
+withdraw or edit it, watch the timeline (reasoning, tool calls, the images
+they return, replies),
 answer permission prompts, and switch models, reasoning effort, dsh Agent
 presets, dsh permission presets and dsh Agent Teams independently, and see
 which skills a session injects and switch them.
@@ -316,9 +317,10 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   shadowed are not adopted, and a child that delegates itself only shows a
   card inside its own transcript (one level nests). A host that offers no
   `session.subsession` keeps the tool cards only.
-- Image and file attachments in history replay render as annotated
-  placeholders (`[文件 report.pdf · 3.0MB]`, `[图片 image/png · 2KB]`); live
-  binary content is still not carried over. Commands come from dsh's live
+- File attachments in history replay render as annotated placeholders
+  (`[文件 report.pdf · 3.0MB]`); so does the text dsh writes beside an
+  image (`[图片 image/png · 2KB]`), while the image itself becomes an image
+  row (see below). Commands come from dsh's live
   registry, so a preset without a command service exposes no slash commands;
   commands that start their own turn settle the ACP prompt when the command
   returns. When a timed `ask_user_question` expires, the Paseo form is
@@ -400,6 +402,29 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   Paseo's native todo list, live and on history replay. The connector
   replaces dsh's `kind: "other"` tool updates in flight, so no opaque
   "unknown" row is left behind.
+- Images a tool returns (`read_image`, a screenshot tool) are shown in the
+  timeline as image rows of this plugin's own (`dsh-image`), one per image,
+  after the row of the call that returned them — in standard and PTC
+  presets, live and on history replay alike. A row carries only a reference:
+  the digest dsh's content-addressed store keeps the image under, the
+  absolute path of the file the tool read where it is known, and the image's
+  pixel size. The bytes stay off the timeline; the row asks the daemon for
+  them over the plugin's `dsh.image.load` RPC and shows them as a data URL.
+  The daemon reads the image from dsh's store (`<dsh home>/attachments/v1/
+  objects/`) first and falls back to the original file, and serves a file
+  only when its bytes are a PNG, JPEG, GIF or WebP of at most 32 MiB — the
+  four types dsh keeps — so a reference is no way to read another file off
+  the daemon's disk. A relative path is resolved against the session's
+  working directory, or taken from the path dsh recorded beside a replayed
+  result; one that cannot be resolved is left out. A row whose image is
+  gone from both places says so in its place. At most 20 images of one call
+  are shown. An image keeps its proportions in a frame never wider than
+  720 px nor taller than 540 px, and a small image is shown at its own
+  size. While the turn runs the rows are on screen as they arrive; once
+  Paseo folds the finished turn into its one-line tool summary they fold
+  away with the tool rows, and come back when the summary is expanded. The
+  text dsh writes beside an image (`<path>…</path><type>image</type>…`)
+  stays on the tool's own row.
 - In PTC presets every tool runs inside one `run_code` program, and dsh's
   ACP bridge only reports that aggregate call. The bridge plugin mounted
   into each spawn mirrors dsh's internal per-tool dispatch events into a

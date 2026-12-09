@@ -1,7 +1,9 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createDshProvider } from "./server/provider";
 import { DshSkillsService } from "./server/dsh-skills";
+import { loadDshImage } from "./server/dsh-images";
 import { listDshSkillsRpc, saveDshSkillsRpc } from "./shared/dsh-skills";
+import { loadDshImageRpc } from "./shared/dsh-images";
 
 export default function contribute(server: PluginServerContext) {
   const log = (message: string, detail?: unknown) =>
@@ -10,6 +12,9 @@ export default function contribute(server: PluginServerContext) {
   // register their sessions on it.
   const skills = new DshSkillsService();
   server.registerProvider(createDshProvider(log, skills));
+
+  // The bytes behind an image row, which carries dsh's reference to the image.
+  server.handle(loadDshImageRpc, (input) => loadDshImage(input));
 
   // Skills: what a session's dsh resolves, and the skills switched off everywhere.
   const failed = (error: unknown) => ({

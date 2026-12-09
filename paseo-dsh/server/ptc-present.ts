@@ -1,5 +1,6 @@
 import type { AcpTransformer, AcpVendorUpdate } from "@getpaseo/plugin/server/acp";
 import { dshTodoItem, dshToolDetail, dshToolDetailWithOutput } from "./tool-present.ts";
+import { dshImageItems, parseToolImages, type DshToolImage } from "./tool-images.ts";
 
 /**
  * Presentation of dsh PTC (programmatic tool calling) sub-calls.
@@ -28,6 +29,10 @@ export interface DshPtcRecordParams {
   arguments?: Record<string, unknown>;
   isError?: boolean;
   output?: string;
+  /** The images the sub-call returned, which follow its row as plugin rows. */
+  images?: DshToolImage[];
+  /** The file the sub-call read, as an absolute path once the session's working directory is known. */
+  file?: string;
 }
 
 function text(value: unknown): string | undefined {
@@ -48,6 +53,8 @@ function parsePtcParams(params: unknown): DshPtcRecordParams | undefined {
       : undefined,
     isError: record.isError === true,
     output: text(record.output),
+    images: parseToolImages(record.images),
+    file: text(record.file),
   };
 }
 
@@ -100,6 +107,10 @@ export function dshPtcTimelineUpdates(
       detail: dshToolDetailWithOutput(detail, output),
     };
   const updates: AcpVendorUpdate[] = [{ type: "timeline", item: settledItem }];
+  if (!record.isError) {
+    updates.push(...dshImageItems(record.subCallId, record.name, record.file, record.images)
+      .map((item): AcpVendorUpdate => ({ type: "timeline", item })));
+  }
   if (record.name === "todo_write") {
     const todo = dshTodoItem(record.arguments, sessionId);
     if (todo) updates.push({ type: "timeline", item: todo });

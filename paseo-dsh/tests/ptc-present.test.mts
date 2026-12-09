@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ClientSideConnection } from "@agentclientprotocol/sdk";
+import { z } from "zod";
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import { createDshConnector } from "../server/dsh-acp.ts";
 import {
@@ -18,11 +19,14 @@ import {
   dshToolDetail,
   dshToolTimelineUpdates,
 } from "../server/tool-present.ts";
+import { dshImageObjectPath, loadDshImage } from "../server/dsh-images.ts";
+import { dshImageItemDataSchema } from "../shared/dsh-images.ts";
 
 // PTC sub-call presentation: the connector mirrors dsh's internal
 // tool/ptc-dispatch events out of the spawned process and re-emits them as
 // vendor notifications; the transformer maps each onto a native Paseo
-// timeline row (Shell / Edit / todo, like the ZCode provider).
+// timeline row (Shell / Edit / todo, like the ZCode provider). Standard tool
+// calls take the same route off the ACP wire, images included.
 
 const testsDir = dirname(fileURLToPath(import.meta.url));
 const mockAgent = join(testsDir, "mock-dsh-agent.cjs");
@@ -112,6 +116,18 @@ async function waitForPtcRecords(notifications: PtcNotification[], count: number
   const deadline = Date.now() + 5_000;
   while (notifications.length < count && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+/**
+ * Paseo's adapter reads a vendor notification's params as JSON, and a single
+ * property left `undefined` makes it drop the whole notification: the tool's
+ * settled row never arrives. The connector is checked against that rule here,
+ * because the SDK's own check only runs in the composed provider.
+ */
+function assertJsonParams(notifications: readonly PtcNotification[]): void {
+  for (const notification of notifications) {
+    assert.doesNotThrow(() => z.json().parse(notification.params), `${notification.method} params are JSON`);
   }
 }
 
@@ -228,6 +244,63 @@ test("PTC sub-calls reach Paseo as detailed timeline rows", async () => {
   assert.equal(leftovers.length, 0, "ptc mirror sidecar removed after the connection closes");
 });
 
+test("a PTC sub-call's image leaves the wire as dsh's reference, its file resolved against the session's directory", async () => {
+  const attachmentId = "sha256:b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640";
+  const conn = await openConnection();
+  try {
+    await conn.connection.initialize({
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: "test", version: "1" },
+    });
+    const session = await conn.connection.newSession({
+      cwd: "/tmp",
+      mcpServers: [],
+      _meta: { _paseo: {} },
+    } as never);
+    await conn.connection.prompt({
+      sessionId: session.sessionId,
+      prompt: [{ type: "text", text: "Run the program with an image" }],
+    });
+    await waitForPtcRecords(conn.ptcNotifications, 8);
+
+    // Every record stays JSON through and through, the image's included: a
+    // property left `undefined` on any of them would cost a sub-call its row.
+    assertJsonParams(conn.ptcNotifications);
+    assert.deepEqual(
+      conn.ptcNotifications.map((notification) => notification.method),
+      [DSH_PTC_CALL_METHOD, DSH_PTC_RESULT_METHOD, DSH_PTC_CALL_METHOD, DSH_PTC_RESULT_METHOD,
+        DSH_PTC_CALL_METHOD, DSH_PTC_RESULT_METHOD, DSH_PTC_CALL_METHOD, DSH_PTC_RESULT_METHOD],
+    );
+    // A sub-call that names no file carries no `file` at all.
+    assert.equal("file" in conn.ptcNotifications[1].params, false);
+    const result = conn.ptcNotifications[7].params;
+    assert.equal(result.name, "read_image");
+    // dsh's own record names the image by attachment and says its size; the
+    // connector adds the file, resolved against the session's working directory.
+    assert.deepEqual(result.images, [{ attachmentId, width: 1, height: 1 }]);
+    assert.equal(result.file, "/tmp/shots/a.png");
+
+    const items = conn.ptcNotifications
+      .flatMap((notification) =>
+        dshPtcTimelineUpdates(notification.method, notification.params, "paseo-session") ?? [])
+      .filter((update) => update.type === "timeline")
+      .map((update) => update.item);
+    // The sub-call's running row, its settled row, then its image.
+    assert.deepEqual(items.slice(-3).map((item) => item.type), ["tool_call", "tool_call", "plugin"]);
+    const row = items.at(-1);
+    if (row?.type !== "plugin") throw new Error("expected the image row");
+    assert.equal(row.id, "call-ptc-1:ptc:4:image:0");
+    assert.deepEqual(dshImageItemDataSchema.parse(row.data), {
+      callId: "call-ptc-1:ptc:4",
+      tool: "read_image",
+      image: { attachmentId, path: "/tmp/shots/a.png", width: 1, height: 1 },
+    });
+  } finally {
+    await conn.stream.writable.close();
+  }
+});
+
 test("standard dsh tool calls render as structured timeline rows", async () => {
   const conn = await openConnection("standard");
   try {
@@ -259,6 +332,10 @@ test("standard dsh tool calls render as structured timeline rows", async () => {
       ],
       "each standard tool update is re-emitted through the vendor channel",
     );
+    // None of these tools names a file: a result's file is left out, not sent
+    // as `undefined`, or Paseo would drop every one of these notifications.
+    assertJsonParams(notifications);
+    assert.equal("file" in notifications[1].params, false, "a tool that read no file names none");
 
     // The connector drops the generic ACP tool rows, so Paseo never sees an
     // opaque "unknown" card for these calls.
@@ -306,6 +383,75 @@ test("standard dsh tool calls render as structured timeline rows", async () => {
   } finally {
     await conn.stream.writable.close();
   }
+});
+
+test("a standard tool's image leaves the wire as dsh's reference and follows its row", async () => {
+  // The 1x1 PNG the mock agent returns inline, and the digest dsh's store
+  // files those bytes under.
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+  const attachmentId = "sha256:b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640";
+  const conn = await openConnection("standard");
+  try {
+    await conn.connection.initialize({
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: "test", version: "1" },
+    });
+    const session = await conn.connection.newSession({
+      cwd: "/tmp",
+      mcpServers: [],
+      _meta: { _paseo: {} },
+    } as never);
+    await conn.connection.prompt({
+      sessionId: session.sessionId,
+      prompt: [{ type: "text", text: "use the image tool" }],
+    });
+    await waitForPtcRecords(conn.toolNotifications, 2);
+
+    assert.deepEqual(
+      conn.toolNotifications.map((notification) => notification.method),
+      [DSH_TOOL_CALL_METHOD, DSH_TOOL_RESULT_METHOD],
+    );
+    const result = conn.toolNotifications[1].params;
+    // The tool's own row still gets the text dsh wrote beside the image.
+    assert.match(String(result.output), /<type>image<\/type>/);
+    // The bytes themselves never enter the timeline: the row names the image
+    // by the digest of exactly what dsh sent, at the size those bytes declare.
+    assert.deepEqual(result.images, [{ attachmentId, width: 1, height: 1 }]);
+    // The model named the file relative to the session's working directory;
+    // the connector resolves it, so the daemon can find the file again.
+    assert.deepEqual(result.arguments, { file_path: "a.png" });
+    assert.equal(result.file, "/tmp/a.png");
+    assertJsonParams(conn.toolNotifications);
+
+    const items = conn.toolNotifications
+      .flatMap((notification) =>
+        dshToolTimelineUpdates(notification.method, notification.params, "paseo-standard") ?? [])
+      .filter((update) => update.type === "timeline")
+      .map((update) => update.item);
+    // The call's running row, its settled row, then the image.
+    assert.deepEqual(items.map((item) => item.type), ["tool_call", "tool_call", "plugin"]);
+    const row = items.at(-1);
+    if (row?.type !== "plugin") throw new Error("expected the image row");
+    assert.equal(row.id, "call-std-image:image:0");
+    assert.deepEqual(dshImageItemDataSchema.parse(row.data), {
+      callId: "call-std-image",
+      tool: "read_image",
+      image: { attachmentId, path: "/tmp/a.png", width: 1, height: 1 },
+    });
+  } finally {
+    await conn.stream.writable.close();
+  }
+
+  // The daemon side files that reference under dsh's home, and reads the
+  // same bytes back for the row.
+  const object = dshImageObjectPath(attachmentId);
+  mkdirSync(dirname(object), { recursive: true });
+  writeFileSync(object, Buffer.from(png, "base64"));
+  assert.deepEqual(
+    await loadDshImage({ attachmentId }),
+    { ok: true, error: null, dataUrl: `data:image/png;base64,${png}` },
+  );
 });
 
 test("transformer ignores unrelated and malformed notifications", () => {

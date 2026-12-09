@@ -9,6 +9,7 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import { dshPtcTimelineUpdates, DSH_PTC_CALL_METHOD, DSH_PTC_RESULT_METHOD } from "./ptc-present.ts";
 import { dshTodoItem, dshToolDetail, dshToolDetailWithOutput } from "./tool-present.ts";
+import { dshImageItems, imagesInDshContent, replayedSourceFile } from "./tool-images.ts";
 import { DSH_EVENT_METHOD, dshEventUpdates } from "./dsh-events.ts";
 import { dshHomePath, readDshSessionEventsTail, type DshSessionEvent } from "./probe-cleanup.ts";
 import { foldTeamTask, parseTeamTask, type DshTeamBoard } from "./dsh-team.ts";
@@ -229,7 +230,11 @@ export function dshHistoryTimelineItems(
       calls.delete(callId);
       if (ptcRoots.has(callId)) continue;
       const name = call?.name ?? (typeof message?.name === "string" ? message.name : "tool");
-      items.push(settledToolItem(callId, name, call?.arguments ?? parseArguments(message?.arguments), message?.content, message?.isError === true));
+      const args = call?.arguments ?? parseArguments(message?.arguments);
+      items.push(settledToolItem(callId, name, args, message?.content, message?.isError === true));
+      if (message?.isError !== true) {
+        items.push(...dshImageItems(callId, name, replayedSourceFile(data, args), imagesInDshContent(message?.content)));
+      }
       continue;
     }
 
@@ -313,6 +318,8 @@ export function dshHistoryTimelineItems(
           arguments: data.arguments,
           isError: data.isError,
           output: textContent(data.content),
+          images: imagesInDshContent(data.content),
+          file: replayedSourceFile(data, object(data.arguments)),
         },
         sessionId,
       );

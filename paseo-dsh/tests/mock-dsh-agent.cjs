@@ -4,10 +4,17 @@
 // session/resume supported. PTC prompts also append the same JSONL mirror
 // records the connector's in-dsh bridge plugin writes for PTC sub-calls, a
 // prompt containing "ask question" blocks on ask_user_question the way real
-// dsh does, and every message prompt appends the bridge's prompt echo.
+// dsh does, a prompt containing "image tool" answers with a read_image call
+// that returns an image inline, one containing "with an image" has its PTC
+// program read an image, and every message prompt appends the bridge's
+// prompt echo.
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
+
+// A 1x1 opaque PNG; its digest is what dsh's store would file it under.
+const MOCK_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+const MOCK_PNG_ID = "sha256:b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640";
 
 const rl = readline.createInterface({ input: process.stdin });
 let nextId = 1;
@@ -62,8 +69,9 @@ function publishSkills(sessionId) {
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 
 // Reproduce the bridge plugin's PTC mirror: one started + finished sub-call
-// pair per tool, mirroring a real run_code program's dispatches.
-function mirrorPtcDispatches(sessionId) {
+// pair per tool, mirroring a real run_code program's dispatches. With
+// `withImage`, the program also reads an image.
+function mirrorPtcDispatches(sessionId, { withImage = false } = {}) {
   const file = process.env.DSH_PTC_EVENT_FILE;
   if (!file || !sessionId) return;
   const dispatches = [
@@ -91,6 +99,22 @@ function mirrorPtcDispatches(sessionId) {
       content: [],
     },
   ];
+  if (withImage) {
+    dispatches.push({
+      name: "read_image",
+      // The model asked for the file by a relative name, as models do.
+      arguments: { file_path: "shots/a.png" },
+      isError: false,
+      content: [
+        { type: "text", text: "<path>/tmp/shots/a.png</path>" },
+        // The image as dsh's own events carry it: by attachment, never by bytes.
+        {
+          type: "image",
+          attachment: { attachmentId: MOCK_PNG_ID, mediaType: "image/png", bytes: 69, width: 1, height: 1, name: "a.png" },
+        },
+      ],
+    });
+  }
   dispatches.forEach((dispatch, index) => {
     const subCallId = `call-ptc-1:ptc:${index + 1}`;
     const write = (kind, extra) =>
@@ -312,9 +336,54 @@ rl.on("line", (line) => {
         askQuestion(message.params?.sessionId, respond);
         break;
       }
+      if (prompt.includes("image tool")) {
+        // dsh's read_image: a text envelope, then the image itself inline.
+        const sessionId = message.params?.sessionId;
+        const emit = (update) => send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update },
+        });
+        emit({
+          sessionUpdate: "tool_call",
+          toolCallId: "call-std-image",
+          title: "read_image",
+          kind: "other",
+          status: "in_progress",
+          // The model asked for the file by a relative name, as models do.
+          rawInput: { file_path: "a.png" },
+        });
+        emit({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call-std-image",
+          status: "completed",
+          content: [
+            {
+              type: "content",
+              content: {
+                type: "text",
+                text: "<path>/tmp/a.png</path>\n<type>image</type>\n<content>\nimage/png image, 1x1 px, 69 bytes\n</content>",
+              },
+            },
+            { type: "content", content: { type: "image", data: MOCK_PNG, mimeType: "image/png" } },
+          ],
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: prompt } },
+          },
+        });
+        respond({ stopReason: "end_turn" });
+        break;
+      }
       const dispatchesTools = !prompt.includes("no dispatch");
       const standardTools = prompt.includes("standard tools");
-      if (dispatchesTools && !standardTools) mirrorPtcDispatches(message.params?.sessionId);
+      if (dispatchesTools && !standardTools) {
+        mirrorPtcDispatches(message.params?.sessionId, { withImage: prompt.includes("with an image") });
+      }
       if (standardTools) {
         const sessionId = message.params?.sessionId;
         const emit = (update) => send({
