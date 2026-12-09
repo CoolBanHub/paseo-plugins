@@ -1,12 +1,12 @@
 import { useMemo, useRef, useState } from "react";
 import { ActivityIndicator, PanResponder, Text, View } from "react-native";
-import { Icon, copyText, ScrollView } from "@getpaseo/plugin/client/react-native";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/react-native";
 import { mixWithBackground, statusColorOf } from "./colors";
 import { DiffView, type DiffRequest } from "./DiffView";
 import { formatFullTime, formatRelativeTime } from "./format";
 import { buildDirTree, type TreeDir } from "./filetree";
 import { committerDiffers } from "./identity";
-import { HoverPressable, MONO_FONT, StatText, type PanelTheme, useTouchLayout } from "./parts";
+import { HoverPressable, MONO_FONT, StatText, type PanelTheme, useCopy, useTouchLayout } from "./parts";
 import type { CommitDetail, CommitFile } from "../shared/types";
 
 function ScrollViewFlex({ children }: { children: React.ReactNode }) {
@@ -37,6 +37,7 @@ export function CommitDetails({
   const [diffOpen, setDiffOpen] = useState(false);
   // Phone-width panels get finger-sized controls and roomier rows.
   const touch = useTouchLayout();
+  const copy = useCopy();
 
   // Drag handle on the top edge: dragging up grows the details pane.
   const pctRef = useRef(heightPct);
@@ -107,9 +108,7 @@ export function CommitDetails({
           <HoverPressable
             accessibilityRole="button"
             accessibilityLabel="复制完整哈希"
-            onPress={() => {
-              void copyText(detail.hash).catch(() => undefined);
-            }}
+            onPress={() => void copy(detail.hash, "完整哈希")}
             style={({ hovered }) => ({
               paddingHorizontal: touch ? 8 : 6,
               paddingVertical: touch ? 6 : 2,
@@ -177,6 +176,7 @@ function DetailBody({
   onOpenDiff: (path: string) => void;
 }) {
   const touch = useTouchLayout();
+  const copy = useCopy();
   const files = detail.files;
   const tree = useMemo(
     () => buildDirTree(files.map((file) => ({ path: file.path, value: file }))),
@@ -286,9 +286,7 @@ function DetailBody({
             <HoverPressable
               accessibilityRole="button"
               accessibilityLabel="复制完整哈希"
-              onPress={() => {
-                void copyText(detail.hash).catch(() => undefined);
-              }}
+              onPress={() => void copy(detail.hash, "完整哈希")}
               style={({ hovered }) => ({
                 paddingHorizontal: touch ? 6 : 4,
                 paddingVertical: touch ? 5 : 1,

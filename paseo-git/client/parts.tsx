@@ -1,6 +1,6 @@
-import { createContext, useContext, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
-import { Icon } from "@getpaseo/plugin/client/react-native";
+import { Icon, copyText, useToast } from "@getpaseo/plugin/client/react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 
 export type PanelTheme = PluginHostProps["theme"];
@@ -19,6 +19,26 @@ export function useTouchLayout(): boolean {
 export function useInputMetrics(): { fontSize: number; paddingVertical: number } {
   const touch = useTouchLayout();
   return touch ? { fontSize: 13, paddingVertical: 8 } : { fontSize: 11, paddingVertical: 5 };
+}
+
+/**
+ * Copies text and reports the outcome. Every write action toasts, so a copy
+ * that says nothing reads as a click that did nothing, and copyText rejects
+ * whenever the clipboard is unavailable or denied.
+ */
+export function useCopy() {
+  const toast = useToast();
+  return useCallback(
+    async (text: string, what: string) => {
+      try {
+        await copyText(text);
+        toast.show(`已复制${what}`, { variant: "success" });
+      } catch (err) {
+        toast.error(`复制${what}失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [toast],
+  );
 }
 
 export interface HoverState {

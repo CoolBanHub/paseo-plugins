@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
-import { Icon, ScrollView, TextInput, copyText, useToast } from "@getpaseo/plugin/client/react-native";
+import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { mixWithBackground, statusColorOf } from "./colors";
 import { ContextMenuModal, MenuButton, type MenuItem } from "./ContextMenu";
@@ -8,7 +8,7 @@ import { DiffView, type DiffRequest } from "./DiffView";
 import { ConfirmDialog } from "./dialogs";
 import { basename, dirname, formatRelativeTime, formatRollbackPrompt } from "./format";
 import { buildDirTree, collectAllPaths, type TreeDir } from "./filetree";
-import { HoverPressable, IconButton, MONO_FONT, type PanelTheme, useTouchLayout } from "./parts";
+import { HoverPressable, IconButton, MONO_FONT, type PanelTheme, useCopy, useTouchLayout } from "./parts";
 import {
   gitChangesRpc,
   gitCommitCreateRpc,
@@ -95,6 +95,7 @@ export function CommitPanel({
   onCommitAndPush: () => void;
 }) {
   const toast = useToast();
+  const copy = useCopy();
   // Phone-width panels get finger-sized controls and roomier rows.
   const touch = useTouchLayout();
   const changesRpc = useRpc(gitChangesRpc);
@@ -327,7 +328,7 @@ export function CommitPanel({
     items.push(
       { key: "-", label: "", onPress: () => undefined },
       { key: "rollback", label: rollbackPrompt.menuLabel, icon: rollbackPrompt.deletesFile ? "Trash2" : "Undo2", danger: true, onPress: () => setRollbackTarget(entry) },
-      { key: "copy", label: "复制路径", icon: "Copy", onPress: () => void copyText(entry.path).catch(() => undefined) },
+      { key: "copy", label: "复制路径", icon: "Copy", onPress: () => void copy(entry.path, "路径") },
     );
     return items;
   };

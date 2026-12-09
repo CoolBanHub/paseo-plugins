@@ -1,10 +1,10 @@
 import { useMemo, useRef, useState } from "react";
 import { ActivityIndicator, PanResponder, Text, View } from "react-native";
-import { Icon, Modal, copyText } from "@getpaseo/plugin/client/react-native";
+import { Icon, Modal } from "@getpaseo/plugin/client/react-native";
 import { REF_COLORS, laneColor, mixWithBackground } from "./colors";
 import { formatRelativeTime, formatShortTime } from "./format";
 import { committerDiffers, identityKey } from "./identity";
-import { HoverPressable, MONO_FONT, type PanelTheme, useTouchLayout } from "./parts";
+import { HoverPressable, MONO_FONT, type PanelTheme, useCopy, useTouchLayout } from "./parts";
 import { dialogWidth } from "./filters";
 import { ContextMenuModal, MenuButton, type MenuItem } from "./ContextMenu";
 import {
@@ -557,10 +557,11 @@ function CommitRow({
 }) {
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [refsOpen, setRefsOpen] = useState(false);
+  const copy = useCopy();
   const isMerge = commit.parents.length >= 2;
   const { isHead, branches, tags } = buildRefBadges(commit.refs);
   const menuItems: MenuItem[] = [
-    { key: "copy", label: `复制哈希 ${commit.shortHash}`, icon: "Copy", onPress: () => void copyText(commit.hash).catch(() => undefined) },
+    { key: "copy", label: `复制哈希 ${commit.shortHash}`, icon: "Copy", onPress: () => void copy(commit.hash, `哈希 ${commit.shortHash}`) },
     { key: "-", label: "", onPress: () => undefined },
     { key: "cherry", label: "Cherry-pick 到当前分支", icon: "GitCommitHorizontal", onPress: () => actions.onCherryPick(commit.hash) },
     { key: "checkout", label: "检出此提交（分离头指针）", icon: "LogIn", onPress: () => actions.onCheckoutCommit(commit.hash) },
