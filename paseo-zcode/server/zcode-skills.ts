@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -169,11 +169,37 @@ function abbreviateHome(directory: string, home: string): string {
   return under(directory, home) ? `~${directory.slice(home.length)}` : directory;
 }
 
-function skillView(path: string, skill: Omit<ZcodeSkillEntry, "path">, overrides: ZcodeSkillOverrides): ZcodeSkillView {
+/** The file a SKILL.md path leads to; a path that cannot be resolved is taken as it is. */
+function realFileOf(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Whether a path is a link itself, or sits in a directory that is one. */
+function isLinked(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink() || lstatSync(dirname(path)).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * One skill reached by several paths, as when a directory links to another
+ * that ZCode scans as well: ZCode lists it once per path and gives the model
+ * each, while a switch-off under any path takes the whole skill away. So the
+ * skill is one row, and its switch is read as off when any of its paths is.
+ */
+function skillView(paths: readonly string[], skill: Omit<ZcodeSkillEntry, "path">, overrides: ZcodeSkillOverrides): ZcodeSkillView {
   const home = overrides.home;
+  const [path, ...others] = paths;
   const directory = dirname(path);
-  const project = overrides.project.get(path);
-  const enabled = skillEnable(overrides, path);
+  const project = paths.filter((entry) => overrides.project.has(entry));
+  // A project config decides the skill wherever it sets it; elsewhere every path counts.
+  const enabled = (project.length > 0 ? project : paths).every((entry) => skillEnable(overrides, entry));
   let source: ZcodeSkillView["source"];
   if (skill.scope === "plugin") source = "plugin";
   else if (skill.scope === "workspace") source = "workspace";
@@ -186,41 +212,57 @@ function skillView(path: string, skill: Omit<ZcodeSkillEntry, "path">, overrides
     description: skill.description,
     source,
     location: abbreviateHome(directory, home),
+    duplicates: others.map((entry) => ({ path: entry, location: abbreviateHome(dirname(entry), home) })),
     pluginName: skill.pluginName ?? null,
     enabled,
-    disabledBy: enabled ? null : project ? "project" : "user",
-    projectControlled: project !== undefined,
+    disabledBy: enabled ? null
+      : project.some((entry) => overrides.project.get(entry)?.enable === false) ? "project" : "user",
+    projectControlled: project.length > 0,
   };
 }
 
 /**
  * The list shown for a catalog. A switched-off skill is absent from every
  * catalog, so one whose file still exists is listed from the config alone.
+ * Paths that lead to one file are one skill; where one of them is the file's
+ * own place and another leads to it through a link, the file's own leads.
  */
 export function buildSkillViews(
   catalog: readonly ZcodeSkillEntry[],
   overrides: ZcodeSkillOverrides,
 ): ZcodeSkillView[] {
-  const views = new Map<string, ZcodeSkillView>();
-  for (const skill of catalog) {
-    const { path, ...rest } = skill;
-    views.set(path, skillView(path, rest, overrides));
-  }
+  const entries = new Map<string, Omit<ZcodeSkillEntry, "path">>();
+  for (const { path, ...rest } of catalog) entries.set(path, rest);
   for (const path of new Set([...overrides.user.keys(), ...overrides.project.keys()])) {
-    if (views.has(path) || !existsSync(path)) continue;
-    views.set(path, skillView(path, {
+    if (entries.has(path) || !existsSync(path)) continue;
+    entries.set(path, {
       name: basename(dirname(path)),
       description: readSkillDescription(path),
       scope: under(path, overrides.workingDirectory) ? "workspace" : "user",
-    }, overrides));
+    });
   }
-  return [...views.values()].sort((left, right) =>
+  const files = new Map<string, string[]>();
+  for (const path of entries.keys()) {
+    const file = realFileOf(path);
+    const paths = files.get(file) ?? [];
+    paths.push(path);
+    files.set(file, paths);
+  }
+  const views: ZcodeSkillView[] = [];
+  for (const paths of files.values()) {
+    const lead = paths.find((path) => !isLinked(path)) ?? paths[0];
+    const ordered = [lead, ...paths.filter((path) => path !== lead)];
+    views.push(skillView(ordered, entries.get(lead)!, overrides));
+  }
+  return views.sort((left, right) =>
     left.name.localeCompare(right.name) || left.location.localeCompare(right.location));
 }
 
 /** Whether the catalog a session applies still differs from what the config says. */
 export function sessionSkillsPending(skills: readonly ZcodeSkillView[], applied: readonly ZcodeSkillEntry[]): boolean {
-  const expected = new Set(skills.filter((skill) => skill.enabled).map((skill) => skill.path));
+  const expected = new Set(skills
+    .filter((skill) => skill.enabled)
+    .flatMap((skill) => [skill.path, ...skill.duplicates.map((copy) => copy.path)]));
   const actual = new Set(applied.map((skill) => skill.path));
   return [...expected].some((path) => !actual.has(path)) || [...actual].some((path) => !expected.has(path));
 }
@@ -413,9 +455,11 @@ export class ZcodeSkillsRegistry {
     for (const path of input.disabledPaths) {
       if (!isAbsolute(path)) throw new Error(`skill 路径必须是绝对路径：${path}`);
     }
-    // A project config decides its own skills; the user config cannot move them.
-    const project = readSkillOverrides(cwd, this.home).project;
-    const disabled = [...new Set(input.disabledPaths.map((entry) => resolve(entry)))].filter((entry) => !project.has(entry));
+    // A project config decides its own skills; the user config cannot move them,
+    // whichever of a skill's paths it sets.
+    const projectFiles = new Set([...readSkillOverrides(cwd, this.home).project.keys()].map(realFileOf));
+    const disabled = [...new Set(input.disabledPaths.map((entry) => resolve(entry)))]
+      .filter((entry) => !projectFiles.has(realFileOf(entry)));
     await saveUserSkillOverrides(disabled, this.home);
     return this.list(input);
   }

@@ -124,7 +124,7 @@ export function SkillsList({
   const needle = query.trim().toLowerCase();
   const visible = useMemo(() => listing.skills.filter((skill) => {
     if (!needle) return true;
-    return [skill.name, skill.description, skill.location, skill.pluginName ?? ""]
+    return [skill.name, skill.description, skill.location, skill.pluginName ?? "", ...skill.duplicates.map((copy) => copy.location)]
       .some((field) => field.toLowerCase().includes(needle));
   }), [listing.skills, needle]);
   const groups = useMemo(() => SOURCE_ORDER
@@ -132,6 +132,8 @@ export function SkillsList({
     .filter((group) => group.skills.length > 0), [visible]);
   const off = visible.filter((skill) => !skill.enabled).length;
   const switchable = visible.filter((skill) => !skill.projectControlled).length;
+  // A skill ZCode reaches through more than one directory is given to the model once per directory.
+  const doubled = visible.filter((skill) => skill.duplicates.length > 0).length;
 
   const setAll = useCallback((enabled: boolean) => {
     if (busy) return;
@@ -186,6 +188,11 @@ export function SkillsList({
         <TextButton theme={theme} label="全部开启" disabled={busy || off === 0 || switchable === 0} onPress={() => setAll(true)} />
         <TextButton theme={theme} label="全部停用" disabled={busy || off === visible.length || switchable === 0} onPress={() => setAll(false)} />
       </View>
+      {doubled > 0 ? (
+        <Text style={{ color: muted, fontSize: 11, lineHeight: 16, marginTop: 4 }}>
+          有 {doubled} 个 skill 从多个位置加载的是同一份文件，ZCode 会把它给模型多份；这里的开关对所有位置一起生效。要只留一份，删掉多出来的那个位置
+        </Text>
+      ) : null}
     </>
   );
 
@@ -286,6 +293,11 @@ function SkillRow({
           <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600", flexShrink: 1 }}>
             {skill.name}
           </Text>
+          {skill.duplicates.length > 0 ? (
+            <Text numberOfLines={1} style={{ color: theme.colors.statusWarning, fontSize: 10.5 }}>
+              加载了 {skill.duplicates.length + 1} 份
+            </Text>
+          ) : null}
           {skill.projectControlled ? (
             <Text numberOfLines={1} style={{ color: theme.colors.statusWarning, fontSize: 10.5 }}>
               由项目配置决定
@@ -293,6 +305,11 @@ function SkillRow({
           ) : null}
         </View>
         <Text numberOfLines={1} style={{ color: muted, fontSize: 10.5, marginTop: 2 }}>{skill.location}</Text>
+        {skill.duplicates.map((copy) => (
+          <Text key={copy.path} numberOfLines={1} style={{ color: muted, fontSize: 10.5, marginTop: 1 }}>
+            另从 {copy.location} 加载
+          </Text>
+        ))}
         {skill.description ? (
           <Text numberOfLines={2} style={{ color: muted, fontSize: 11, lineHeight: 15, marginTop: 2 }}>{skill.description}</Text>
         ) : null}

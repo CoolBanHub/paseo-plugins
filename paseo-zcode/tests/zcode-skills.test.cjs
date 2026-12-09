@@ -57,6 +57,14 @@ const entries = (...paths) => paths.map((file) => ({
   path: file, name: path.basename(path.dirname(file)), description: `About ${path.basename(path.dirname(file))}.`, scope: "user",
 }));
 
+/** A skill under ~/.agents/skills that ~/.zcode/skills links to, as the lark skills are installed. */
+function linkedSkill(home, name) {
+  const file = skillFile(home, `.agents/skills/${name}`, "Docs.");
+  fs.mkdirSync(path.join(home, ".zcode", "skills"), { recursive: true });
+  fs.symlinkSync(path.join("..", "..", ".agents", "skills", name), path.join(home, ".zcode", "skills", name));
+  return { file, link: path.join(home, ".zcode", "skills", name, "SKILL.md") };
+}
+
 test("a config sets `enable` per SKILL.md path; the user config, then the project's on top", (t) => {
   const { home, work, config, write } = scratch(t);
   const alpha = skillFile(home, ".zcode/skills/alpha");
@@ -129,6 +137,36 @@ test("the list says where each skill comes from, and keeps a switched-off skill 
   ]);
 });
 
+test("two paths that lead to one file are one skill: the file's own place leads, and a switch-off under either takes it off", (t) => {
+  const { home, work, write } = scratch(t);
+  const { file: agents, link: zcode } = linkedSkill(home, "lark-doc");
+  const mail = skillFile(home, ".agents/skills/lark-mail", "Mail.");
+  // ZCode lists the skill once per path, the linked one first.
+  const catalog = parseSkillCatalog({ skills: [...entries(zcode, agents), ...entries(mail)] });
+  const pick = ({ path, name, source, location, duplicates, enabled, disabledBy }) => [name, source, location, path, duplicates, enabled, disabledBy];
+  assert.deepEqual(buildSkillViews(catalog, readSkillOverrides(work, home)).map(pick), [
+    ["lark-doc", "agents", "~/.agents/skills/lark-doc", resolve(agents), [{ path: resolve(zcode), location: "~/.zcode/skills/lark-doc" }], true, null],
+    ["lark-mail", "agents", "~/.agents/skills/lark-mail", resolve(mail), [], true, null],
+  ]);
+  // ZCode takes the whole skill away when any of its paths is switched off.
+  for (const key of [zcode, agents]) {
+    write({ skill: { [key]: { enable: false } } });
+    const [doc] = buildSkillViews(catalog, readSkillOverrides(work, home));
+    assert.deepEqual([doc.enabled, doc.disabledBy], [false, "user"]);
+  }
+  // Absent from the catalog, the skill is listed from the config alone, by the path the config names.
+  write({ skill: { [zcode]: { enable: false } } });
+  const [gone] = buildSkillViews([], readSkillOverrides(work, home));
+  assert.deepEqual(pick(gone), ["lark-doc", "zcode", "~/.zcode/skills/lark-doc", resolve(zcode), [], false, "user"]);
+  // A session that still lists the skill through one of its places has not caught up.
+  assert.equal(sessionSkillsPending([gone], entries(zcode)), true);
+  assert.equal(sessionSkillsPending([gone], []), false);
+  // A project config decides the skill, whichever of its paths it sets.
+  fs.writeFileSync(path.join(work, "zcode.json"), JSON.stringify({ skill: { [zcode]: { enable: true } } }));
+  const [decided] = buildSkillViews(catalog, readSkillOverrides(work, home));
+  assert.deepEqual([decided.enabled, decided.disabledBy, decided.projectControlled], [true, null, true]);
+});
+
 test("a skill the project config decides is marked, whichever way it decides", (t) => {
   const { home, work, write } = scratch(t);
   const mine = skillFile(home, ".zcode/skills/mine");
@@ -145,8 +183,8 @@ test("a skill the project config decides is marked, whichever way it decides", (
 });
 
 test("a list is pending while the catalog a session applies differs from what the config says", () => {
-  const one = { path: "/skills/one/SKILL.md", enabled: true };
-  const two = { path: "/skills/two/SKILL.md", enabled: false };
+  const one = { path: "/skills/one/SKILL.md", enabled: true, duplicates: [] };
+  const two = { path: "/skills/two/SKILL.md", enabled: false, duplicates: [] };
   assert.equal(sessionSkillsPending([one, two], [one]), false);
   // The session has not dropped a skill switched off since.
   assert.equal(sessionSkillsPending([one, two], [one, two]), true);
@@ -360,6 +398,38 @@ test("without any app-server to ask, a list that needs one says so", async (t) =
   const { home } = scratch(t);
   const registry = new ZcodeSkillsRegistry({ home, temporaryRequest: null });
   await assert.rejects(registry.list(), /没有打开的 ZCode 会话/);
+});
+
+test("saving names a merged skill by the path its row shows, and a project config has the last word from either path", async (t) => {
+  const { home, work, config, write } = scratch(t);
+  const { file: agents, link: zcode } = linkedSkill(home, "lark-doc");
+  const one = skillFile(home, ".zcode/skills/one");
+  // The config still names the linked place, from a switch made while the two were separate rows.
+  write({ skill: { [zcode]: { enable: false } } });
+  const registry = new ZcodeSkillsRegistry({ home, temporaryRequest: null });
+  registry.registerSession("paseo-1", { cwd: work, catalog: async () => entries(zcode, agents, one) });
+
+  const kept = await registry.save({ sessionId: "paseo-1", disabledPaths: [agents] });
+  assert.deepEqual(read(config), { skill: { [resolve(agents)]: { enable: false } } });
+  assert.deepEqual(kept.skills.map(({ name, path, enabled }) => [name, path, enabled]), [
+    ["lark-doc", resolve(agents), false],
+    ["one", resolve(one), true],
+  ]);
+  const back = await registry.save({ sessionId: "paseo-1", disabledPaths: [] });
+  assert.deepEqual(read(config), { skill: {} });
+  assert.deepEqual(back.skills.map(({ name, path, enabled, duplicates }) => [name, path, enabled, duplicates.length]), [
+    ["lark-doc", resolve(agents), true, 1],
+    ["one", resolve(one), true, 0],
+  ]);
+
+  // The project sets the skill through the linked place; the user config cannot switch it off through the other.
+  fs.writeFileSync(path.join(work, "zcode.json"), JSON.stringify({ skill: { [zcode]: { enable: true } } }));
+  const theirs = await registry.save({ sessionId: "paseo-1", disabledPaths: [agents] });
+  assert.deepEqual(read(config), { skill: {} });
+  assert.deepEqual(theirs.skills.map(({ name, enabled, projectControlled }) => [name, enabled, projectControlled]), [
+    ["lark-doc", true, true],
+    ["one", true, false],
+  ]);
 });
 
 test("saving replaces the switched-off skills of the user config, and leaves a project's skills to the project", async (t) => {

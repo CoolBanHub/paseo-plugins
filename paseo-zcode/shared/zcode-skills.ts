@@ -15,7 +15,7 @@ export const zcodeSkillSourceSchema = z.enum(["plugin", "zcode", "agents", "user
 export type ZcodeSkillSource = z.output<typeof zcodeSkillSourceSchema>;
 
 export const zcodeSkillViewSchema = z.object({
-  /** Absolute path of the skill's SKILL.md. */
+  /** Absolute path of the skill's SKILL.md; of several that lead to one file, the one the switch is written for. */
   path: z.string(),
   name: z.string(),
   /** Empty when the skill is switched off and its frontmatter could not be read. */
@@ -23,6 +23,12 @@ export const zcodeSkillViewSchema = z.object({
   source: zcodeSkillSourceSchema,
   /** The skill's directory, with the home directory written as `~`. */
   location: z.string(),
+  /**
+   * Other paths ZCode loads this same skill from, as when a directory links to
+   * another it scans as well. ZCode lists the skill once per path, so the
+   * model is given it more than once; the switch covers them all.
+   */
+  duplicates: z.array(z.object({ path: z.string(), location: z.string() })),
   pluginName: z.string().nullable(),
   /** Whether ZCode currently offers this skill. */
   enabled: z.boolean(),
