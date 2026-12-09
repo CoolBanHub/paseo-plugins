@@ -84,6 +84,49 @@ API Key 只用于向智谱查询额度，不会发给 Paseo 客户端：设置�
 `session/setModel`（两种情况都已处理）；智谱各类额度错误文案的识别基于
 错误码与关键词，样本之外的措辞若不带错误码可能识别不到，此时照常报错。
 
+## Skills 注入开关（默认开启）
+
+ZCode 会把可用 skills 的清单（名称、描述、路径）放进模型上下文，模型再用
+`Skill` 工具按需加载。哪些 skills 被注入，可以在 Paseo 里看到，也可以选。
+
+- **总开关「注入 Skills」**：ZCode 会话输入框里的选项，按会话保存。和 dsh
+  插件的「智能体团队」一样是二选一的下拉（**Skills 已开启** / **Skills 已
+  关闭**），当前的选择直接留在输入框上——Paseo 把布尔型的 provider 设置画成
+  一个两种状态同色的图标，只有悬停提示才看得出开还是关。选项值是字符串
+  `"true"` / `"false"`；仍按布尔值写入的客户端照样生效。关闭后
+  ZCode 打开会话时不带 `Skill` 工具，每条消息也带上 `toolDenylist: ["Skill"]`；
+  ZCode 只在这一轮的工具里有 `Skill` 时才生成清单，所以从下一条消息起不再
+  注入。已经进入对话历史的清单不会被删掉。
+- **重新开启**：会话是在开启状态下打开的，关掉再打开从下一条消息起恢复；
+  会话是在关闭状态下打开的，开启时提示「重新打开会话后才生效」，因为 ZCode
+  保留的是打开会话时的工具列表。
+- **「Skills」按钮**：ZCode 会话的输入框里，点开是当前会话的 skills 列表。
+  可以搜索，按来源分组（当前项目、用户目录、`~/.zcode/skills`、
+  `~/.agents/skills`、ZCode 插件），每个 skill 一个开关，也可以对当前筛选
+  结果全部开启或停用。会话关闭了总开关时，列表上方说明这份清单目前不注入。
+- **设置页「ZCode Skills」**：Paseo 设置 → Plugins → `ZCode Skills`。这里
+  列的是用户级和插件级的 skills，不含某个项目自己的；两处列表改的是同一份
+  配置。
+- **逐个开关写到哪**：ZCode 自己的用户配置 `~/.zcode/cli/config.json` 顶层的
+  `skill` 字段，形如 `{"<SKILL.md 绝对路径>": {"enable": false}}`。所以 ZCode
+  桌面版和 CLI 同样生效，所有 ZCode 会话都会跟进：新开的会话立即生效，运行
+  中的会话一秒左右跟进，界面在这之前提示「正在把改动套用到当前会话」。
+- **由项目配置决定的 skill**：项目的 `zcode.json` 或 `.zcode/config.json` 里
+  也设置了这个 skill 时，项目配置优先，列表里这一行只读并标注「由项目配置
+  决定」。
+- **改写用户配置时**：只增删 `skill` 字段里的条目，其它内容原样保留，原子
+  写入。第一次改写前先把原文件备份到
+  `~/.paseo/plugin-data/zcode/zcode-config.backup.json`；文件不是合法 JSON 时
+  拒绝写入并提示。旧写法（`skills` 下的路径键）在改写时并入 `skill` 字段。
+- 旧版 app-server 不认识 `toolDenylist` 时，会话照常打开（带上 MCP 服务器、
+  不带开关）并记一行日志，不影响使用。
+
+尚未验证（留待真实客户端验收）：输入框里这个下拉在 Paseo 客户端的显示；
+关闭开关后模型是否确实不再加载 skill
+（live 脚本只确认了参数被接受，没有向模型发请求）；子代理（Agent 工具派生的
+子会话）是否跟随总开关——按 ZCode 4.1.2 的代码，打开会话时的开关会传给
+子代理，运行中关闭只作用于主会话的回合。
+
 ## Accounts
 
 Coding-plan accounts are used through API keys only. The plugin never reads
@@ -389,6 +432,12 @@ Background work counts as running, so a subagent fleet still at work also
 holds the reload back.
 This is a snapshot check: avoid starting tasks during the reload. Changes to
 documentation, tests, or development scripts do not require a reload.
+
+`node tests/zcode-skills-live.cjs [工作目录]` checks the Skills switches
+against the installed ZCode. It starts its own app-server, opens sessions that
+are never sent to and never persisted, and switches a skill off only through a
+config in a scratch repository: `~/.zcode/cli/config.json` is read, never
+written.
 
 ## 崩溃恢复与错误呈现（2026-11 加固）
 

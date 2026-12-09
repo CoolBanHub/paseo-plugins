@@ -7,10 +7,31 @@ import type { UsageAccountView } from "./shared/usage-accounts";
 import { readFailoverEnabled, writeFailoverEnabled } from "./server/failover-settings-store";
 import { groupFailoverPools, readFailoverAccounts } from "./server/zcode-failover";
 import { listFailoverSettingsRpc, saveFailoverSettingsRpc } from "./shared/failover-settings";
+import { listZcodeSkillsRpc, saveZcodeSkillsRpc } from "./shared/zcode-skills";
+import { ZcodeSkillsRegistry } from "./server/zcode-skills";
 
 export default function contribute(server: PluginServerContext) {
-  server.registerProvider(createZcodeProvider({ failoverEnabled: () => readFailoverEnabled() }));
+  // The sessions the Skills list reads are the provider's, so both share one registry.
+  const skills = new ZcodeSkillsRegistry();
+  server.registerProvider(createZcodeProvider({ failoverEnabled: () => readFailoverEnabled(), skills }));
   server.registerUsageSource(createZcodeUsageSource({ hiddenAccounts: () => readHiddenUsageAccounts() }));
+
+  // Skills: what ZCode offers, and the ones switched off in ZCode's own user config.
+  server.handle(listZcodeSkillsRpc, async (input) => {
+    try {
+      return { ok: true, error: null, ...(await skills.list(input)) };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error), skills: [], pending: false, injected: null, supported: true };
+    }
+  });
+
+  server.handle(saveZcodeSkillsRpc, async (input) => {
+    try {
+      return { ok: true, error: null, ...(await skills.save(input)) };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error), skills: [], pending: false, injected: null, supported: true };
+    }
+  });
 
   // Settings screen state: every discovered plan, with whether it is reported.
   const accountViews = (): UsageAccountView[] => {

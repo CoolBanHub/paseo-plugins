@@ -135,6 +135,11 @@ export class ZcodeProtocolClient {
     return this.child?.pid;
   }
 
+  /** Once closed, no request may spawn another app-server for this client. */
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   start(): void {
     if (this.child) return;
     const builtinConfig = resolveBuiltinProviderConfig();

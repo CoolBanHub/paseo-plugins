@@ -17,6 +17,7 @@ const accounts = require("../server/zcode-account.ts");
 const branch = require("../server/zcode-branch.ts");
 const taskIndex = require("../server/zcode-task-index.ts");
 const { createZcodeProvider, prepareZcodePrompt, rewindOutcome, subagentSyncTiming, zcodeHistoryTimelineItems } = require("../server/zcode-provider.ts");
+const { ZcodeSkillsRegistry } = require("../server/zcode-skills.ts");
 const { PROVIDER_PROTOCOL_VERSION } = require("@getpaseo/plugin/server/provider");
 
 const ACCOUNT = "account:bigmodel-individual-coding-plan";
@@ -152,6 +153,10 @@ async function fixture(t, options = {}) {
       return { error: { code: -32002, message: failure } };
     }
     if (method === "session/create" || method === "session/resume") {
+      // An app-server too old for `toolDenylist`, the way it answers an unknown parameter.
+      if (options.refuseDenylist && params.toolDenylist) {
+        return { error: { code: -32602, message: "Invalid params: toolDenylist" } };
+      }
       const id = params.sessionId ?? `sess_mock_${++nextSession}`;
       // Pre-seeded fields (subagent listings, child transcripts) survive resume.
       states.set(id, {
@@ -184,6 +189,7 @@ async function fixture(t, options = {}) {
       return { result: structuredClone(listing ?? { childSessionIds: [], running: [], ended: { total: 0, items: [] } }) };
     }
     if (method === "session/list") return { result: { sessions: [...states.keys()].map((id) => snapshot(id).session) } };
+    if (method === "skills/referenceCatalog") return { result: { authority: "user", skills: structuredClone(options.skillsCatalog ?? []) } };
     if (method === "session/setModel") {
       if (beforeSet) await beforeSet();
       if (rejectModel === params.model.modelId) return { error: { code: -1, message: "model switch rejected" } };
@@ -302,7 +308,9 @@ async function fixture(t, options = {}) {
     }
     return { result: {} };
   });
-  const connection = await createZcodeProvider(options.providerOptions).connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: ["prompt.message", "prompt.command", "prompt.image", "session.configure", "session.persistence", "session.archive", "session.unarchive", ...(options.revert === false ? [] : ["session.revert.conversation", "session.revert.files", "session.revert.both"]), ...(options.subsessions === false ? [] : ["session.subsession"])] });
+  // The registry the Skills list reads; the provider registers each session with it.
+  const skills = options.skills ?? new ZcodeSkillsRegistry({ home: paseoHome, temporaryRequest: null });
+  const connection = await createZcodeProvider({ ...options.providerOptions, skills }).connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: ["prompt.message", "prompt.command", "prompt.image", "session.configure", "session.persistence", "session.archive", "session.unarchive", ...(options.revert === false ? [] : ["session.revert.conversation", "session.revert.files", "session.revert.both"]), ...(options.subsessions === false ? [] : ["session.subsession"])] });
   t.after(() => connection.close());
   const events = [];
   connection.onEvent((event) => events.push(structuredClone(event)));
@@ -325,7 +333,7 @@ async function fixture(t, options = {}) {
     type: "session.revert", requestId, sessionId, token, scope,
   });
   return {
-    events, open, close, configure, prompt, command, revert, connection, archiveCalls,
+    events, open, close, configure, prompt, command, revert, connection, archiveCalls, skills,
     session: (sessionId, patch) => {
       let state = states.get(sessionId);
       if (!state) { state = {}; states.set(sessionId, state); }
@@ -474,6 +482,131 @@ test("an app-server that refuses the MCP servers still gets its session, without
   assert.deepEqual(opens[0].mcpServers, SESSION_MCP_SERVERS);
   assert.equal(opens[1].mcpServers, undefined);
   assert.ok(f.events.some((event) => event.type === "session.opened"));
+});
+
+const SKILL_CATALOG_ENTRY = { path: "/Users/mock/.zcode/skills/one/SKILL.md", name: "one", description: "Does one thing.", scope: "user" };
+/** What the Paseo agent's session opens deny, in order; undefined when they deny nothing. */
+const agentDenylists = (f) => agentOpens(f).map((params) => params.toolDenylist);
+
+test("a session injects skills by default, behind a composer setting", async (t) => {
+  const f = await fixture(t, { skillsCatalog: [SKILL_CATALOG_ENTRY] });
+  await f.open();
+  await f.prompt();
+  assert.ok(agentOpens(f).every((params) => !("toolDenylist" in params)));
+  assert.ok(f.calls("session/send").every((params) => !("toolDenylist" in params)));
+  assert.equal(f.config().providerOptions.zcodeSkills, "true");
+  // A select, so the current choice stays on the composer: Paseo draws a
+  // toggle for a provider setting as an icon whose state only shows in a tooltip.
+  assert.deepEqual(
+    f.config().controls.map(({ type, key, label, defaultValue, choices }) => [type, key, label, defaultValue, choices.map((choice) => choice.label)]),
+    [["select", "zcodeSkills", "注入 Skills", "true", ["Skills 已开启", "Skills 已关闭"]]],
+  );
+});
+
+test("with Skills switched off the session opens, and sends, without the Skill tool", async (t) => {
+  const f = await fixture(t);
+  await f.open({ providerOptions: { zcodeSkills: "false" } });
+  assert.deepEqual(agentDenylists(f), [["Skill"]]);
+  assert.equal(f.config().providerOptions.zcodeSkills, "false");
+  await f.prompt();
+  assert.deepEqual(f.calls("session/send").at(-1).toolDenylist, ["Skill"]);
+  // A command passed through to ZCode, and a revert, are sends too.
+  await f.command("review", "src/app.ts");
+  assert.equal(f.calls("session/send").at(-1).content, "/review src/app.ts");
+  assert.deepEqual(f.calls("session/send").at(-1).toolDenylist, ["Skill"]);
+  const sessionId = zcodeSessionOf(f);
+  const pending = f.revert("conversation", "msg_u2");
+  await runRewind(f, sessionId, [{
+    scope: "conversation", strategy: "active_chain", targetMessageId: "msg_u2", branchCutAfterMessageID: "msg_a3",
+    removedMessageIds: ["msg_u2", "msg_a2", "msg_u3", "msg_a3"], reason: "target_in_active_chain",
+  }], "Rewound conversation to before message msg_u2.");
+  await pending;
+  assert.deepEqual(f.calls("session/send").at(-1).toolDenylist, ["Skill"]);
+  // The catalog's throwaway session has no switch of its own.
+  assert.ok(f.calls("session/create").filter((params) => params.workspace?.workspacePath !== "/mock/workspace")
+    .every((params) => !("toolDenylist" in params)));
+});
+
+test("the setting is read from a session's settings as well, as a boolean or a select's string, and a resumed session is opened the same way", async (t) => {
+  const f = await fixture(t);
+  // What a client that cached the setting as a boolean still sends.
+  await f.open({ settings: { zcodeSkills: false } }, { version: 1, data: { zcodeSessionId: "sess_existing" } });
+  assert.deepEqual(f.calls("session/resume").at(-1).toolDenylist, ["Skill"]);
+  assert.equal(f.config().providerOptions.zcodeSkills, "false");
+  await f.close();
+  await f.open({ settings: { zcodeSkills: "false" } }, { version: 1, data: { zcodeSessionId: "sess_existing" } });
+  assert.deepEqual(f.calls("session/resume").at(-1).toolDenylist, ["Skill"]);
+  assert.equal(f.config().providerOptions.zcodeSkills, "false");
+});
+
+test("switching Skills off and on again applies from the next message", async (t) => {
+  const f = await fixture(t);
+  await f.open();
+  await f.configure({ providerOptions: { zcodeSkills: "false" } });
+  assert.equal(f.config().providerOptions.zcodeSkills, "false");
+  await f.prompt();
+  assert.deepEqual(f.calls("session/send").at(-1).toolDenylist, ["Skill"]);
+  await f.configure({ providerOptions: { zcodeSkills: "true" } });
+  assert.equal(f.config().providerOptions.zcodeSkills, "true");
+  await f.prompt();
+  assert.equal(f.calls("session/send").at(-1).toolDenylist, undefined);
+  // A write that still names the state as a boolean switches it the same way.
+  await f.configure({ providerOptions: { zcodeSkills: false } });
+  assert.equal(f.config().providerOptions.zcodeSkills, "false");
+  await f.prompt();
+  assert.deepEqual(f.calls("session/send").at(-1).toolDenylist, ["Skill"]);
+  // A session opened with its skills on needs no notice either way.
+  assert.equal(f.notifications().length, 0);
+  // null returns the setting to the provider's default.
+  await f.configure({ providerOptions: { zcodeSkills: null } });
+  assert.equal(f.config().providerOptions.zcodeSkills, "true");
+});
+
+test("a session opened without the Skill tool says that switching Skills on takes a reopen", async (t) => {
+  const f = await fixture(t);
+  await f.open({ providerOptions: { zcodeSkills: "false" } });
+  await f.configure({ providerOptions: { zcodeSkills: "true" } });
+  assert.equal(f.config().providerOptions.zcodeSkills, "true");
+  assert.equal(f.notifications().length, 1);
+  assert.match(f.notifications()[0].item.message, /重新打开会话后才生效/);
+  // Switched off again: nothing to reopen.
+  await f.configure({ providerOptions: { zcodeSkills: "false" } });
+  assert.equal(f.notifications().length, 1);
+});
+
+test("the Skills setting takes true or false, and nothing else", async (t) => {
+  const f = await fixture(t);
+  await f.open();
+  for (const value of ["no", "TRUE", 1, ""]) {
+    await f.configure({ providerOptions: { zcodeSkills: value } });
+    assert.ok(f.events.some((event) => event.type === "request.failed" && event.requestId === "configure"), String(value));
+  }
+  assert.equal(f.config().providerOptions.zcodeSkills, "true");
+});
+
+test("an app-server that refuses the toolDenylist opens the session with its MCP servers, injecting skills", async (t) => {
+  zcodeUserConfig(t, ZCODE_USER_MCP);
+  const f = await fixture(t, { refuseDenylist: true });
+  await f.open({ providerOptions: { zcodeSkills: "false" }, mcpServers: { paseo: PASEO_SERVER } });
+  const opens = agentOpens(f);
+  assert.deepEqual(opens.map((params) => [params.toolDenylist, params.mcpServers?.length]), [
+    [["Skill"], SESSION_MCP_SERVERS.length],
+    [undefined, SESSION_MCP_SERVERS.length],
+  ]);
+  assert.ok(f.events.some((event) => event.type === "session.opened"));
+  assert.equal(f.config().providerOptions.zcodeSkills, "false");
+});
+
+test("the Skills list reads the session's own catalog, and its connection goes when the session does", async (t) => {
+  const f = await fixture(t, { skillsCatalog: [SKILL_CATALOG_ENTRY] });
+  await f.open({ providerOptions: { zcodeSkills: "false" } });
+  const listed = await f.skills.list({ sessionId: "paseo-session" });
+  assert.deepEqual(listed.skills.map(({ name, enabled }) => [name, enabled]), [["one", true]]);
+  assert.equal(listed.injected, false);
+  assert.equal(listed.pending, false);
+  assert.deepEqual(f.calls("skills/referenceCatalog").at(-1).workspace, { workspacePath: "/mock/workspace", workspaceKey: "/mock/workspace" });
+  await f.close();
+  await assert.rejects(f.skills.list({ sessionId: "paseo-session" }), /会话尚未打开/);
 });
 
 test("pending permission reannouncements share one detailed Paseo card", async (t) => {

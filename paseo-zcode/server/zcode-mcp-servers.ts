@@ -50,11 +50,12 @@ function projectDirectories(workingDirectory: string): string[] {
 }
 
 /**
- * The config files ZCode reads MCP servers from for a working directory,
- * weakest first: `zcode.json` and `.zcode/config.json` from the repository
- * root down to the working directory, then the user config.
+ * The config files ZCode reads MCP servers and skill overrides from for a
+ * working directory, weakest first: `zcode.json` and `.zcode/config.json`
+ * from the repository root down to the working directory, then the user
+ * config.
  */
-function configSources(workingDirectory: string, home: string): ConfigSource[] {
+export function configSources(workingDirectory: string, home: string): ConfigSource[] {
   const sources = new Map<string, ConfigSource>();
   const add = (source: ConfigSource) => {
     if (!sources.has(resolve(source.path))) sources.set(resolve(source.path), source);
@@ -78,7 +79,7 @@ function baseDirectory(path: string): string {
   return basename(directory) === ".zcode" ? dirname(directory) : directory;
 }
 
-function readJsonFile(path: string): unknown {
+export function readJsonFile(path: string): unknown {
   if (!existsSync(path)) return undefined;
   try {
     return JSON.parse(readFileSync(path, "utf8"));

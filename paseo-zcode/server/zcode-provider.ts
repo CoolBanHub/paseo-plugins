@@ -54,6 +54,8 @@ import { ZcodeTaskIndex } from "./zcode-task-index";
 import { zcodeCatalogCacheKey } from "./zcode-catalog-key";
 import { readZcodeRevert, selectActiveBranch } from "./zcode-branch";
 import { resolveZcodeSessionMcpServers, type ZcodeSessionMcpServer } from "./zcode-mcp-servers";
+import { requestSkillCatalog, type ZcodeCatalogRequest, type ZcodeSkillsRegistry } from "./zcode-skills";
+import { ZCODE_SKILLS_OPTION_KEY } from "../shared/zcode-skills";
 
 const SUPPORTED_CAPABILITIES = [
   "prompt.message",
@@ -73,6 +75,49 @@ const SUPPORTED_CAPABILITIES = [
 
 /** Tools whose execution spawns a ZCode subagent child session. */
 const AGENT_TOOL_NAMES = new Set(["Agent", "Task"]);
+
+/** The tool ZCode loads skills with; without it ZCode injects no skills listing either. */
+const SKILL_TOOL_NAME = "Skill";
+
+/** What the composer setting writes to the option key for each of its choices. */
+const SKILLS_ON = "true";
+const SKILLS_OFF = "false";
+
+/**
+ * The composer setting for skills, drawn by Paseo from the option key. A
+ * two-choice select, so the current choice stays on the composer: Paseo
+ * draws a toggle for a provider setting as an icon whose state only shows in
+ * its tooltip. ZCode builds the skills listing only when the session has the
+ * Skill tool.
+ */
+const SKILLS_CONTROL = {
+  type: "select",
+  key: ZCODE_SKILLS_OPTION_KEY,
+  label: "注入 Skills",
+  description: "把可用 skills 的清单放进模型上下文，并让模型能按需加载 skill",
+  icon: "Sparkles",
+  defaultValue: SKILLS_ON,
+  choices: [
+    { value: SKILLS_ON, label: "Skills 已开启" },
+    { value: SKILLS_OFF, label: "Skills 已关闭" },
+  ],
+} as const;
+
+/** A choice of the setting, from the string a select writes or the boolean a client that cached an older shape still sends. */
+function skillsOnOff(value: unknown): boolean | undefined {
+  if (typeof value === "boolean") return value;
+  if (value === SKILLS_ON || value === SKILLS_OFF) return value === SKILLS_ON;
+  return undefined;
+}
+
+/** The Skills setting as Paseo delivers it; on until it is switched off. */
+function readSkillsInjected(config: {
+  settings?: Readonly<Record<string, unknown>>;
+  providerOptions?: Readonly<Record<string, unknown>>;
+}): boolean {
+  const value = { ...config.settings, ...config.providerOptions }[ZCODE_SKILLS_OPTION_KEY];
+  return skillsOnOff(value) ?? true;
+}
 
 /**
  * Delays for the `session/subagents` reconciliation passes. A subagent child
@@ -428,6 +473,8 @@ export interface ZcodeProviderOptions {
   readFailoverAccounts?: () => FailoverAccount[];
   /** Allowance lookups used to rank those plans. */
   fetchAccountQuotas?: typeof fetchAccountQuotas;
+  /** The live sessions the Skills RPCs list skills for. */
+  skills?: ZcodeSkillsRegistry;
 }
 
 interface SessionState {
@@ -476,6 +523,14 @@ interface SessionState {
   /** True when this state represents a subagent child session. */
   child?: boolean;
   cwd?: string;
+  /** The composer's 注入 Skills switch; skills stay out of the model's reach while it is off. */
+  skillsInjected: boolean;
+  /**
+   * The session was opened with skills switched off. ZCode keeps the tool
+   * list an open session was created with, so switching them back on takes
+   * effect when the session is reopened.
+   */
+  skillsDeniedAtOpen?: boolean;
   /** Subagent children keyed by ZCode child session id; parents only. */
   subagents?: Map<string, SubagentChildRecord>;
   subagentSyncTimers?: Set<ReturnType<typeof setTimeout>>;
@@ -1521,6 +1576,13 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
       mkdirSync(bridgeDir, { recursive: true });
 
       const client = new ZcodeProtocolClient({ cliPath, nodePath: resolveNodePath(), cwd: bridgeDir, onLog: log });
+      // The Skills RPCs read catalogs through this connection's app-server. A
+      // closed client must not start another one for a request that outlived
+      // the connection.
+      const skillsRequest: ZcodeCatalogRequest = (method, params) => client.isClosed
+        ? Promise.reject(new Error("ZCode 连接已关闭"))
+        : client.requestOk(method, params, 15_000);
+      const removeSkillsRequester = options.skills?.addRequester(skillsRequest);
       // An app-server crash used to leave subscribed sessions "ready" with a
       // dead event stream: turns never ended and Paseo hung. Fail loudly
       // instead — the session closes in Paseo and reopening resumes it.
@@ -1762,6 +1824,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             turns: new Map(),
             ready: false,
             subagents: new Map(),
+            skillsInjected: true,
           };
           sessions.set(zcodeSessionId, state);
           zcodeIdFor.set(paseoSessionId, zcodeSessionId);
@@ -1774,6 +1837,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
           // announce a parent session Paseo has already closed.
           log("session rebound to a new Paseo session", { zcodeSessionId, previous, paseoSessionId });
           closeSubagents(state);
+          options.skills?.unregisterSession(previous);
           state.paseoSessionId = paseoSessionId;
           state.closed = false;
           state.ready = false;
@@ -2823,6 +2887,8 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             models: catalog.models,
             modes: catalog.modes,
             thinkingOptions: catalog.models.find((model) => model.id === current)?.thinkingOptions ?? [],
+            controls: [SKILLS_CONTROL],
+            providerOptions: { [ZCODE_SKILLS_OPTION_KEY]: String(state.skillsInjected) },
           },
         });
       };
@@ -3200,6 +3266,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             ...(attachments ? { attachments } : {}),
             modelSelection: state.modelSelection,
             expectedRevision: state.revision,
+            ...skillsDenylist(state),
           });
         } catch (error) {
           log("failover: resuming failed", {
@@ -3362,6 +3429,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
                 content: line,
                 ...(state.modelSelection ? { modelSelection: state.modelSelection } : {}),
                 expectedRevision: state.revision,
+                ...skillsDenylist(state),
               });
               completePrompt(state, clientMessageId);
             }
@@ -3951,6 +4019,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
                 state.ready = false;
                 state.closed = true;
                 closeSubagents(state);
+                options.skills?.unregisterSession(input.sessionId);
                 sessions.delete(state.zcodeSessionId);
                 if (zcodeIdFor.get(input.sessionId) === state.zcodeSessionId) {
                   zcodeIdFor.delete(input.sessionId);
@@ -3993,32 +4062,57 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
               state.closed = true;
               closeSubagents(state);
             }
+            options.skills?.unregisterSession(state.paseoSessionId);
           }
+          removeSkillsRequester?.();
           await client.close();
         },
       };
 
       /**
        * `session/create` or `session/resume`, with the session's MCP servers
-       * when Paseo supplies any. An app-server that refuses the list still
-       * opens the session, without them.
+       * and, while its Skills switch is off, the Skill tool denied. An
+       * app-server that refuses a field still opens the session: each attempt
+       * keeps less than the one before it, down to the bare parameters.
        */
       const requestSession = async (
         method: "session/create" | "session/resume",
         params: Record<string, unknown>,
         mcpServers: ZcodeSessionMcpServer[] | undefined,
+        denylist: string[] | undefined,
       ): Promise<Record<string, unknown>> => {
-        if (!mcpServers) return client.requestOk(method, params, 60_000);
-        try {
-          return await client.requestOk(method, { ...params, mcpServers }, 60_000);
-        } catch (error) {
-          log("ZCode refused the session's MCP servers; opening without the ones Paseo supplies", {
-            method,
-            error: error instanceof Error ? error.message : String(error),
-          });
-          return client.requestOk(method, params, 60_000);
+        const denied = denylist ? { ...params, toolDenylist: denylist } : undefined;
+        const attempts: Record<string, unknown>[] = [];
+        const add = (candidate: Record<string, unknown>) => {
+          if (!attempts.some((attempt) => JSON.stringify(attempt) === JSON.stringify(candidate))) attempts.push(candidate);
+        };
+        if (mcpServers && denied) add({ ...denied, mcpServers });
+        if (mcpServers) add({ ...params, mcpServers });
+        if (denied) add(denied);
+        add(params);
+        for (const [index, attempt] of attempts.entries()) {
+          try {
+            return await client.requestOk(method, attempt, 60_000);
+          } catch (error) {
+            if (index === attempts.length - 1) throw error;
+            // Say what the next attempt goes without.
+            const next = attempts[index + 1];
+            const lostMcp = "mcpServers" in attempt && !("mcpServers" in next);
+            const lostDeny = "toolDenylist" in attempt && !("toolDenylist" in next);
+            const lost = [lostMcp ? "MCP servers" : "", lostDeny ? "Skills switch" : ""].filter(Boolean).join(" and ");
+            const without = lostMcp && lostDeny ? "both" : lostMcp ? "the ones Paseo supplies" : "it";
+            log(`ZCode refused the session's ${lost}; opening without ${without}`, {
+              method,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
         }
+        throw new Error("unreachable");
       };
+
+      /** `toolDenylist` for each prompt while the session's Skills switch is off. */
+      const skillsDenylist = (state: SessionState): Record<string, unknown> =>
+        state.skillsInjected ? {} : { toolDenylist: [SKILL_TOOL_NAME] };
 
       const handleInput = async (input: ProviderInput) => {
         log(`input: ${input.type}`);
@@ -4073,6 +4167,10 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
               pendingState.planEnabled = undefined;
             }
             const cwd = input.config.cwd || bridgeDir;
+            // Off: ZCode opens the session without the Skill tool, and builds
+            // no skills listing for a session that lacks the tool.
+            const skillsInjected = readSkillsInjected(input.config);
+            const skillsDenylistAtOpen = skillsInjected ? undefined : [SKILL_TOOL_NAME];
             // Paseo's MCP servers, its `paseo` one included, take the place of ZCode's same-named ones.
             const mcpServers = resolveZcodeSessionMcpServers({
               paseo: input.config.mcpServers ?? {},
@@ -4083,12 +4181,12 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             let resuming = false;
             if (existingId && existingId.startsWith("sess_")) {
               resuming = true;
-              result = (await requestSession("session/resume", { sessionId: existingId }, mcpServers)) as unknown as CreateOrResumeResult;
+              result = (await requestSession("session/resume", { sessionId: existingId }, mcpServers, skillsDenylistAtOpen)) as unknown as CreateOrResumeResult;
             } else {
               result = (await requestSession("session/create", {
                 workspace: { workspacePath: cwd, workspaceKey: cwd },
                 persistence: input.config.persist ? "immediate" : "deferred",
-              }, mcpServers)) as unknown as CreateOrResumeResult;
+              }, mcpServers, skillsDenylistAtOpen)) as unknown as CreateOrResumeResult;
             }
             const zcodeSessionId = result.session.sessionId;
             const state = stateFor(input.sessionId, zcodeSessionId);
@@ -4100,10 +4198,18 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             state.paseoTurnId = undefined;
             state.manualModelAt = undefined;
             state.failoverStopped = undefined;
+            state.skillsInjected = skillsInjected;
+            state.skillsDeniedAtOpen = !skillsInjected;
             dropPendingResume(state);
             // A replay rebuilds Paseo's timeline, so every task row goes with it.
             if (input.history === "replay") state.backgroundRows = undefined;
             state.cwd = input.config.cwd || bridgeDir;
+            // The Skills list of this session's composer reads this app-server.
+            options.skills?.registerSession(input.sessionId, {
+              cwd,
+              injected: () => state.skillsInjected,
+              catalog: (view) => requestSkillCatalog(skillsRequest, { cwd, ...(view === "session" ? { sessionId: state.zcodeSessionId } : {}) }),
+            });
             applyOfficialState(state, result);
             // ZCode 4.0 activates a resumed runtime asynchronously and its
             // resident session pool may reclaim a session without subscribers
@@ -4278,6 +4384,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
               ...prepared.attachments ? { attachments: prepared.attachments } : {},
               modelSelection: state.modelSelection,
               expectedRevision: state.revision,
+              ...skillsDenylist(state),
             });
             // ZCode folds a message into a turn that is already running
             // instead of starting one for it, and no turn.started follows:
@@ -4329,6 +4436,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
                 sessionId: zcodeSessionId,
                 content: command,
                 expectedRevision: state.revision,
+                ...skillsDenylist(state),
               }).catch((error) => {
                 failRevert(
                   state,
@@ -4383,6 +4491,31 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
                 const mode = changes.mode ?? catalog.defaultMode;
                 if (mode) {
                   await applyMode(state, mode);
+                }
+              }
+              // null under providerOptions returns the key to the provider's own default, so it is told from an absent key.
+              const options = changes.providerOptions;
+              const skills = options && ZCODE_SKILLS_OPTION_KEY in options
+                ? options[ZCODE_SKILLS_OPTION_KEY]
+                : changes.settings?.[ZCODE_SKILLS_OPTION_KEY];
+              if (skills !== undefined) {
+                // null returns the key to the provider's own default.
+                const injected = skills === null ? true : skillsOnOff(skills);
+                if (injected === undefined) {
+                  throw new Error(`ZCode option ${ZCODE_SKILLS_OPTION_KEY} takes true or false`);
+                }
+                if (injected !== state.skillsInjected) {
+                  state.skillsInjected = injected;
+                  log("skills injection switched", { sessionId: state.paseoSessionId, injected });
+                  // The Skill tool ZCode withheld when the session opened stays withheld for good.
+                  if (injected && state.skillsDeniedAtOpen) {
+                    emitCommandNotice(
+                      emit,
+                      state,
+                      "已开启「注入 Skills」，但这个会话是在关闭状态下打开的：重新打开会话后才生效",
+                      "warning",
+                    );
+                  }
                 }
               }
             } catch (error) {
@@ -4463,6 +4596,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
               state.failoverStopped = undefined;
               closeSubagents(state);
             }
+            options.skills?.unregisterSession(input.sessionId);
             await client.request("session/close", { sessionId: zcodeSessionId }).catch(() => undefined);
             // An open for a new Paseo session may have rebound the state while
             // the app-server was closing; never delete the new owner's state.
