@@ -125,19 +125,25 @@ export function SkillsList({
     void persist(next, `已${enabled ? "开启" : "停用"} ${changed} 个 skills`);
   }, [busy, listing.skills, persist, visible]);
 
-  let hint: string | null = null;
+  // What the list stands on, when it is not what the session's dsh resolves now.
+  // The first two say the list is not the session's to change; the others only how it was read.
+  let note: { text: string; warning: boolean } | null = null;
   if (listing.injected === false) {
-    hint = "这个会话的「注入 Skills」是「Skills 已关闭」，下面的清单不会注入模型；在输入框里改成「Skills 已开启」后恢复";
-  } else if (listing.injected === null && target.sessionId !== undefined) {
-    hint = "这个会话当前没有连接，显示的是各个会话上报过的 skills";
+    note = { text: "这个会话的「注入 Skills」是「Skills 已关闭」，下面的清单不会注入模型；在输入框里改成「Skills 已开启」后恢复", warning: true };
   } else if (!listing.supported) {
-    hint = "这个会话的 dsh 没有提供 Skill 工具，没有可注入的 skills";
+    note = { text: "这个会话的 dsh 没有提供 Skill 工具，没有可注入的 skills", warning: true };
+  } else if (!listing.live && listing.injected !== null && target.sessionId !== undefined) {
+    note = { text: "这个会话的 dsh 当前没有在运行，显示的是它上次运行时的 skills；改动会保存，下次运行时套用", warning: false };
+  } else if (listing.injected === null && target.sessionId !== undefined) {
+    note = { text: "这个会话的 dsh 还没有上报过 skills，显示的是其他会话上报的；给它发一条消息后就是它自己的清单", warning: false };
   }
 
   const muted = theme.colors.foregroundMuted;
   const header = (
     <>
-      {hint ? <Text style={{ color: theme.colors.statusWarning, fontSize: 11, lineHeight: 16 }}>{hint}</Text> : null}
+      {note ? (
+        <Text style={{ color: note.warning ? theme.colors.statusWarning : muted, fontSize: 11, lineHeight: 16 }}>{note.text}</Text>
+      ) : null}
       <TextInput
         value={query}
         onChangeText={setQuery}
@@ -153,7 +159,7 @@ export function SkillsList({
           borderColor: theme.colors.border,
           paddingHorizontal: 8,
           paddingVertical: 6,
-          marginTop: hint ? 8 : 0,
+          marginTop: note ? 8 : 0,
         }}
       />
       <View style={{ flexDirection: "row", alignItems: "center", gap: 2, marginTop: 6 }}>
@@ -182,7 +188,11 @@ export function SkillsList({
         </View>
       ))}
       {loaded && !error && visible.length === 0 ? (
-        <Text style={{ color: muted, fontSize: 12, paddingVertical: 8 }}>{needle ? "没有匹配的 skills" : "没有可用的 skills"}</Text>
+        <Text style={{ color: muted, fontSize: 12, paddingVertical: 8 }}>
+          {needle ? "没有匹配的 skills" : target.sessionId === undefined && listing.injected === null
+            ? "还没有 dsh 会话上报过 skills：打开一个 dsh 会话后，这里会显示它的清单"
+            : "没有可用的 skills"}
+        </Text>
       ) : null}
     </>
   );

@@ -833,6 +833,7 @@ test("the bridge shadows switched-off skills, takes a session's Skill tool away,
   const skillsRequestDir = join(home, "bridge-requests-skills");
   const skillsResponseDir = join(home, "bridge-responses-skills");
   const skillsFile = join(home, "skills-list.json");
+  const skillsCatalog = join(home, "skills-catalog.json");
   mkdirSync(skillsRequestDir, { recursive: true });
   mkdirSync(skillsResponseDir, { recursive: true });
   const setList = (disabled: string[]) =>
@@ -842,16 +843,26 @@ test("the bridge shadows switched-off skills, takes a session's Skill tool away,
     requests: process.env.DSH_BRIDGE_REQUEST_DIR,
     responses: process.env.DSH_BRIDGE_RESPONSE_DIR,
     list: process.env.DSH_SKILLS_FILE,
+    catalog: process.env.DSH_SKILLS_CATALOG_FILE,
+    inject: process.env.DSH_SKILLS_INJECT,
   };
   process.env.DSH_BRIDGE_REQUEST_DIR = skillsRequestDir;
   process.env.DSH_BRIDGE_RESPONSE_DIR = skillsResponseDir;
   process.env.DSH_SKILLS_FILE = skillsFile;
+  process.env.DSH_SKILLS_CATALOG_FILE = skillsCatalog;
   t.after(() => {
     process.env.DSH_BRIDGE_REQUEST_DIR = previous.requests;
     process.env.DSH_BRIDGE_RESPONSE_DIR = previous.responses;
     if (previous.list === undefined) delete process.env.DSH_SKILLS_FILE;
     else process.env.DSH_SKILLS_FILE = previous.list;
+    if (previous.catalog === undefined) delete process.env.DSH_SKILLS_CATALOG_FILE;
+    else process.env.DSH_SKILLS_CATALOG_FILE = previous.catalog;
+    if (previous.inject === undefined) delete process.env.DSH_SKILLS_INJECT;
+    else process.env.DSH_SKILLS_INJECT = previous.inject;
   });
+  /** What the bridge published of each root agent's skills as it created it. */
+  const published = (): Record<string, unknown> =>
+    (JSON.parse(readFileSync(skillsCatalog, "utf8")) as { sessions: Record<string, unknown> }).sessions;
   const responseOf = (requestId: string): Record<string, unknown> | undefined => {
     try {
       return JSON.parse(readFileSync(join(skillsResponseDir, `${requestId}.json`), "utf8")) as Record<string, unknown>;
@@ -997,6 +1008,12 @@ test("the bridge shadows switched-off skills, takes a session's Skill tool away,
   assert.ok(registrations.some(({ sessionId: id, entry }) => id === "child-skills" && entry.name === "lark-mail"));
   await create(agentOf("grandchild-skills", { origin: "subagent", parentSession: "child-skills" }));
   assert.equal(denied.has("grandchild-skills"), true, "and its child's in turn");
+  // Each root agent's skills were published as it was created, with the state
+  // it started with; a subagent publishes nothing of its own. What changed
+  // since is the connector's to know: it made the change.
+  assert.deepEqual(published(), {
+    [session]: { available: true, injected: true, skills: listed({}) },
+  });
   // Another session shares the list, and only the list. Opening it is no
   // change: the list it already runs with, asked for again, announces nothing.
   await create(agentOf("session-other"));
@@ -1047,6 +1064,20 @@ test("the bridge shadows switched-off skills, takes a session's Skill tool away,
   listGate = undefined;
   setList(["lark-mail"]);
   await new Promise((resolve) => setTimeout(resolve, 250));
+
+  // A process started for a session Paseo saved with Skills switched off
+  // starts that way, without a request, and publishes it.
+  process.env.DSH_SKILLS_INJECT = "false";
+  await create(agentOf("session-saved-off"));
+  delete process.env.DSH_SKILLS_INJECT;
+  assert.equal(denied.has("session-saved-off"), true, "started with its Skill tool taken away");
+  await create(agentOf("child-saved-off", { origin: "subagent", parentSession: "session-saved-off" }));
+  assert.equal(denied.has("child-saved-off"), true, "and its child starts there too");
+  assert.deepEqual(Object.keys(published()), [session, "session-other", "session-race", "session-saved-off"], "root agents only");
+  assert.deepEqual(published()["session-saved-off"], { available: true, injected: false, skills: listed({ "lark-mail": false }) });
+  await create(agentOf("session-saved-on"));
+  assert.equal(denied.has("session-saved-on"), false);
+  assert.deepEqual(published()["session-saved-on"], { available: true, injected: true, skills: listed({ "lark-mail": false }) });
 
   // A registry that fails never keeps an agent from starting, nor a later
   // change from passing: nothing is announced, and the log says which session.

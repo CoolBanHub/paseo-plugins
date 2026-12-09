@@ -223,8 +223,10 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
     setting off never gets a catalog. Switching it back on restores the tool
     and dsh publishes the catalog again. Paseo remembers the setting per
     agent and replays it when the session is reopened, in time for the first
-    prompt, and a subagent started in a session that injects no skills
-    starts without the tool and without a catalog. dsh's refusal fails the
+    prompt; the dsh process is started with that saved setting, so the
+    setting opens showing it and the replay finds nothing to switch. A
+    subagent started in a session that injects no skills starts without the
+    tool and without a catalog. dsh's refusal fails the
     change and leaves the setting where it was; each change renders as a
     timeline notice. The setting is not written to dsh's session log, and
     dsh Web loads no bridge: a session continued there has its usual tools.
@@ -244,8 +246,20 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
     invocation`. Every dsh process this plugin starts reads the list file and
     follows its changes within a poll, so a change reaches every agent it
     hosts, subagents included, before its next model step, and each session
-    shows it as a timeline notice. The settings screen, opened with no dsh
-    session, shows what sessions have reported so far. A skill dsh itself
+    shows it as a timeline notice.
+    Paseo closes the process of an idle session moments after opening it, so
+    the list is mostly asked for while no process is there to ask. The bridge
+    publishes each root agent's skills as it creates the agent, before the
+    session's open is answered, into a catalog file of its process; the
+    connector reads that with the open response and keeps it for the session
+    and for its working directory. A session whose process is closed lists
+    what its dsh resolved then, against the switched-off list as it is now,
+    and says so; a skill switched off meanwhile is saved and applied when
+    the process next runs. A session opened in a directory where another
+    ran shows that one's, and one nowhere run yet shows what sessions have
+    reported. Paseo's catalog probes publish the same way, which is what
+    fills the **dsh Skills** settings screen, opened with no session. A
+    skill dsh itself
     keeps from the model is listed as such; switching it changes nothing dsh
     does. Skills never keep an agent from starting: what dsh refused or
     failed is logged, and the agent runs with what dsh resolves by itself.
@@ -422,4 +436,5 @@ model asked what tools it has answers from its memory of earlier turns. Run
 it with `node --experimental-strip-types tests/dsh-skills-live.mts`. It uses
 a scratch `PASEO_HOME` and working directory, so the switched-off list it
 writes is not the one your Paseo reads, and it removes the dsh sessions it
-created.
+created. It also closes a session's process and reads the list right after,
+and opens one only to close it, the way Paseo does with an idle agent.

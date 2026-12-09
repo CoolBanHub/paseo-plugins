@@ -224,11 +224,43 @@ export interface DshSkillsSession {
   list(): Promise<DshSkillsState>;
 }
 
-/** One list for every dsh session, and the live sessions that resolve it. */
+/** What a session's dsh resolved while its process was open, for the list shown while it is closed. */
+interface DshSkillsSnapshot {
+  /** What dsh itself offers; a skill this plugin had switched off then counts as offered. */
+  offered: DshSkillInfo[];
+  injected: boolean;
+  supported: boolean;
+}
+
+/** How many sessions and directories are remembered; the oldest give way to the newest. */
+const REMEMBERED_SESSIONS = 200;
+const REMEMBERED_DIRECTORIES = 50;
+
+/** A remembered session against the list as it is now: a skill switched off since is no longer active. */
+function snapshotState(disabled: readonly string[], snapshot: DshSkillsSnapshot): DshSkillsState {
+  return {
+    skills: sessionSkillViews(disabled, snapshot.offered).map((skill) => skill.enabled ? skill : { ...skill, active: false }),
+    injected: snapshot.injected,
+    supported: snapshot.supported,
+  };
+}
+
+/**
+ * One list for every dsh session, the live sessions that resolve it, and what
+ * the others resolved while their processes were open: Paseo closes the
+ * process of an idle session moments after opening it, so a list is mostly
+ * asked for while no process is there to ask.
+ */
 export class DshSkillsService {
   private readonly store: DshSkillsStore;
   /** By Paseo session id. */
   private readonly sessions = new Map<string, DshSkillsSession>();
+  /** Where each Paseo session runs. */
+  private readonly directories = new Map<string, string>();
+  /** By Paseo session id: what its dsh resolved when its process was last open. */
+  private readonly snapshots = new Map<string, DshSkillsSnapshot>();
+  /** By working directory: what a session there resolved, for another opened in it since. */
+  private readonly byDirectory = new Map<string, DshSkillsSnapshot>();
 
   constructor(file?: string) {
     this.store = new DshSkillsStore(file);
@@ -249,6 +281,40 @@ export class DshSkillsService {
     return this.store.note(skills);
   }
 
+  /** Notes where a session runs, for a list asked for before its dsh has answered. */
+  locate(paseoSessionId: string, directory: string | undefined): void {
+    if (directory) this.directories.set(paseoSessionId, directory);
+  }
+
+  /**
+   * Keeps what a session's dsh resolved, for the list shown while its process
+   * is closed. What it listed is kept for the list shown with no session.
+   */
+  remember(
+    paseoSessionId: string | undefined,
+    directory: string | undefined,
+    state: { skills: readonly DshSkillInfo[]; injected: boolean; supported: boolean },
+  ): void {
+    // A skill the list had switched off reads as kept from the model only because of that.
+    const switchedOff = new Set(this.store.read().disabled);
+    const snapshot: DshSkillsSnapshot = {
+      offered: state.skills.map((skill) => ({ ...skill, modelInvocable: skill.modelInvocable || switchedOff.has(skill.name) })),
+      injected: state.injected,
+      supported: state.supported,
+    };
+    this.note(state.skills);
+    if (directory !== undefined) {
+      this.byDirectory.delete(directory);
+      this.byDirectory.set(directory, snapshot);
+      if (this.byDirectory.size > REMEMBERED_DIRECTORIES) this.byDirectory.delete(this.byDirectory.keys().next().value!);
+    }
+    if (paseoSessionId !== undefined) {
+      this.snapshots.delete(paseoSessionId);
+      this.snapshots.set(paseoSessionId, snapshot);
+      if (this.snapshots.size > REMEMBERED_SESSIONS) this.snapshots.delete(this.snapshots.keys().next().value!);
+    }
+  }
+
   /** The connector registers each Paseo session it hosts; returns its remover. */
   host(paseoSessionId: string, session: DshSkillsSession): () => void {
     this.sessions.set(paseoSessionId, session);
@@ -258,14 +324,26 @@ export class DshSkillsService {
   }
 
   /**
-   * A session's skills, or with no session open the ones sessions have
-   * reported. A session the daemon no longer hosts reads like the latter: the
-   * list is the same everywhere, only dsh's own resolution is missing.
+   * A session's skills. One whose process is closed shows what its dsh
+   * resolved when it was last open, or what a session in its directory did;
+   * with neither, and for the settings screen, what sessions have reported.
    */
   async list(sessionId?: string): Promise<DshSkillsListResult> {
     const session = sessionId === undefined ? undefined : this.sessions.get(sessionId);
-    if (!session) return { skills: knownSkillViews(this.store.read()), injected: null, supported: true, live: false };
-    return { ...(await session.list()), live: true };
+    if (session) {
+      try {
+        return { ...(await session.list()), live: true };
+      } catch (error) {
+        // Asked as the session's process was closing: dsh takes a moment to
+        // exit, and its bridge is gone before the connector withdraws. Once it
+        // has, what it last resolved stands in for its answer.
+        if (sessionId === undefined || this.sessions.get(sessionId) === session) throw error;
+      }
+    }
+    const snapshot = sessionId === undefined ? undefined
+      : this.snapshots.get(sessionId) ?? this.byDirectory.get(this.directories.get(sessionId) ?? "");
+    if (!snapshot) return { skills: knownSkillViews(this.store.read()), injected: null, supported: true, live: false };
+    return { ...snapshotState(this.store.read().disabled, snapshot), live: false };
   }
 
   /** Replaces the switched-off skills, then reads the list back. */

@@ -25,6 +25,40 @@ if (catalogFile && process.env.DSH_MOCK_AGENT_TEAM) {
   }));
 }
 
+// Reproduce the bridge plugin publishing a session's skills as it creates the
+// session's agent, for the connector to read with the session's open response.
+// DSH_MOCK_AGENT_SKILLS=1 stands for a dsh with a Skill tool, and =bare for one
+// without. The session starts as DSH_SKILLS_INJECT says, and the switched-off
+// list DSH_SKILLS_FILE names is applied.
+const skillsCatalogFile = process.env.DSH_SKILLS_CATALOG_FILE;
+const MOCK_SKILLS = [
+  { name: "lark-doc", description: "Docs.", source: "user-agents", path: "/home/u/.agents/skills/lark-doc/SKILL.md" },
+  { name: "lark-mail", description: "Mail.", source: "user-agents", path: "/home/u/.agents/skills/lark-mail/SKILL.md" },
+];
+function publishSkills(sessionId) {
+  const mode = process.env.DSH_MOCK_AGENT_SKILLS;
+  if (!skillsCatalogFile || !mode || !sessionId) return;
+  let disabled = [];
+  try {
+    const list = JSON.parse(fs.readFileSync(process.env.DSH_SKILLS_FILE, "utf8"));
+    if (list && Array.isArray(list.disabled)) disabled = list.disabled;
+  } catch {
+    // No list yet: nothing is switched off.
+  }
+  const skills = mode === "bare" ? [] : MOCK_SKILLS.map((skill) => ({
+    ...skill,
+    modelInvocable: !disabled.includes(skill.name),
+    userInvocable: !disabled.includes(skill.name),
+  }));
+  const file = `${skillsCatalogFile}.tmp`;
+  fs.writeFileSync(file, JSON.stringify({
+    sessions: {
+      [sessionId]: { available: mode !== "bare", injected: process.env.DSH_SKILLS_INJECT !== "false", skills },
+    },
+  }));
+  fs.renameSync(file, skillsCatalogFile);
+}
+
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 
 // Reproduce the bridge plugin's PTC mirror: one started + finished sub-call
@@ -209,6 +243,7 @@ rl.on("line", (line) => {
     case "session/new": {
       const sessionId = `mock-${nextId++}`;
       created.push(sessionId);
+      publishSkills(sessionId);
       respond({
         sessionId,
         configOptions: [
@@ -243,6 +278,7 @@ rl.on("line", (line) => {
       fail("Method not found: session/load");
       break;
     case "session/resume":
+      publishSkills(message.params?.sessionId);
       respond({
         configOptions: [
           {

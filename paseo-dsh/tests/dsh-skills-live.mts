@@ -2,8 +2,9 @@
 // session through the provider this plugin registers and checks that a skill
 // switched off in Paseo leaves the model's skills catalog and can no longer be
 // loaded, that the 注入 Skills toggle takes the Skill tool and the catalog away
-// and gives them back, and that a session saved with the toggle off reopens
-// that way. What the model was given is read from dsh's own session log: the
+// and gives them back, that a session saved with the toggle off reopens that
+// way, and that a session whose process Paseo closed still lists the skills
+// its dsh resolved. What the model was given is read from dsh's own session log: the
 // tools of each model request (dsh records the list when it first applies
 // and again whenever it changes), and each skills catalog it published. A
 // model asked what tools it has answers from its memory of earlier turns,
@@ -322,8 +323,22 @@ try {
   await setInject("off-before-close", "root-1", false);
   const beforeClose = events.length;
   await connection.send({ type: "session.close", requestId: "close-1", sessionId: "root-1" });
+  const closedAt = Date.now();
   await until("the session to close", () => events.slice(beforeClose).find((event) =>
     event.type === "session.closed" && event.sessionId === "root-1"), 60_000);
+  // With its process closed, the list is what this session's dsh last resolved,
+  // and a skill switched off meanwhile is saved for its next run. The list is
+  // asked for the moment the session is closed, while dsh is still exiting.
+  const closedList = await skills.list("root-1");
+  log("关闭后立刻读列表", { afterClosedMs: Date.now() - closedAt, live: closedList.live });
+  const other = closedList.skills.find((skill) => skill.enabled && skill.active && skill.name !== disabledName);
+  check("进程关闭后列表读得到：是这个会话上次运行时的 skills", closedList.live === false && closedList.injected === false
+    && closedList.supported === true && closedList.skills.length === before.skills.length,
+    { live: closedList.live, injected: closedList.injected, skills: closedList.skills.length });
+  const savedClosed = other ? await skills.save({ sessionId: "root-1", disabled: [disabledName, other.name] }) : undefined;
+  check("关闭期间停用另一个 skill，保存后的列表读得到", other !== undefined && savedClosed?.live === false
+    && savedClosed.skills.find((skill) => skill.name === other.name)?.enabled === false,
+    { switchedOff: other?.name, live: savedClosed?.live });
 
   await open("root-2", persistence, saved(false));
   await ready("root-2");
@@ -332,6 +347,9 @@ try {
   check("以关闭状态保存的会话重新打开后仍是关闭", reopenedToggle.value === "false"
     && reopenedList.live === true && reopenedList.injected === false, { setting: reopenedToggle.value, injected: reopenedList.injected });
   check("重新打开后停用的 skill 仍然停用", reopenedList.skills.find((skill) => skill.name === disabledName)?.enabled === false);
+  check("关闭期间停用的那个，重新打开后 dsh 也不再向模型提供", other !== undefined
+    && reopenedList.skills.find((skill) => skill.name === other.name)?.enabled === false
+    && reopenedList.skills.find((skill) => skill.name === other.name)?.active === false, { switchedOff: other?.name });
   const reopenStart = (await logRecords(dshSessionId)).requests.length;
   await prompt("root-2", "Reply with just the word HELLO. Do not call any tool.");
   const reopenLog = await logged({ requests: reopenStart + 1 });
@@ -355,6 +373,14 @@ try {
 
   const restored = await setInject("on-after-reopen", "root-2", true);
   check("重新打开后可以再打开", skillsToggle("root-2")?.value === "true" && !restored.some((event) => event.type === "request.failed"));
+  // The catalog the reopened session publishes with Skills back on leaves out both.
+  const sinceOn = await logRecords(dshSessionId);
+  await prompt("root-2", "Reply with just the word HELLO. Do not call any tool.");
+  const onAgainLog = await logged({ requests: sinceOn.requests.length + 1, catalogs: sinceOn.catalogs.length + 1 });
+  const onAgainCatalog = onAgainLog.catalogs.at(-1) ?? [];
+  check("dsh 记录：重新开启后的清单不含关闭期间停用的 skill", other !== undefined
+    && !onAgainCatalog.includes(other.name) && !onAgainCatalog.includes(disabledName),
+    { catalog: onAgainCatalog.length, catalogs: onAgainLog.catalogs.map((names) => names.length) });
   if (violations.length) throw new Error(`host violations: ${violations.join("; ")}`);
 
   // 6. A session started with the switch off never has the Skill tool or a
@@ -382,6 +408,28 @@ try {
       !hasSkillTool(freshLog.requests) && freshLog.catalogs.length === 0,
       { requests: freshLog.requests.map((tools) => tools.length), catalogs: freshLog.catalogs.length });
   }
+  if (violations.length) throw new Error(`host violations: ${violations.join("; ")}`);
+
+  // 7. As Paseo treats an idle agent: its process closes moments after the
+  //    session opened, and nothing was read from it. The Skills list asked for
+  //    then still shows what that dsh resolves, without a turn sent.
+  const idleBefore = events.length;
+  const idleOpenedAt = Date.now();
+  await open("root-4");
+  await ready("root-4");
+  const openMs = Date.now() - idleOpenedAt;
+  await connection.send({ type: "session.close", requestId: "close-4", sessionId: "root-4" });
+  await until("root-4 to close", () => events.slice(idleBefore).find((event) =>
+    event.type === "session.closed" && event.sessionId === "root-4"), 60_000);
+  const idleList = await skills.list("root-4");
+  check("打开后立刻关闭进程，列表仍读得到这个会话的 skills", idleList.live === false && idleList.injected === true && idleList.supported === true
+    && idleList.skills.length === before.skills.length
+    && idleList.skills.every((skill) => skill.enabled === (skill.name !== disabledName && skill.name !== other?.name)),
+    { openMs, live: idleList.live, injected: idleList.injected, skills: idleList.skills.length });
+  // The settings screen asks with no session: what sessions published fills it.
+  const anyList = await skills.list();
+  check("设置页不带会话的列表也有内容", anyList.live === false && anyList.injected === null
+    && anyList.skills.length >= before.skills.length, { skills: anyList.skills.length });
   if (violations.length) throw new Error(`host violations: ${violations.join("; ")}`);
 
   await connection.close();

@@ -150,6 +150,89 @@ test("a session is read through its connector while it is hosted, and from the r
   await assert.rejects(service.list("paseo-2"), /会话尚未就绪/);
 });
 
+test("a session whose process is closed shows what its dsh resolved when it was last open", async () => {
+  const service = new DshSkillsService(join(home, "closed", "skills.json"));
+  const reported = { skills: [], injected: null, supported: true, live: false };
+  // Nothing was ever opened: what sessions reported, which is nothing yet.
+  assert.deepEqual(await service.list("paseo-1"), reported);
+
+  // What the bridge published as a session opened is kept for the session and
+  // for its directory, so a session opened there since shows the same.
+  service.locate("paseo-1", "/work/one");
+  service.remember("paseo-1", "/work/one", { skills: [docs, mail], injected: true, supported: true });
+  const resolved = { skills: sessionSkillViews([], [docs, mail]), injected: true, supported: true, live: false };
+  assert.deepEqual(await service.list("paseo-1"), resolved);
+  service.locate("paseo-2", "/work/one");
+  assert.deepEqual(await service.list("paseo-2"), resolved, "another session of that directory, never opened here");
+  // A session elsewhere shows what sessions have reported, and still notes what it listed.
+  assert.deepEqual(read(service.file).known, {
+    "lark-doc": { description: "Docs.", source: "user-agents", location: "~/.agents/skills/lark-doc/SKILL.md" },
+    "lark-mail": { description: "Mail.", source: "user-agents", location: "/opt/skills/lark-mail/SKILL.md" },
+  });
+
+  // A skill switched off since is no longer active; saving reads the closed session back the same way.
+  const saved = await service.save({ sessionId: "paseo-1", disabled: ["lark-doc"] });
+  assert.deepEqual(saved.skills.map(({ name, enabled, active }) => [name, enabled, active]), [
+    ["lark-doc", false, false],
+    ["lark-mail", true, true],
+  ]);
+  assert.deepEqual([saved.injected, saved.supported, saved.live], [true, true, false]);
+
+  // A skill the list had switched off when the session ran reads as offered, so
+  // switching it back on shows it active; one dsh itself keeps from the model does not.
+  service.remember("paseo-1", "/work/one", {
+    skills: [
+      { ...docs, modelInvocable: false, userInvocable: false },
+      mail,
+      { name: "secret", description: "Kept from the model.", source: "custom", modelInvocable: false, userInvocable: true },
+    ],
+    injected: false,
+    supported: true,
+  });
+  await service.save({ disabled: [] });
+  const again = await service.list("paseo-1");
+  assert.deepEqual(again.skills.map(({ name, enabled, active }) => [name, enabled, active]), [
+    ["lark-doc", true, true],
+    ["lark-mail", true, true],
+    ["secret", true, false],
+  ]);
+  assert.deepEqual([again.injected, again.supported, again.live], [false, true, false]);
+  // A hosted session's own answer comes first.
+  const live = { skills: [], injected: true, supported: true };
+  const remove = service.host("paseo-1", { list: async () => live });
+  assert.deepEqual(await service.list("paseo-1"), { ...live, live: true });
+  remove();
+  assert.deepEqual(await service.list("paseo-1"), again);
+
+  // Asked as its process was closing: the bridge is gone before the connector
+  // withdraws, and its failure is answered from what it last resolved.
+  const closing = service.host("paseo-1", {
+    list: async () => {
+      closing();
+      throw new Error("读取 skills 超时");
+    },
+  });
+  assert.deepEqual(await service.list("paseo-1"), again, "closed while asked");
+  closing();
+});
+
+test("what is remembered gives way past its cap, oldest first", async () => {
+  const service = new DshSkillsService(join(home, "caps", "skills.json"));
+  const nothing = { skills: [], injected: true, supported: true };
+  for (let index = 0; index < 200; index++) service.remember(`paseo-${index}`, undefined, nothing);
+  assert.equal((await service.list("paseo-0")).injected, true);
+  service.remember("paseo-200", undefined, nothing);
+  assert.equal((await service.list("paseo-0")).injected, null, "the oldest session gave way");
+  assert.equal((await service.list("paseo-200")).injected, true);
+
+  for (let index = 0; index < 50; index++) service.remember(undefined, `/work/${index}`, nothing);
+  service.locate("paseo-dir", "/work/0");
+  assert.equal((await service.list("paseo-dir")).injected, true);
+  service.remember(undefined, "/work/50", nothing);
+  assert.equal((await service.list("paseo-dir")).injected, null, "the oldest directory gave way");
+  assert.equal((await service.list("paseo-200")).injected, true, "directories do not crowd out sessions");
+});
+
 test("a list file that is absent, unreadable or malformed reads as nothing switched off", () => {
   const absent = join(home, "absent", "skills.json");
   assert.deepEqual(new DshSkillsStore(absent).read(), { version: 1, disabled: [], known: {} });

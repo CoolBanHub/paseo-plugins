@@ -78,14 +78,16 @@ test.after(() => rmSync(home, { recursive: true, force: true }));
 
 /**
  * Play the in-dsh bridge: pick the first pending request `match` accepts,
- * settle it with `response` and return what the connector asked for.
+ * settle it with `response` and return what the connector asked for. It waits
+ * `timeoutMs` for one to turn up.
  */
 async function answerBridge(
   match: (request: Record<string, unknown>) => boolean,
   response: unknown,
+  timeoutMs = 5_000,
 ): Promise<Record<string, unknown> | undefined> {
   const root = join(home, "plugin-data", "dsh");
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     let dirs: string[] = [];
     try {
@@ -120,6 +122,46 @@ async function answerBridge(
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   return undefined;
+}
+
+/**
+ * The bridge request files waiting in the plugin's data directory, oldest name
+ * first; with a kind, only those of it.
+ */
+function pendingBridgeRequests(kind?: string): string[] {
+  const root = join(home, "plugin-data", "dsh");
+  const pending: string[] = [];
+  let dirs: string[] = [];
+  try {
+    dirs = readdirSync(root).filter((file) => file.startsWith("bridge-requests-"));
+  } catch {
+    // No connector has created its directories yet.
+  }
+  for (const dir of dirs) {
+    let files: string[] = [];
+    try {
+      files = readdirSync(join(root, dir));
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      if (!file.endsWith(".json")) continue;
+      if (kind !== undefined) {
+        try {
+          if (JSON.parse(readFileSync(join(root, dir, file), "utf8")).kind !== kind) continue;
+        } catch {
+          continue;
+        }
+      }
+      pending.push(join(dir, file));
+    }
+  }
+  return pending.sort();
+}
+
+/** The bridge requests of the Skills feature waiting for an answer: `skills-state` and `skills-inject`. */
+function pendingSkillsRequests(): string[] {
+  return [...pendingBridgeRequests("skills-state"), ...pendingBridgeRequests("skills-inject")].sort();
 }
 
 /** Play the in-dsh bridge: pick a command request and settle it. */
@@ -1000,18 +1042,19 @@ test("the 注入 Skills setting is switched inside dsh, and the Skills list read
   }
 
   // A session Paseo saved with Skills switched off opens with the bridge applying
-  // that. Paseo replays its saved switch as the session opens, and the connector
-  // asks for the same thing, so both reach the bridge before the session is ready.
+  // that. The bridge published nothing here, so the connector asks once; Paseo's
+  // replay of the saved switch finds the setting already showing it and is
+  // answered without asking again.
   const second = await connect();
   try {
+    const waiting = new Set(pendingSkillsRequests());
     const opening = open(second.connection, "agent-skills-off", selection(false, "boolean"));
-    const applied: Array<Record<string, unknown> | undefined> = [];
-    for (let index = 0; index < 2; index += 1) {
-      applied.push(await answerBridge((request) => isState(request) && request.inject === false, state(false)));
-    }
+    const applied = await answerBridge((request) => isState(request) && request.inject === false, state(false));
     await opening;
     await ready(second.events);
-    assert.deepEqual(applied.map((request) => request?.inject), [false, false]);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(applied?.inject, false);
+    assert.deepEqual(pendingSkillsRequests().filter((file) => !waiting.has(file)), [], "the replayed switch asked nothing");
     assert.equal(skillsSetting(second.events)?.value, "false", "what an older client saved as a boolean is shown as the choice it is");
   } finally {
     await second.connection.close();
@@ -1041,8 +1084,144 @@ test("the 注入 Skills setting is switched inside dsh, and the Skills list read
     else await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.ok(gone, "the closed sessions are released");
-  assert.deepEqual([gone.injected, gone.live], [null, false]);
-  assert.deepEqual(gone.skills.map(({ name, enabled }) => [name, enabled]), [["lark-doc", false], ["lark-mail", true]]);
+  // With its process closed, the session shows what its dsh last answered, against the list as it is now.
+  assert.deepEqual([gone.injected, gone.live, gone.supported], [false, false, true]);
+  assert.deepEqual(gone.skills.map(({ name, enabled, active }) => [name, enabled, active]), [["lark-doc", false, false], ["lark-mail", true, true]]);
+});
+
+test("a session's skills come with what the bridge published as it opened, so the list is there once Paseo has closed its process", async (t) => {
+  process.env.DSH_MOCK_AGENT_SKILLS = "1";
+  t.after(() => { delete process.env.DSH_MOCK_AGENT_SKILLS; });
+  const skills = new DshSkillsService(join(home, "plugin-data", "dsh", "skills-published.json"));
+  const provider = createDshProvider(noLog, skills);
+  const listen = async () => {
+    const connection = await provider.connect({
+      versions: [PROVIDER_PROTOCOL_VERSION],
+      capabilities: PROVIDER_CAPABILITIES,
+      clientInfo: { name: "test", version: "1" },
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => { events.push(event); });
+    return { connection, events };
+  };
+  const open = (client: { connection: ProviderConnection }, sessionId: string, config: Record<string, unknown> = {}) =>
+    client.connection.send({
+      type: "session.open",
+      requestId: `open-${sessionId}`,
+      sessionId,
+      history: "skip",
+      config: { cwd: "/tmp", env: {}, mcpServers: {}, settings: {}, providerOptions: {}, persist: false, mode: "standard", ...config },
+    });
+  type ConfigEvent = Extract<ProviderEvent, { type: "session.config" }>;
+  const setting = (events: ProviderEvent[]) => {
+    const entry = events.filter((event): event is ConfigEvent => event.type === "session.config").at(-1)
+      ?.config.settings?.find((item) => item.id === "paseo_dsh_skills_inject");
+    return entry?.type === "select" ? entry : undefined;
+  };
+  const ready = (events: ProviderEvent[]) => until(() => events.find((event) => event.type === "session.ready"), "session.ready");
+  const isState = (request: Record<string, unknown>) => request.kind === "skills-state";
+  /** The bridge request files that appeared since `waiting` was taken. */
+  const askedSince = (waiting: Set<string>) => pendingSkillsRequests().filter((file) => !waiting.has(file));
+  const shape = ({ name, enabled, active }: { name: string; enabled: boolean; active: boolean }) => [name, enabled, active];
+  const info = (name: string, description: string, modelInvocable: boolean): DshSkillInfo => ({
+    name, description, source: "user-agents", path: `/home/u/.agents/skills/${name}/SKILL.md`, modelInvocable, userInvocable: modelInvocable,
+  });
+  const both = [info("lark-doc", "Docs.", true), info("lark-mail", "Mail.", true)];
+
+  // Paseo's catalog probe opens a session of its own, straight through the ACP
+  // connector. What it publishes fills the list shown with no session, before
+  // any dsh session was ever opened.
+  const stream = await createDshConnector(noLog, undefined, undefined, skills)();
+  const probe = new ClientSideConnection(() => ({
+    requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
+    sessionUpdate: () => {},
+  }) as never, stream as never);
+  try {
+    await probe.initialize({ protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "test", version: "1" } });
+    await probe.newSession({ cwd: "/tmp", mcpServers: [] });
+    const known = await skills.list();
+    assert.deepEqual([known.live, known.injected], [false, null]);
+    assert.deepEqual(known.skills.map(({ name, enabled }) => [name, enabled]), [["lark-doc", true], ["lark-mail", true]]);
+  } finally {
+    await stream.writable.close();
+  }
+
+  // A session opens with the setting settled: nothing is asked of the bridge,
+  // so nothing is left unanswered when Paseo closes the process a moment later.
+  const first = await listen();
+  try {
+    const waiting = new Set(pendingSkillsRequests());
+    await open(first, "agent-published");
+    await ready(first.events);
+    assert.deepEqual([setting(first.events)?.value, setting(first.events)?.options.map((option) => option.label)],
+      ["true", ["Skills 已开启", "Skills 已关闭"]]);
+    assert.deepEqual(askedSince(waiting), []);
+    // While the process lives, the list is read from it.
+    const reading = skills.list("agent-published");
+    await answerBridge(isState, { ok: true, result: { available: true, injected: true, skills: both } });
+    const live = await reading;
+    assert.deepEqual([live.live, live.injected], [true, true]);
+  } finally {
+    await first.connection.close();
+  }
+
+  // Paseo closes the process of an idle session, and dsh takes a moment to
+  // exit: from the close on, the list comes from what the bridge published,
+  // with nothing asked of the bridge that stopped answering. A skill switched
+  // off meanwhile is saved and shows.
+  const closing = new Set(pendingSkillsRequests());
+  let closed: Awaited<ReturnType<typeof skills.list>> | undefined;
+  for (const deadline = Date.now() + 5_000; closed === undefined && Date.now() < deadline;) {
+    const result = await skills.list("agent-published").catch(() => undefined);
+    if (result?.live === false) closed = result;
+    else await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.ok(closed, "the closed session is released");
+  assert.deepEqual(pendingSkillsRequests().filter((file) => !closing.has(file)), [], "nothing was asked of the closing process");
+  assert.deepEqual([closed.live, closed.injected, closed.supported], [false, true, true]);
+  assert.deepEqual(closed.skills.map(shape), [["lark-doc", true, true], ["lark-mail", true, true]]);
+  const saved = await skills.save({ sessionId: "agent-published", disabled: ["lark-doc"] });
+  assert.deepEqual([saved.live, saved.injected], [false, true]);
+  assert.deepEqual(saved.skills.map(shape), [["lark-doc", false, false], ["lark-mail", true, true]]);
+
+  // Reopened as Paseo saved it, with Skills switched off: the process starts
+  // that way, and the setting shows it with the open, again without a request.
+  const second = await listen();
+  try {
+    const waiting = new Set(pendingSkillsRequests());
+    await open(second, "agent-published", {
+      providerOptions: { paseo_dsh_skills_inject: "false" },
+      settings: { paseo_dsh_skills_inject: "false" },
+    });
+    await ready(second.events);
+    assert.equal(setting(second.events)?.value, "false");
+    assert.deepEqual(askedSince(waiting), []);
+    const reading = skills.list("agent-published");
+    await answerBridge(isState, { ok: true, result: { available: true, injected: false, skills: [info("lark-doc", "Docs.", false), both[1]!]} });
+    const reopened = await reading;
+    assert.deepEqual([reopened.live, reopened.injected], [true, false]);
+    assert.deepEqual(reopened.skills.map(shape), [["lark-doc", false, false], ["lark-mail", true, true]]);
+  } finally {
+    await second.connection.close();
+  }
+
+  // A dsh without the Skill tool publishes that: no setting is offered at all,
+  // and the list says so.
+  process.env.DSH_MOCK_AGENT_SKILLS = "bare";
+  const third = await listen();
+  try {
+    const waiting = new Set(pendingSkillsRequests());
+    await open(third, "agent-bare");
+    await ready(third.events);
+    assert.equal(setting(third.events), undefined);
+    assert.deepEqual(askedSince(waiting), []);
+    const reading = skills.list("agent-bare");
+    await answerBridge(isState, { ok: true, result: { available: false, injected: true, skills: [] } });
+    const bare = await reading;
+    assert.deepEqual([bare.live, bare.supported, bare.injected], [true, false, true]);
+  } finally {
+    await third.connection.close();
+  }
 });
 
 test("a live prompt becomes rewindable through the provider the plugin registers", async () => {
