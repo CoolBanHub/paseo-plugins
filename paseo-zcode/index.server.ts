@@ -8,13 +8,18 @@ import { readFailoverEnabled, writeFailoverEnabled } from "./server/failover-set
 import { groupFailoverPools, readFailoverAccounts } from "./server/zcode-failover";
 import { listFailoverSettingsRpc, saveFailoverSettingsRpc } from "./shared/failover-settings";
 import { listZcodeSkillsRpc, saveZcodeSkillsRpc } from "./shared/zcode-skills";
+import { loadZcodeImageRpc } from "./shared/zcode-images";
 import { ZcodeSkillsRegistry } from "./server/zcode-skills";
+import { loadZcodeImage } from "./server/zcode-images";
 
 export default function contribute(server: PluginServerContext) {
   // The sessions the Skills list reads are the provider's, so both share one registry.
   const skills = new ZcodeSkillsRegistry();
   server.registerProvider(createZcodeProvider({ failoverEnabled: () => readFailoverEnabled(), skills }));
   server.registerUsageSource(createZcodeUsageSource({ hiddenAccounts: () => readHiddenUsageAccounts() }));
+
+  // The bytes behind an image row, which carries ZCode's reference to the image.
+  server.handle(loadZcodeImageRpc, (input) => loadZcodeImage(input));
 
   // Skills: what ZCode offers, and the ones switched off in ZCode's own user config.
   server.handle(listZcodeSkillsRpc, async (input) => {

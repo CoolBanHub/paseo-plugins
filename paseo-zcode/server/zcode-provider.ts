@@ -53,6 +53,14 @@ import {
 import { ZcodeTaskIndex } from "./zcode-task-index";
 import { zcodeCatalogCacheKey } from "./zcode-catalog-key";
 import { readZcodeRevert, selectActiveBranch } from "./zcode-branch";
+import {
+  readZcodeHistoryImages,
+  readZcodeToolParts,
+  withZcodeImageSizes,
+  zcodeImageItems,
+  zcodeToolSourceFile,
+  type ZcodeToolImage,
+} from "./zcode-images";
 import { resolveZcodeSessionMcpServers, type ZcodeSessionMcpServer } from "./zcode-mcp-servers";
 import { requestSkillCatalog, type ZcodeCatalogRequest, type ZcodeSkillsRegistry } from "./zcode-skills";
 import { ZCODE_SKILLS_OPTION_KEY } from "../shared/zcode-skills";
@@ -141,6 +149,21 @@ export const subagentSyncTiming = {
    * turn before its leftover background tasks are cancelled.
    */
   stopGraceMs: 2000,
+};
+
+/**
+ * When the session store is read for the images of tool calls that have
+ * settled. The result event carries only the text beside an image, and ZCode
+ * files the parts of a whole step, with their attachments, once the step's
+ * last call has settled — after the slowest of its calls. So the store is
+ * asked again as calls settle, and again while calls are still waiting.
+ * Exposed for tests.
+ */
+export const toolImageTiming = {
+  /** Delay of each read after the one before it; the last is repeated while calls are still waiting. */
+  readDelays: [0, 200, 500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000],
+  /** How far before the oldest waiting call's result a read reaches back; ZCode writes a part with its attachments moments after the last result of its step. */
+  writtenBeforeMs: 5_000,
 };
 
 // Labels and descriptions mirror the ZCode desktop app's zh-CN strings
@@ -477,6 +500,17 @@ export interface ZcodeProviderOptions {
   skills?: ZcodeSkillsRegistry;
 }
 
+/** A settled tool call whose images are waited for in the session store. */
+interface PendingToolImages {
+  name: string;
+  input: Record<string, unknown> | undefined;
+  turnId: string;
+  /** When the call's result came in; ZCode writes its attachments no earlier. */
+  settledAt: number;
+  /** The call's turn has ended, so the store holds all it ever will: the read at hand is its last. */
+  ended?: boolean;
+}
+
 interface SessionState {
   /** Session ID assigned by Paseo; all ProviderEvents must use this. */
   paseoSessionId: string;
@@ -575,6 +609,11 @@ interface SessionState {
   backgroundStopTimer?: ReturnType<typeof setTimeout>;
   backgroundReconcileRunning?: boolean;
   backgroundReconcileQueued?: boolean;
+  /** Tool calls that have settled and may have returned an image, waiting for ZCode to file their parts; and the reads that look for them. */
+  toolImageCalls?: Map<string, PendingToolImages>;
+  toolImageTimer?: ReturnType<typeof setTimeout>;
+  toolImageReads?: number;
+  toolImageReading?: boolean;
 }
 
 /** The `/rewind` argument that names each Paseo revert scope. */
@@ -1363,11 +1402,27 @@ function historyMessageId(message: unknown): string | undefined {
   return typeof info?.messageId === "string" && info.messageId ? info.messageId : undefined;
 }
 
+/** File types ZCode shows the model as an image instead of text. */
+const IMAGE_FILE = /\.(png|jpe?g|gif|webp|avif|bmp|svg|heic|heif|tiff?)$/i;
+
+/**
+ * Whether a finished tool call may have returned an image: ZCode's text
+ * beside one says so, or the call read an image file. Only such a call has
+ * its part looked up in the session store, where ZCode records its images.
+ */
+export function toolResultMayCarryImages(name: string, input: Record<string, unknown> | undefined, output: string): boolean {
+  if (/\[Attached image\//i.test(output)) return true;
+  const file = input?.file_path ?? input?.filePath ?? input?.path;
+  return name === "Read" && typeof file === "string" && IMAGE_FILE.test(file);
+}
+
 /** Convert the native ZCode snapshot returned by session/read into Paseo timeline rows. */
 export function zcodeHistoryTimelineItems(
   messages: unknown,
   sessionId: string,
   childSessionIds?: Map<string, string>,
+  /** The images each tool call returned, by call id, read from ZCode's session store; the snapshot leaves them out. */
+  toolImages?: ReadonlyMap<string, readonly ZcodeToolImage[]>,
 ): ProviderTimelineItem[] {
   if (!Array.isArray(messages)) return [];
   const items: ProviderTimelineItem[] = [];
@@ -1514,6 +1569,10 @@ export function zcodeHistoryTimelineItems(
         items.push(status === "failed"
           ? { type: "tool_call", id: callId, callId, name, status, error: String(snapshot.error ?? output ?? `${name} failed`), detail }
           : { type: "tool_call", id: callId, callId, name, status, error: null, detail });
+        // Images belong to a finished call, and each follows the call's row.
+        if (status === "completed") {
+          items.push(...zcodeImageItems(callId, name, toolImages?.get(callId) ?? [], zcodeToolSourceFile(input)));
+        }
       }
     }
     flushText();
@@ -2776,6 +2835,15 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
                       detail,
                     },
               });
+              // The images the call returned follow its row, once ZCode has filed them.
+              if (success && toolResultMayCarryImages(tool.name, input, outputText)) {
+                (state.toolImageCalls ??= new Map()).set(toolCallId, { name: tool.name, input, turnId: turn.turnId, settledAt: Date.now() });
+              }
+              // ZCode files the parts of a step, with their attachments, once its last call has settled: whichever call settles brings a look.
+              if (state.toolImageCalls?.size) {
+                state.toolImageReads = 0;
+                scheduleToolImages(state);
+              }
               if (tool.name === "TodoWrite") {
                 void refreshSession(state).catch((error) => log("todo refresh failed", String(error)));
               }
@@ -3566,7 +3634,8 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
           })) as unknown as CreateOrResumeResult;
           // The parent may have closed while the child transcript was loading.
           if (!canAttachSubagents(parent)) return;
-          emitSubagentSnapshot(record, snapshot.messages);
+          await emitSubagentSnapshot(parent, record, snapshot.messages);
+          if (!canAttachSubagents(parent)) return;
           if (!record.terminalEmitted) {
             record.terminalEmitted = true;
             if (!ref.ended && subagentSnapshotRunning(snapshot)) {
@@ -3599,9 +3668,14 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
 
       const rowSignature = (item: ProviderTimelineItem): string => `${item.id}:${item.type}:${JSON.stringify(item).length}`;
 
-      const emitSubagentSnapshot = (record: SubagentChildRecord, messages: unknown): void => {
+      const emitSubagentSnapshot = async (parent: SessionState, record: SubagentChildRecord, messages: unknown): Promise<void> => {
+        // A child's snapshot leaves out the images its tools returned, as its parent's does.
+        const toolImages = await readZcodeHistoryImages(record.childSessionId, messages);
+        const rows = await withZcodeImageSizes(zcodeHistoryTimelineItems(messages, record.childSessionId, undefined, toolImages));
+        // The parent may have closed while the session store was read.
+        if (!canAttachSubagents(parent)) return;
         if (!record.emittedRows) record.emittedRows = new Set();
-        for (const item of zcodeHistoryTimelineItems(messages, record.childSessionId)) {
+        for (const item of rows) {
           const signature = rowSignature(item);
           if (record.emittedRows.has(signature)) continue;
           record.emittedRows.add(signature);
@@ -3636,7 +3710,9 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             })) as unknown as CreateOrResumeResult;
             if (record.pollGeneration !== generation) return;
             const before = record.emittedRows?.size ?? 0;
-            emitSubagentSnapshot(record, snapshot.messages);
+            await emitSubagentSnapshot(parent, record, snapshot.messages);
+            // The backfill may have been stopped while the session store was read.
+            if (record.pollGeneration !== generation) return;
             growing = (record.emittedRows?.size ?? 0) > before;
           } catch (error) {
             log("subagent backfill failed", {
@@ -3671,7 +3747,9 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
               messageLimit: 1000,
             })) as unknown as CreateOrResumeResult;
             if (record.pollGeneration !== generation) return;
-            emitSubagentSnapshot(record, snapshot.messages);
+            await emitSubagentSnapshot(parent, record, snapshot.messages);
+            // Polling may have been restarted while the session store was read.
+            if (record.pollGeneration !== generation) return;
             if (subagentSnapshotRunning(snapshot)) {
               record.pollTimer = setTimeout(() => void tick().catch(() => undefined), subagentSyncTiming.subagentPollMs);
               record.pollTimer.unref?.();
@@ -3749,6 +3827,68 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
         }, delay);
         timer.unref?.();
         timers.add(timer);
+      };
+
+      /** The delay before the next read of the session store: quick at first, then slow while a step is still running. */
+      const toolImageDelay = (reads: number): number =>
+        toolImageTiming.readDelays[Math.min(reads, toolImageTiming.readDelays.length - 1)];
+
+      /**
+       * Reads the session store again for the images of the settled tool calls
+       * still waiting, as soon as a read may be made: the one read at a time.
+       */
+      const scheduleToolImages = (state: SessionState): void => {
+        if (state.toolImageReading || !state.toolImageCalls?.size) return;
+        if (state.toolImageTimer !== undefined) clearTimeout(state.toolImageTimer);
+        const timer = setTimeout(() => {
+          state.toolImageTimer = undefined;
+          void readToolImages(state);
+        }, toolImageDelay(state.toolImageReads ?? 0));
+        timer.unref?.();
+        state.toolImageTimer = timer;
+      };
+
+      /**
+       * Show the images the settled tool calls returned, each after its call's
+       * own row. The result event carries only the text beside an image, so
+       * the calls' parts are looked up in the session store, where ZCode
+       * records its attachments — and looked at again while nothing is there
+       * yet: ZCode files the parts of a whole step, with their attachments,
+       * once its last call has settled, which is after the slowest of them.
+       */
+      const readToolImages = async (state: SessionState): Promise<void> => {
+        const calls = state.toolImageCalls;
+        if (state.closed || !calls?.size) return;
+        state.toolImageReads = (state.toolImageReads ?? 0) + 1;
+        state.toolImageReading = true;
+        try {
+          for (const call of calls.values()) {
+            if (!call.ended && !state.turns.has(call.turnId)) call.ended = true;
+          }
+          // A part is written with its attachments no earlier than its call's result.
+          const updatedSince = Math.min(...[...calls.values()].map((call) => call.settledAt)) - toolImageTiming.writtenBeforeMs;
+          const parts = await readZcodeToolParts(state.zcodeSessionId, { updatedSince });
+          if (state.closed) return;
+          const rows: ProviderTimelineItem[] = [];
+          for (const [callId, call] of calls) {
+            const images = parts?.get(callId)?.images;
+            if (images?.length) {
+              calls.delete(callId);
+              rows.push(...zcodeImageItems(callId, call.name, images, zcodeToolSourceFile(call.input)));
+            } else if (call.ended) {
+              calls.delete(callId);
+            }
+          }
+          if (!rows.length) return;
+          const sized = await withZcodeImageSizes(rows);
+          if (state.closed) return;
+          for (const item of sized) emit({ type: "timeline.item", sessionId: state.paseoSessionId, item });
+        } catch (error) {
+          log("tool images unavailable", String(error));
+        } finally {
+          state.toolImageReading = false;
+          scheduleToolImages(state);
+        }
       };
 
       const closeSubagents = (parent: SessionState): void => {
@@ -4225,6 +4365,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             state.catalog = catalog;
             let historyMessages = result.messages;
             let childSessionIds: Map<string, string> | undefined;
+            let toolImages: ReadonlyMap<string, readonly ZcodeToolImage[]> | undefined;
             if (resuming && input.history === "replay") {
               try {
                 const snapshot = await client.requestOk("session/read", {
@@ -4239,6 +4380,16 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
                 });
               }
               historyMessages = await activeBranchHistory(zcodeSessionId, historyMessages ?? []);
+              // The snapshot leaves out the images tools returned; they are
+              // read from the session store, as the branch record just was.
+              try {
+                toolImages = await readZcodeHistoryImages(zcodeSessionId, historyMessages);
+              } catch (error) {
+                log("history images unavailable; replaying without them", {
+                  sessionId: zcodeSessionId,
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              }
               if (subsessionsNegotiated()) {
                 // Map Agent tool calls to their child sessions so replayed
                 // cards link to the subsessions attached below.
@@ -4292,7 +4443,10 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
               // append it again (the projection drops notification ids), so
               // rebuilding them here would multiply the rows. The session
               // totals below still seed the context meter once after open.
-              for (const item of zcodeHistoryTimelineItems(historyMessages, input.sessionId, childSessionIds)) {
+              const historyRows = await withZcodeImageSizes(
+                zcodeHistoryTimelineItems(historyMessages, input.sessionId, childSessionIds, toolImages),
+              );
+              for (const item of historyRows) {
                 emit({ type: "timeline.item", sessionId: input.sessionId, item });
               }
               // A rewind that also restored files reported that before Paseo

@@ -4,10 +4,10 @@
 
 Registers the local ZCode (GLM) coding agent as a native Paseo provider. ZCode
 sessions appear in Paseo alongside Claude Code and Codex: you can start
-sessions, send prompts, watch the timeline (reasoning, tool calls, replies),
-interrupt turns, rewind to a sent message to withdraw and re-edit it, switch
-models, modes and thinking levels, and answer permission prompts without
-leaving Paseo.
+sessions, send prompts, watch the timeline (reasoning, tool calls, the images
+they return, replies), interrupt turns, rewind to a sent message to withdraw
+and re-edit it, switch models, modes and thinking levels, and answer
+permission prompts without leaving Paseo.
 
 ## Coding plan quota
 
@@ -327,6 +327,41 @@ local ZCode sessions are listed in Paseo's session picker.
 - Image prompts are supported through ZCode's native image attachments on
   `session/send`; they do not depend on MCP. Paseo passes image MIME type and
   base64 data through the official ZCode app-server protocol.
+- Images a tool returns (a `Read` of a picture, an MCP tool's screenshot) are
+  shown in the timeline as image rows of this plugin's own (`zcode-image`),
+  one per image, after the rows of the calls that returned them — live and on
+  history replay alike, in a subagent's transcript too. A row carries only a
+  reference: the `zcode-artifact://` URI ZCode keeps the image under, the
+  absolute path of the file the tool read where it is known, and the image's
+  pixel size. The bytes stay off the timeline; the row asks the daemon for
+  them over the plugin's `zcode.image.load` RPC and shows them as a data URL.
+  None of this reaches the plugin over the protocol: a tool result carries
+  only the text beside an image (`[Attached image/png: Read image]`), and the
+  snapshots `session/read` and `session/messages` return leave a tool part's
+  attachments out. So both are read from ZCode's own store, the way a rewound
+  session's branch record is: the reference from the tool call's part in
+  `~/.zcode/cli/db/db.sqlite` (read-only through `node:sqlite`), the bytes
+  from `~/.zcode/cli/artifacts/<session>/`, falling back to the original
+  file. A file is served only when its bytes are a PNG, JPEG, GIF or WebP of
+  at most 32 MiB, so a reference is no way to read another file off the
+  daemon's disk; a relative path is not looked up at all. A row whose image
+  is gone from both places says so in its place, as does one ZCode still
+  keeps in a format or at a size this side does not show. At most 20 images
+  of one call are shown, and none for a call that failed or is still running.
+  An image keeps its proportions in a frame never wider than 720 px nor
+  taller than 540 px, and a small image is shown at its own size. ZCode files the
+  parts of a step, with their attachments, once the step's last call has
+  settled — a `Read` beside a slow shell command is only filed when that
+  command ends — so live the store is read as each call settles and then
+  again with growing delays while the call's turn runs; a store that cannot
+  be read counts as not written yet. On a replay each image follows its own
+  tool row; live, the step's `Token 用量` row (reported as the model request
+  commits, before its tools are done) comes before the images. Once Paseo
+  folds the finished turn into its one-line tool summary they fold away with
+  the tool rows, and come back when the summary is expanded. The text ZCode
+  writes beside an image stays on the tool's own row. This depends on ZCode
+  4.2.0's store layout; a ZCode update that changes it leaves the images out
+  until the plugin follows.
 - Archiving and restoring from Paseo update the ZCode desktop task index using
   the installed app's own repository. Archived and deleted ZCode tasks are
   hidden from the import picker. This uses an internal desktop component;
@@ -366,8 +401,10 @@ local ZCode sessions are listed in Paseo's session picker.
   change. Plan rate limits apply as usual.
 - When Paseo reopens a persisted session with `history: replay`, the provider
   reads up to the latest 1,000 messages from the native ZCode snapshot and
-  replays visible user, reasoning, assistant and tool rows before marking the
-  session ready. Hidden runtime context remains hidden, and only the active
+  replays visible user, reasoning, assistant and tool rows, each tool row
+  followed by the images its call returned, before marking the session ready
+  (a store that cannot be read is replayed without its images). Hidden
+  runtime context remains hidden, and only the active
   conversation branch is replayed (see rewinding below). A `history: skip` open
   still reconnects without rebuilding the old timeline.
 - The plugin runs unsandboxed as the Paseo daemon user and launches the ZCode

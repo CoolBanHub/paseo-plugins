@@ -16,7 +16,8 @@ const protocol = require("../server/zcode-protocol.ts");
 const accounts = require("../server/zcode-account.ts");
 const branch = require("../server/zcode-branch.ts");
 const taskIndex = require("../server/zcode-task-index.ts");
-const { createZcodeProvider, prepareZcodePrompt, rewindOutcome, subagentSyncTiming, zcodeHistoryTimelineItems } = require("../server/zcode-provider.ts");
+const images = require("../server/zcode-images.ts");
+const { createZcodeProvider, prepareZcodePrompt, rewindOutcome, subagentSyncTiming, toolImageTiming, zcodeHistoryTimelineItems } = require("../server/zcode-provider.ts");
 const { ZcodeSkillsRegistry } = require("../server/zcode-skills.ts");
 const { PROVIDER_PROTOCOL_VERSION } = require("@getpaseo/plugin/server/provider");
 
@@ -82,6 +83,24 @@ async function fixture(t, options = {}) {
   // The active-branch record lives in the developer's real ZCode store; tests
   // never read it and say what it holds instead.
   t.mock.method(branch, "readZcodeRevert", async () => options.sessionRevert);
+  // The images of tool calls live in the same store and in the artifact
+  // directory beside it; tests never read either and say what they hold. A
+  // function stands in for a store that changes between reads.
+  const toolPartReads = [];
+  const historyImageReads = [];
+  const sizedRows = [];
+  t.mock.method(images, "readZcodeToolParts", async (sessionId, read) => {
+    toolPartReads.push({ sessionId, updatedSince: read?.updatedSince, createdSince: read?.createdSince });
+    return typeof options.toolParts === "function" ? options.toolParts(toolPartReads.length, read) : options.toolParts;
+  });
+  t.mock.method(images, "readZcodeHistoryImages", async (sessionId, messages) => {
+    historyImageReads.push({ sessionId, messages: structuredClone(messages) });
+    return typeof options.historyImages === "function" ? options.historyImages(historyImageReads.length) : options.historyImages;
+  });
+  t.mock.method(images, "withZcodeImageSizes", async (items) => {
+    sizedRows.push(items);
+    return options.sizeImages ? options.sizeImages(items) : items;
+  });
   const archived = new Set();
   const archiveCalls = [];
   let archiveError;
@@ -334,6 +353,7 @@ async function fixture(t, options = {}) {
   });
   return {
     events, open, close, configure, prompt, command, revert, connection, archiveCalls, skills,
+    toolPartReads, historyImageReads, sizedRows,
     session: (sessionId, patch) => {
       let state = states.get(sessionId);
       if (!state) { state = {}; states.set(sessionId, state); }
@@ -3740,4 +3760,365 @@ test("a replayed session shows the resume as a notice, not as a prompt of the us
   assert.equal(resume.id, "msg_resume");
   assert.match(resume.message, /切换/);
   assert.equal(prompt.type, "user_message");
+});
+
+/** What the session store holds for one tool call: an image per artifact URI. */
+const storedImages = (callId, ...uris) => new Map([[
+  callId,
+  { callId, images: uris.map((uri, index) => ({ uri, mime: index === 0 ? "image/png" : "image/jpeg" })) },
+]]);
+/** What a replay reads from the store for one tool call: its images alone. */
+const historyImagesOf = (callId, ...uris) => new Map([[callId, uris.map((uri) => ({ uri, mime: "image/png" }))]]);
+/** The rows a session's timeline holds, as `type:id`. */
+const rowIds = (f, sessionId = "paseo-session") => f.events
+  .filter((event) => event.type === "timeline.item" && event.sessionId === sessionId)
+  .map((event) => `${event.item.type}:${event.item.id}`);
+
+/** The result of a tool call, as ZCode reports it on the wire: text where each image sits. */
+function toolResult(f, sessionId, callId, toolName, input, content, success = true) {
+  f.sessionEvent({
+    type: "tool.updated", sessionId, turnId: `turn-${callId}`,
+    payload: { kind: "result", toolCallId: callId, toolName, input, result: { success, content } },
+  });
+}
+
+test("the images a finished tool call returned follow its row, once ZCode has filed them", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // ZCode files the call's part when its step ends: the first read finds nothing.
+  const f = await fixture(t, { toolParts: (read) => (read === 1 ? new Map() : storedImages("call-read", "zcode-artifact://sess_a/art-1", "zcode-artifact://sess_a/art-2")) });
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+
+  toolResult(f, sessionId, "call-read", "Read", { file_path: "/tmp/wide.png" }, "[Attached image/png: Read image]");
+  const settledAt = Date.now();
+  // The call's own row comes at once; its images wait for the store.
+  assert.deepEqual(rowIds(f), ["tool_call:call-read"]);
+  t.mock.timers.tick(0); await flush();
+  assert.deepEqual(rowIds(f), ["tool_call:call-read"]);
+
+  t.mock.timers.tick(toolImageTiming.readDelays[1]); await flush();
+  const rows = f.events.filter((event) => event.type === "timeline.item").map((event) => event.item);
+  assert.deepEqual(rows.map((item) => `${item.type}:${item.id}`), ["tool_call:call-read", "plugin:call-read:image:0", "plugin:call-read:image:1"]);
+  assert.deepEqual(rows.slice(1), [
+    {
+      type: "plugin", id: "call-read:image:0", pluginId: "zcode", kind: "zcode-image", version: 1,
+      data: { callId: "call-read", tool: "Read", image: { uri: "zcode-artifact://sess_a/art-1", path: "/tmp/wide.png" } },
+    },
+    {
+      type: "plugin", id: "call-read:image:1", pluginId: "zcode", kind: "zcode-image", version: 1,
+      data: { callId: "call-read", tool: "Read", image: { uri: "zcode-artifact://sess_a/art-2", path: "/tmp/wide.png" } },
+    },
+  ]);
+  // The reads are of the session's own store rows, among those written since the call settled.
+  assert.deepEqual(f.toolPartReads.map((read) => read.sessionId), [sessionId, sessionId]);
+  for (const { updatedSince } of f.toolPartReads) {
+    assert.ok(updatedSince <= settledAt - toolImageTiming.writtenBeforeMs && updatedSince > settledAt - toolImageTiming.writtenBeforeMs - 60_000, String(updatedSince));
+  }
+  // Found once, the images are not looked for again, nor shown twice.
+  t.mock.timers.tick(60_000); await flush();
+  assert.equal(f.toolPartReads.length, 2);
+  assert.equal(rowIds(f).length, 3);
+});
+
+test("only a call that may have returned an image is looked up in the store", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const image = { uri: "zcode-artifact://sess_a/art-1", mime: "image/png" };
+  // What the store holds under the id of every call, to tell a call that was looked up from one that was not.
+  const f = await fixture(t, { toolParts: new Map([
+    "call-quiet", "call-shot", "call-shell", "call-text", "call-code", "call-failed",
+  ].map((callId) => [callId, { callId, images: [image] }])) });
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  const notice = "[Attached image/png: Read image]";
+
+  // A Read whose text does not say so still read an image file, whatever the case of its extension.
+  toolResult(f, sessionId, "call-quiet", "Read", { file_path: "/tmp/photo.JPG" }, "");
+  // Another tool's result carries an image too, and says so in its text.
+  toolResult(f, sessionId, "call-shot", "mcp__browser__screenshot", { selector: "main" }, `taken\n${notice}`);
+  toolResult(f, sessionId, "call-shell", "Bash", { command: "cat a.png" }, notice);
+  // Nothing to look for: a file read as text, an image only mentioned in a name, and a call that failed.
+  toolResult(f, sessionId, "call-text", "Read", { file_path: "/tmp/notes.md" }, "# notes");
+  toolResult(f, sessionId, "call-code", "Read", { file_path: "/tmp/image.png.ts" }, "export {}");
+  toolResult(f, sessionId, "call-failed", "Read", { file_path: "/tmp/gone.png" }, notice, false);
+  t.mock.timers.tick(0); await flush();
+  // The calls of one step are looked for together, once.
+  assert.deepEqual(f.toolPartReads.map((read) => read.sessionId), [sessionId]);
+  assert.deepEqual(
+    rowIds(f).filter((id) => id.startsWith("plugin:")),
+    ["plugin:call-quiet:image:0", "plugin:call-shot:image:0", "plugin:call-shell:image:0"],
+  );
+});
+
+test("a store that has nothing for a call yet is asked again, more slowly, until its turn has ended", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t, { toolParts: new Map() });
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  toolResult(f, sessionId, "call-late", "Read", { file_path: "/tmp/a.png" }, "[Attached image/png: Read image]");
+
+  // The first read is immediate, and each later one follows the delay before it: nothing is read again before then.
+  t.mock.timers.tick(0); await flush();
+  let reads = 1;
+  for (let i = 0; i < 10; i += 1) {
+    t.mock.timers.tick(1); await flush();
+  }
+  assert.equal(f.toolPartReads.length, reads, "the store is not read in a busy loop");
+  for (const delay of toolImageTiming.readDelays.slice(1)) {
+    t.mock.timers.tick(delay); await flush();
+    assert.equal(f.toolPartReads.length, reads += 1, `after ${delay} ms`);
+  }
+  // The last delay is repeated while the turn runs.
+  t.mock.timers.tick(30_000); await flush();
+  assert.equal(f.toolPartReads.length, reads += 1);
+  // Once the turn has ended the store gets one last look, and no more.
+  f.sessionEvent({ type: "turn.completed", sessionId, turnId: "turn-call-late", payload: { resultType: "success" } });
+  t.mock.timers.tick(30_000); await flush();
+  assert.equal(f.toolPartReads.length, reads += 1);
+  t.mock.timers.tick(600_000); await flush();
+  assert.equal(f.toolPartReads.length, reads, "the store is not watched");
+  assert.deepEqual(rowIds(f), ["tool_call:call-late"]);
+});
+
+test("a store that cannot be read yet is asked again like one with nothing yet", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // A store that is locked, or not open yet, is no answer that there are no images.
+  const f = await fixture(t, { toolParts: (read) => (read === 1 ? undefined : storedImages("call-read", "zcode-artifact://sess_a/art-1")) });
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  toolResult(f, sessionId, "call-read", "Read", { file_path: "/tmp/a.png" }, "[Attached image/png: Read image]");
+
+  t.mock.timers.tick(0); await flush();
+  assert.deepEqual(rowIds(f), ["tool_call:call-read"]);
+  t.mock.timers.tick(toolImageTiming.readDelays[1]); await flush();
+  assert.deepEqual(rowIds(f), ["tool_call:call-read", "plugin:call-read:image:0"]);
+});
+
+test("images ZCode files while the reads have slowed down are shown once the store has them", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // The parts are filed 10 s after the Read's result, by which time the reads come every few seconds.
+  const f = await fixture(t, { toolParts: (read) => (read <= 6 ? new Map() : storedImages("call-read", "zcode-artifact://sess_a/art-1")) });
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  toolResult(f, sessionId, "call-read", "Read", { file_path: "/tmp/a.png" }, "[Attached image/png: Read image]");
+  toolResult(f, sessionId, "call-slow", "Bash", { command: "sleep 12" }, "(Bash completed with no output)");
+
+  for (const delay of toolImageTiming.readDelays.slice(0, 6)) {
+    t.mock.timers.tick(delay); await flush();
+  }
+  assert.deepEqual(rowIds(f), ["tool_call:call-read", "tool_call:call-slow"]);
+  t.mock.timers.tick(toolImageTiming.readDelays[6]); await flush();
+  assert.deepEqual(rowIds(f), ["tool_call:call-read", "tool_call:call-slow", "plugin:call-read:image:0"]);
+});
+
+test("the last call of a step settling is when the store is looked at again, as far back as its first", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let filed = false;
+  const settledAt = new Map();
+  // ZCode files the parts of a step, with their attachments, once its last call has settled: a look only sees a call's part if it reaches back to that call's result.
+  const f = await fixture(t, { toolParts: (read, { updatedSince }) => new Map(
+    [...settledAt].filter(([, at]) => filed && updatedSince <= at - toolImageTiming.writtenBeforeMs)
+      .map(([callId]) => [callId, { callId, images: [{ uri: `zcode-artifact://sess_a/${callId}`, mime: "image/png" }] }]),
+  ) });
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  const read = (callId, file) => {
+    toolResult(f, sessionId, callId, "Read", { file_path: file }, "[Attached image/png: Read image]");
+    settledAt.set(callId, Date.now());
+  };
+
+  // While the step's slow call runs, the reads for the first Read have slowed down, and seen nothing.
+  read("call-first", "/tmp/a.png");
+  for (const delay of toolImageTiming.readDelays) {
+    t.mock.timers.tick(delay); await flush();
+  }
+  const slowReads = f.toolPartReads.length;
+  // A second Read of the same step settles, and is looked for at once.
+  read("call-second", "/tmp/b.png");
+  t.mock.timers.tick(0); await flush();
+  assert.equal(f.toolPartReads.length, slowReads + 1, "a call that settles does not wait for the next slow read");
+  assert.deepEqual(rowIds(f), ["tool_call:call-first", "tool_call:call-second"]);
+
+  // The step's last call settles; it carries no image of its own.
+  filed = true;
+  toolResult(f, sessionId, "call-slow", "Bash", { command: "sleep 12" }, "(Bash completed with no output)");
+  t.mock.timers.tick(0); await flush();
+  assert.equal(f.toolPartReads.length, slowReads + 2, "the store is read at once, not at the next slow read");
+  // The look reaches back to the first Read's result, and so shows both calls' images.
+  assert.deepEqual(rowIds(f), [
+    "tool_call:call-first", "tool_call:call-second", "tool_call:call-slow",
+    "plugin:call-first:image:0", "plugin:call-second:image:0",
+  ]);
+});
+
+test("closing the session cancels the reads still pending for a call's images", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t, { toolParts: new Map() });
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  toolResult(f, sessionId, "call-read", "Read", { file_path: "/tmp/a.png" }, "[Attached image/png: Read image]");
+  t.mock.timers.tick(0); await flush();
+  assert.equal(f.toolPartReads.length, 1);
+
+  await f.close();
+  t.mock.timers.tick(600_000); await flush();
+  assert.equal(f.toolPartReads.length, 1, "nothing is read for a session that is gone");
+  assert.deepEqual(rowIds(f), ["tool_call:call-read"]);
+});
+
+test("images that arrive after their session closed are not shown", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let release;
+  const f = await fixture(t, { toolParts: () => new Promise((resolve) => { release = resolve; }) });
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  toolResult(f, sessionId, "call-read", "Read", { file_path: "/tmp/a.png" }, "[Attached image/png: Read image]");
+  t.mock.timers.tick(0); await flush();
+  assert.equal(f.toolPartReads.length, 1, "the store is being read");
+
+  await f.close();
+  release(storedImages("call-read", "zcode-artifact://sess_a/art-1"));
+  await flush();
+  assert.deepEqual(rowIds(f), ["tool_call:call-read"]);
+  assert.equal(f.sizedRows.length, 0, "nothing is read off the disk for a session that is gone");
+});
+
+test("reopening a session replays the images its tool calls returned, after each call's row", async (t) => {
+  const f = await fixture(t, {
+    historyMessages: [
+      { info: { role: "user", messageId: "user-1", time: { created: 1_000 }, semantics: { transcriptVisibility: "visible" } }, parts: [{ type: "text", text: "看图" }] },
+      { info: { role: "assistant", messageId: "assistant-1", time: { created: 2_000 }, semantics: { transcriptVisibility: "visible" } }, parts: [
+        { type: "tool", partId: "tool-read", callId: "tool-read", tool: "Read", state: { status: "completed", input: { file_path: "/tmp/wide.png" }, output: "[Attached image/png: Read image]" } },
+        // A call that failed returned no image, whatever the store holds under its id.
+        { type: "tool", partId: "tool-failed", callId: "tool-failed", tool: "Read", state: { status: "error", input: { file_path: "/tmp/gone.png" }, output: "[Attached image/png: Read image]" } },
+      ] },
+    ],
+    historyImages: historyImagesOf("tool-read", "zcode-artifact://sess_history/art-1", "zcode-artifact://sess_history/art-2"),
+    // The size read off each image's file goes into its row before the row is shown.
+    sizeImages: (items) => items.map((item) => item.type === "plugin"
+      ? { ...item, data: { ...item.data, image: { ...item.data.image, width: 1600, height: 500 } } }
+      : item),
+  });
+
+  await f.open({}, { version: 1, data: { zcodeSessionId: "sess_history" } }, "replay");
+
+  const history = f.events.filter((event) => event.type === "timeline.item").map((event) => event.item);
+  assert.deepEqual(history.map((item) => `${item.type}:${item.id}`), [
+    "user_message:user-1", "tool_call:tool-read", "plugin:tool-read:image:0", "plugin:tool-read:image:1", "tool_call:tool-failed",
+  ]);
+  assert.deepEqual(history[2].data, {
+    callId: "tool-read", tool: "Read",
+    image: { uri: "zcode-artifact://sess_history/art-1", path: "/tmp/wide.png", width: 1600, height: 500 },
+  });
+  // The store is read once, for the session being reopened, and each image row's size is read before it is shown.
+  assert.deepEqual(f.historyImageReads.map((read) => read.sessionId), ["sess_history"]);
+  assert.deepEqual(f.sizedRows.at(-1).map((item) => item.id), ["user-1", "tool-read", "tool-read:image:0", "tool-read:image:1", "tool-failed"]);
+});
+
+test("a session whose store cannot be read is replayed without its images", async (t) => {
+  const f = await fixture(t, {
+    historyMessages: [{
+      info: { role: "assistant", messageId: "assistant-1", semantics: { transcriptVisibility: "visible" } },
+      parts: [{ type: "tool", partId: "tool-read", callId: "tool-read", tool: "Read", state: { status: "completed", input: { file_path: "/tmp/a.png" }, output: "[Attached image/png: Read image]" } }],
+    }],
+    historyImages: () => Promise.reject(new Error("store is locked")),
+  });
+
+  await f.open({}, { version: 1, data: { zcodeSessionId: "sess_history" } }, "replay");
+
+  assert.deepEqual(rowIds(f), ["tool_call:tool-read"]);
+  assert.equal(f.historyImageReads.length, 1);
+});
+
+test("images whose sizes were still being read as their session closed are not shown", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let release;
+  const f = await fixture(t, {
+    toolParts: storedImages("call-read", "zcode-artifact://sess_a/art-1"),
+    sizeImages: (items) => new Promise((resolve) => { release = resolve; }),
+  });
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  toolResult(f, sessionId, "call-read", "Read", { file_path: "/tmp/a.png" }, "[Attached image/png: Read image]");
+  t.mock.timers.tick(0); await flush();
+  assert.equal(f.sizedRows.length, 1, "the sizes are being read");
+
+  await f.close();
+  const [row] = f.sizedRows[0];
+  release([{ ...row, data: { ...row.data, image: { ...row.data.image, width: 1600, height: 500 } } }]);
+  await flush();
+  assert.deepEqual(rowIds(f), ["tool_call:call-read"]);
+});
+
+test("a subagent's transcript shows the images its tool calls returned", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t, {
+    historyImages: historyImagesOf("child-read", "zcode-artifact://sess_subagent_b/art-1"),
+    sizeImages: (items) => items.map((item) => item.type === "plugin"
+      ? { ...item, data: { ...item.data, image: { ...item.data.image, width: 120, height: 80 } } }
+      : item),
+  });
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+
+  f.sessionEvent({
+    type: "model.streaming", sessionId, turnId: "turn-agent-3",
+    payload: { kind: "tool_call", toolCallId: "agent-call-3", toolName: "Agent", input: { description: "读图", subagent_type: "Explore" } },
+  });
+  f.setSubagents(sessionId, {
+    childSessionIds: ["sess_subagent_b"],
+    running: [],
+    ended: {
+      total: 1,
+      items: [{ childSessionId: "sess_subagent_b", toolCallId: "agent-call-3", subagentType: "Explore", title: "读图", status: "success", summary: "看完了" }],
+    },
+  });
+  f.session("sess_subagent_b", { messages: [
+    { info: { role: "assistant", messageId: "cb-1", semantics: { transcriptVisibility: "visible" } }, parts: [
+      { type: "text", partId: "cb-1", text: "图里是" },
+      { type: "tool", partId: "child-read", callId: "child-read", tool: "Read", state: { status: "completed", input: { file_path: "/tmp/small.gif" }, output: "[Attached image/gif: Read image]" } },
+    ] },
+  ] });
+  toolResult(f, sessionId, "agent-call-3", "Agent", { description: "读图", subagent_type: "Explore" }, "看完了");
+  t.mock.timers.tick(0); await flush();
+
+  const childRows = f.events.filter((event) => event.type === "timeline.item" && event.sessionId === "sess_subagent_b").map((event) => event.item);
+  assert.deepEqual(childRows.map((item) => `${item.type}:${item.id}`), ["assistant_message:cb-1:text:0", "tool_call:child-read", "plugin:child-read:image:0"]);
+  assert.deepEqual(childRows[2].data, {
+    callId: "child-read", tool: "Read",
+    image: { uri: "zcode-artifact://sess_subagent_b/art-1", path: "/tmp/small.gif", width: 120, height: 80 },
+  });
+  // The child's own part of the store is read.
+  assert.deepEqual(f.historyImageReads.map((read) => read.sessionId), ["sess_subagent_b"]);
+});
+
+test("a subagent's transcript read as its parent closed shows nothing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let release;
+  const f = await fixture(t, { historyImages: () => new Promise((resolve) => { release = resolve; }) });
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+
+  f.sessionEvent({
+    type: "model.streaming", sessionId, turnId: "turn-agent-4",
+    payload: { kind: "tool_call", toolCallId: "agent-call-4", toolName: "Agent", input: { description: "读图", subagent_type: "Explore" } },
+  });
+  f.setSubagents(sessionId, {
+    childSessionIds: ["sess_subagent_b"],
+    running: [],
+    ended: {
+      total: 1,
+      items: [{ childSessionId: "sess_subagent_b", toolCallId: "agent-call-4", subagentType: "Explore", title: "读图", status: "success", summary: "看完了" }],
+    },
+  });
+  f.session("sess_subagent_b", { messages: [
+    { info: { role: "assistant", messageId: "cb-1", semantics: { transcriptVisibility: "visible" } }, parts: [{ type: "text", partId: "cb-1", text: "调研结论" }] },
+  ] });
+  toolResult(f, sessionId, "agent-call-4", "Agent", { description: "读图", subagent_type: "Explore" }, "看完了");
+  t.mock.timers.tick(0); await flush();
+  assert.equal(f.historyImageReads.length, 1, "the child's transcript is being read");
+
+  await f.close();
+  release(historyImagesOf("child-read", "zcode-artifact://sess_subagent_b/art-1"));
+  await flush();
+  assert.deepEqual(rowIds(f, "sess_subagent_b"), []);
 });
