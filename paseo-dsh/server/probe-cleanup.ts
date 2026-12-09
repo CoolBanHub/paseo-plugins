@@ -29,6 +29,7 @@ import * as zlib from "node:zlib";
  */
 
 const SESSION_LOG_PATTERN = /^session\..*\.jsonl(?:\.zstd)?$/;
+const ZSTD_FRAME_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const VALID_SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_PROBE_LOG_BYTES = 512 * 1024;
 const MAX_PROBE_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -92,34 +93,58 @@ function sessionLogPath(sessionDir: string): string | undefined {
   return undefined;
 }
 
+export type ZstdDecompress = (buffer: Buffer, options?: { maxOutputLength?: number }) => Buffer;
+
+/** Node's synchronous zstd decoder; undefined on Node versions without it. */
+function nodeZstdDecompress(): ZstdDecompress | undefined {
+  return (zlib as typeof zlib & { zstdDecompressSync?: ZstdDecompress }).zstdDecompressSync;
+}
+
 /**
- * dsh appends one zstd frame per durable flush, and Node's zstd APIs (both
- * `zstdDecompressSync` and `createZstdDecompress`) decode only the first
- * frame of a multi-frame file. Scan for frame magics and decode each frame
- * from its own offset — `zstdDecompressSync` ignores trailing bytes after a
- * frame, so no boundary arithmetic is needed. False-positive magics inside a
- * frame's compressed payload either fail to decode (skipped) or produce text
- * that line-level JSON validation drops.
+ * dsh appends one zstd frame per durable flush. `zstdDecompressSync` decodes
+ * every frame behind the one at the start of its input on Node 26, and on
+ * Node 22 still whenever the frame before ends on a 16 KiB output boundary,
+ * so decoding from each frame magic to the end of the buffer read frames more
+ * than once. Decode every complete frame from its own byte range and resume
+ * at its end instead. A magic that does not start a complete frame (a torn
+ * tail, or bytes that merely look like a frame) gets the rest of the buffer:
+ * that decodes to nothing, to content whose checksum was never verified, or
+ * to text that line-level JSON validation rejects.
+ *
+ * A frame's end is only trusted when no other frame starts inside it: a frame
+ * cut mid-block is completed by the bytes of the frame behind it, and without
+ * its checksum to object, its end then lies inside that next frame.
  */
-function decodeZstdFrames(data: Buffer, maxTotalOutput: number): string | undefined {
-  const decompress = (zlib as typeof zlib & {
-    zstdDecompressSync?: (buffer: Buffer, options?: { maxOutputLength?: number }) => Buffer;
-  }).zstdDecompressSync;
-  if (typeof decompress !== "function") return undefined;
+export function decodeZstdFrames(
+  data: Buffer,
+  maxTotalOutput: number,
+  decompress: ZstdDecompress | undefined = nodeZstdDecompress(),
+): string | undefined {
+  if (!decompress) return undefined;
   const parts: Buffer[] = [];
   let total = 0;
-  for (let offset = 0; offset + 4 <= data.length; offset += 1) {
-    if (data[offset] !== 0x28 || data[offset + 1] !== 0xb5 || data[offset + 2] !== 0x2f || data[offset + 3] !== 0xfd) {
-      continue;
+  let offset = 0;
+  while (offset + 4 <= data.length) {
+    const isFrameStart = data[offset] === 0x28
+      && data[offset + 1] === 0xb5
+      && data[offset + 2] === 0x2f
+      && data[offset + 3] === 0xfd;
+    if (isFrameStart) {
+      const end = zstdFrameEnd(data, offset);
+      try {
+        const out = decompress(end < 0 ? data.subarray(offset) : data.subarray(offset, end), { maxOutputLength: maxTotalOutput });
+        parts.push(out);
+        total += out.length;
+        if (total > maxTotalOutput) return undefined;
+        if (end >= 0) {
+          offset = data.subarray(offset + 1, end).includes(ZSTD_FRAME_MAGIC) ? offset + 1 : end;
+          continue;
+        }
+      } catch {
+        // Not a decodable frame; keep scanning.
+      }
     }
-    try {
-      const out = decompress(data.subarray(offset), { maxOutputLength: maxTotalOutput });
-      parts.push(out);
-      total += out.length;
-      if (total > maxTotalOutput) return undefined;
-    } catch {
-      // Not a real frame start; keep scanning.
-    }
+    offset += 1;
   }
   return parts.length ? Buffer.concat(parts).toString("utf8") : undefined;
 }
@@ -279,11 +304,14 @@ function zstdFrameEnd(data: Buffer, offset: number): number {
   for (;;) {
     if (cursor + 3 > data.length) return -1;
     const header = data[cursor] | (data[cursor + 1] << 8) | (data[cursor + 2] << 16);
-    cursor += 3 + (header >>> 3);
+    // A run-length block states the size it expands to but occupies one byte.
+    cursor += 3 + (((header >>> 1) & 3) === 1 ? 1 : header >>> 3);
     if (cursor > data.length) return -1;
     if (header & 1) break;
   }
-  return cursor + ((descriptor >>> 2) & 1 ? 4 : 0);
+  const frameEnd = cursor + ((descriptor >>> 2) & 1 ? 4 : 0);
+  // A frame cut inside its checksum is torn as well.
+  return frameEnd > data.length ? -1 : frameEnd;
 }
 
 /** Newest-`maxBytes` window over the pushed chunks; memory stays bounded by it. */

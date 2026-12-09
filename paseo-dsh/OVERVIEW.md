@@ -42,9 +42,11 @@ rows are emitted before the restored session becomes ready; injected runtime
 context remains hidden. A `history: skip` open reconnects without rebuilding
 the old timeline. Replay is limited to the latest 4,000 timeline rows and the
 newest 50,000 log events; oversized logs keep their newest window instead of
-disabling replay. dsh appends one Zstandard frame per durable flush and
-Node's zstd APIs decode only the first frame, so the reader scans for frame
-magics and decodes each frame from its own offset. `replace` surface
+disabling replay. dsh appends one Zstandard frame per durable flush, so the
+reader walks the frames by their headers and decodes each one from its own
+byte range: `zstdDecompressSync` carries on past the end of a frame on Node
+26, and on Node 22 past one that ends on a 16 KiB boundary. A frame left
+incomplete by an interrupted flush is skipped whole. `replace` surface
 operations (rewind markers, compaction checkpoints) hide the events they
 shadow, so a rewound or compacted session replays exactly its visible
 transcript. The underlying dsh session keeps its full context either way.

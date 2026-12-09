@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { zstdCompressSync } from "node:zlib";
+import { constants, zstdCompressSync } from "node:zlib";
 import type {
   ProviderConnection,
   ProviderEvent,
@@ -28,6 +28,11 @@ function writeSessionLog(home: string, sessionId: string, events: readonly DshSe
   return path;
 }
 
+/** dsh writes checksummed frames; Node only adds the checksum when asked through params. */
+function dshFrame(text: string): Buffer {
+  return zstdCompressSync(Buffer.from(text, "utf8"), { params: { [constants.ZSTD_c_checksumFlag]: 1 } });
+}
+
 const conversationEvents: DshSessionEvent[] = [
   { type: "user/message", seq: 1, data: { id: "user-id", role: "user", source: { kind: "user" }, content: [{ type: "text", text: "Hello" }] } },
   { type: "user/message", seq: 2, data: { id: "hidden-id", role: "user", source: { kind: "runtime-context", form: "snapshot" }, content: [{ type: "text", text: "Do not display this context" }] } },
@@ -45,6 +50,41 @@ test("reads bounded dsh JSONL histories from compressed and plain session logs",
   assert.deepEqual(readDshSessionEvents("history-a", { home }), readDshSessionEvents("history-b", { home }));
   assert.equal(readDshSessionEvents("../outside", { home }), undefined, "session ids cannot escape the dsh home");
   assert.equal(readDshSessionEvents("missing", { home }), undefined);
+});
+
+test("reads a session log that dsh flushed as several frames exactly once", (t) => {
+  const home = temporaryHome();
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  // One frame per durable flush: the header, then one event each.
+  const dir = join(home, "sessions", "--tmp--", "multi-frame");
+  mkdirSync(dir, { recursive: true });
+  const parts = [
+    `${JSON.stringify({ type: "session", version: 4, id: "multi-frame", cwd: "/tmp" })}\n`,
+    ...conversationEvents.map((event) => `${JSON.stringify(event)}\n`),
+  ];
+  writeFileSync(join(dir, "session.v4.jsonl.zstd"), Buffer.concat(parts.map(dshFrame)));
+
+  assert.deepEqual(readDshSessionEvents("multi-frame", { home }), conversationEvents);
+});
+
+test("reads a frame that decompresses to a whole number of 16 KiB chunks exactly once", (t) => {
+  const home = temporaryHome();
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  // Right after a frame whose decompressed size is a multiple of its 16 KiB
+  // output chunk, zstdDecompressSync keeps decoding on Node 22 as it does
+  // behind every frame on Node 26, so decoding to the end of the buffer
+  // repeated the frame that follows. Pad the header line to exactly 16 KiB.
+  const header = JSON.stringify({ type: "session", version: 4, id: "block-aligned", cwd: "/tmp" });
+  const padded = `${header}${" ".repeat(16 * 1024 - header.length - 1)}\n`;
+  const dir = join(home, "sessions", "--tmp--", "block-aligned");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "session.v4.jsonl.zstd"), Buffer.concat([
+    dshFrame(padded),
+    dshFrame(`${JSON.stringify(conversationEvents[0])}\n`),
+    dshFrame(`${JSON.stringify(conversationEvents[1])}\n`),
+  ]));
+
+  assert.deepEqual(readDshSessionEvents("block-aligned", { home }), conversationEvents.slice(0, 2));
 });
 
 test("maps visible dsh conversation, generic tools and PTC sub-calls to stable timeline rows", () => {
