@@ -3632,6 +3632,9 @@ export function createDispatcher(options: DispatcherOptions) {
         meta.outcome,
         awaitingConfirmation,
       );
+      // Feishu never delivers the bot's own messages back as events, so the
+      // answer just sent reaches the 聊天记录 column only through this nudge.
+      options.issueTracker?.syncChat?.({ chatId, topicKey: issueTopicKey, values });
     }
     if (meta) {
       await finishReceipt(cliPath, messageId, sent && meta.outcome.outcome !== "failed" && meta.outcome.outcome !== "canceled");

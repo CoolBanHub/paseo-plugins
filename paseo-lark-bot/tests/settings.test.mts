@@ -39,6 +39,8 @@ describe("chat binding schema", () => {
     assert.equal(binding.replyFormat, "markdown");
     assert.equal(binding.issueAiClassify, true);
     assert.equal(binding.issueAiStatusReview, true);
+    // Off unless asked for: the ledger keeps chat text only on request.
+    assert.equal(binding.issueSyncChat, false);
     assert.equal(binding.issueAiProvider, "");
     assert.equal(binding.issueAiModel, "");
     assert.equal(binding.issueAiLocal, false);

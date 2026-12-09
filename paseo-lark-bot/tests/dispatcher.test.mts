@@ -70,6 +70,7 @@ function baseValues(overrides: Partial<BotValues> = {}): BotValues {
         issueAcceptRequester: true,
   issueAcceptUsers: [],
   issueActions: [],
+  issueSyncChat: false,
         rewriteIgnoreStyle: false,
         rewriteInstruction: "",
       },
@@ -1861,6 +1862,7 @@ describe("p2p and delivery hygiene", () => {
         issueAcceptRequester: true,
   issueAcceptUsers: [],
   issueActions: [],
+  issueSyncChat: false,
         rewriteIgnoreStyle: false,
         rewriteInstruction: "",
       },
@@ -2665,6 +2667,58 @@ describe("reply splitting and receipts", () => {
   });
 });
 
+describe("issue chat sync", () => {
+  it("asks the ledger to refresh the topic chat once the bot's answer is out", async () => {
+    const record: IssueRecord = {
+      recordId: "rec_chat",
+      chatId: "oc_group",
+      rootMessageId: "om_root",
+      threadId: "omt_1",
+      requesterOpenId: "ou_user",
+      title: "测试问题",
+      status: "处理中",
+      baseToken: "bascnTest",
+      tableId: "tblTest",
+      lastActiveAt: 1,
+      messageCount: 1,
+      mediaSynced: [],
+      chatSyncedAt: 0,
+      updatedAt: 1,
+    };
+    const refreshed: Array<{ chatId: string; topicKey: string }> = [];
+    const order: string[] = [];
+    const tracker = {
+      observe: () => {},
+      markWorking: () => {},
+      recordForTopic: () => record,
+      updateProgress: () => {},
+      syncChat: (input: { chatId: string; topicKey: string }) => {
+        order.push("syncChat");
+        refreshed.push({ chatId: input.chatId, topicKey: input.topicKey });
+      },
+    } as unknown as IssueTracker;
+    const h = makeHarness(baseValues(), {
+      issueTracker: tracker,
+      reply: async () => {
+        order.push("reply");
+        return "om_reply_1";
+      },
+    });
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_trigger", root_id: "om_root", thread_id: "omt_1" }),
+    );
+    await flush();
+    // Feishu never delivers the bot's own messages back as events, so the
+    // ledger is not asked to refresh before the answer exists.
+    assert.deepEqual(refreshed, []);
+    h.dispatch.handleTurnEnded(turnEnded("agent-1", "已经改好了。"));
+    await flush();
+    assert.deepEqual(order, ["reply", "syncChat"]);
+    // The topic key is the thread root the answer was posted under.
+    assert.deepEqual(refreshed, [{ chatId: "oc_group", topicKey: "om_root" }]);
+  });
+});
+
 describe("issue acceptance card ordering", () => {
   it("sends the final answer before moving to 待验收 and sending the card", async () => {
     const order: string[] = [];
@@ -2681,6 +2735,7 @@ describe("issue acceptance card ordering", () => {
       lastActiveAt: 1,
       messageCount: 1,
       mediaSynced: [],
+      chatSyncedAt: 0,
       updatedAt: 1,
     };
     const tracker = {
@@ -2744,6 +2799,7 @@ describe("issue acceptance card ordering", () => {
       lastActiveAt: 1,
       messageCount: 1,
       mediaSynced: [],
+      chatSyncedAt: 0,
       updatedAt: 1,
     };
     let mainAgent: SessionAgentHandle | null = null;
@@ -2983,6 +3039,7 @@ describe("issue acceptance card ordering", () => {
       lastActiveAt: 1,
       messageCount: 1,
       mediaSynced: [],
+      chatSyncedAt: 0,
       updatedAt: 1,
     };
     let markDoneCalls = 0;
@@ -3052,6 +3109,7 @@ describe("ambient issue status review", () => {
       lastActiveAt: 1,
       messageCount: 2,
       mediaSynced: [],
+      chatSyncedAt: 0,
       updatedAt: 1,
     };
   }
@@ -3365,6 +3423,7 @@ describe("consultation promotion", () => {
       lastActiveAt: 1,
       messageCount: 1,
       mediaSynced: [],
+      chatSyncedAt: 0,
       updatedAt: 1,
     };
     const order: string[] = [];
@@ -3630,6 +3689,7 @@ describe("consultation promotion", () => {
             lastActiveAt: 1,
             messageCount: 1,
             mediaSynced: [],
+            chatSyncedAt: 0,
             updatedAt: 1,
           };
         },
@@ -3692,6 +3752,7 @@ describe("consultation promotion", () => {
         lastActiveAt: 1,
         messageCount: 1,
         mediaSynced: [],
+        chatSyncedAt: 0,
         updatedAt: 1,
       };
       const typed: string[] = [];
@@ -4164,6 +4225,7 @@ describe("completion mentions", () => {
       issueAcceptRequester: true,
   issueAcceptUsers: [],
   issueActions: [],
+  issueSyncChat: false,
       rewriteIgnoreStyle: false,
       rewriteInstruction: "",
     };
@@ -4386,6 +4448,7 @@ describe("issue action buttons", () => {
       lastActiveAt: 1,
       messageCount: 1,
       mediaSynced: [],
+      chatSyncedAt: 0,
       updatedAt: 1,
       ...overrides,
     };
@@ -4743,6 +4806,7 @@ describe("issue helper release gate", () => {
       lastActiveAt: 1,
       messageCount: 1,
       mediaSynced: [],
+      chatSyncedAt: 0,
       updatedAt: 1,
     };
     let markDoneCalls = 0;
@@ -5107,6 +5171,7 @@ describe("recalled messages", () => {
       lastActiveAt: 1,
       messageCount: 1,
       mediaSynced: [],
+      chatSyncedAt: 0,
       updatedAt: 1,
     };
     const tracker: IssueTracker = {

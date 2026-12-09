@@ -39,6 +39,7 @@ const binding: ChatBinding = {
   issueAcceptRequester: true,
   issueAcceptUsers: [],
   issueActions: [],
+  issueSyncChat: false,
   rewriteIgnoreStyle: false,
   rewriteInstruction: "",
 };

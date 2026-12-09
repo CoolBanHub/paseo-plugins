@@ -398,6 +398,14 @@ export const chatBindingSchema = z.object({
   issueRequireRelease: z.boolean().default(true),
   /** Let the model advance 待处理/处理中 → 待验收 from comments and completed turns. */
   issueAiStatusReview: z.boolean().default(true),
+  /**
+   * Mirror each tracked topic's whole chat (member messages, the bot's
+   * answers, cards) into the record's 聊天记录 column, rebuilt from Feishu
+   * whenever the topic changes. Off by default: the ledger then keeps only
+   * ledger metadata, never the chat itself. Base visibility is chat
+   * visibility.
+   */
+  issueSyncChat: z.boolean().default(false),
   /** Provider for the issue AI passes; empty follows the main binding. */
   issueAiProvider: z.string().default(""),
   /** Model for the issue AI passes; empty means that provider's default. */

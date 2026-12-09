@@ -103,6 +103,21 @@ function formatIssueActions(actions: IssueAction[]): string {
   return actions.length > 0 ? JSON.stringify(actions, null, 2) : "";
 }
 
+/** Columns the plugin creates itself on first use; no need to add them by hand. */
+const SELF_CREATED_FIELDS = ["聊天记录"];
+
+function issueMissingFieldHint(missing: string[]): string {
+  const manual = missing.filter((name) => !SELF_CREATED_FIELDS.includes(name));
+  return [
+    manual.length > 0 ? `缺少字段：${manual.join("、")}。可到 Base 里补齐，或删掉重建。` : "",
+    missing.some((name) => SELF_CREATED_FIELDS.includes(name))
+      ? "「聊天记录」列会在首次同步聊天时自动补建。"
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
 type Selection =
   | { kind: "none" }
   | { kind: "add" }
@@ -358,6 +373,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
               issueAcceptRequester: true,
               issueAcceptUsers: [],
               issueActions: [],
+              issueSyncChat: false,
             },
           ],
         };
@@ -1257,7 +1273,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                       ) : null}
                       {state?.missingFields?.length ? (
                         <Text style={{ color: colors().statusWarning, fontSize: 12 }}>
-                          缺少字段：{state.missingFields.join("、")}。可到 Base 里补齐，或删掉重建。
+                          {issueMissingFieldHint(state.missingFields)}
                         </Text>
                       ) : null}
                       <ToggleRow
@@ -1282,6 +1298,14 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                         value={chat.issueAiStatusReview}
                         onChange={(value) =>
                           patchBinding(chat.chatId, { issueAiStatusReview: value })
+                        }
+                      />
+                      <ToggleRow
+                        label="同步聊天记录"
+                        hint="把话题的聊天全文（成员发言、机器人回答、卡片）同步到记录的「聊天记录」列，方便 AI 按聊天判断任务到了哪一步。话题有新消息或状态变化时整段重建，包含开启前的历史；已有的未关闭记录在群里下一条消息时后台回填一次。聊天全文的可见范围就是 Base 的可见范围"
+                        value={chat.issueSyncChat}
+                        onChange={(value) =>
+                          patchBinding(chat.chatId, { issueSyncChat: value })
                         }
                       />
                       {chat.issueAiClassify || chat.issueAiStatusReview ? (

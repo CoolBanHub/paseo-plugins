@@ -10,6 +10,7 @@ import {
   parseLarkJson,
   readDepartmentPath,
   readTenantName,
+  readThreadMessages,
   readUserProfile,
   replyCard,
   replyMessage,
@@ -254,6 +255,76 @@ console.log(JSON.stringify({
     try {
       const members = await listChatMembers(cli, "oc_chat");
       assert.deepEqual(members, [{ openId: "ou_a", name: "甲" }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("readThreadMessages", () => {
+  it("lists a topic newest first as the bot, without reactions, and tells a cut listing apart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-bot-thread-"));
+    const cli = join(dir, "fake-lark-cli");
+    writeFileSync(
+      cli,
+      `#!${process.execPath}
+const args = process.argv.slice(2);
+const need = ["im", "+threads-messages-list", "--thread", "omt_topic", "--as", "bot", "--no-reactions", "--order", "desc", "--page-all", "--format", "json"];
+const limit = args[args.indexOf("--page-limit") + 1];
+if (!need.every((item) => args.includes(item)) || limit === undefined) {
+  console.log(JSON.stringify({ ok: false, error: { message: "unexpected argv: " + args.join(" ") } }));
+} else if (limit === "1") {
+  console.log(JSON.stringify({ ok: true, data: { has_more: true, messages: [{ message_id: "om_new" }] }, meta: { pagination: { complete: false } } }));
+} else if (limit === "20") {
+  console.log(JSON.stringify({ ok: false, error: { message: "no permission" } }));
+} else {
+  console.log(JSON.stringify({
+    ok: true,
+    data: {
+      has_more: false,
+      messages: [
+        { message_id: "", content: "no id" },
+        { message_id: "om_new", content: "已发布到生产", create_time: " 2026-12-08 17:53 ", msg_type: "post", sender: { name: "飞书助手", sender_type: "app" } },
+        { message_id: "om_old", content: "[Invalid text JSON]", create_time: "2026-12-04 19:18", msg_type: "text", deleted: true, sender: { sender_type: "user" } },
+      ],
+    },
+    meta: { pagination: { complete: true } },
+  }));
+}
+`,
+    );
+    chmodSync(cli, 0o755);
+    try {
+      const page = await readThreadMessages(cli, "omt_topic", { maxPages: 6 });
+      assert.deepEqual(page, {
+        complete: true,
+        messages: [
+          {
+            messageId: "om_new",
+            createTime: "2026-12-08 17:53",
+            text: "已发布到生产",
+            messageType: "post",
+            senderType: "app",
+            senderName: "飞书助手",
+            deleted: false,
+          },
+          {
+            messageId: "om_old",
+            createTime: "2026-12-04 19:18",
+            text: "[Invalid text JSON]",
+            messageType: "text",
+            senderType: "user",
+            senderName: null,
+            deleted: true,
+          },
+        ],
+      });
+      assert.equal((await readThreadMessages(cli, "omt_topic")).complete, false);
+      // More pages than allowed are clamped to the ceiling, which the stub fails on.
+      await assert.rejects(
+        readThreadMessages(cli, "omt_topic", { maxPages: 99 }),
+        /读取话题消息失败：no permission/u,
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

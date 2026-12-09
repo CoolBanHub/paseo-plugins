@@ -361,6 +361,84 @@ export async function readMessageDetail(cliPath: string, messageId: string): Pro
   };
 }
 
+/** One message of a topic as `im +threads-messages-list` returns it. */
+export interface ThreadMessage {
+  messageId: string;
+  /** Local time as lark-cli formats it, e.g. `2026-12-07 15:50`. */
+  createTime: string;
+  /** Pre-rendered text; media and cards come back as placeholders. */
+  text: string;
+  /** Feishu msg_type (text / post / image / interactive / …). */
+  messageType: string | null;
+  /** `user` for people, `app` for bots. */
+  senderType: string | null;
+  senderName: string | null;
+  /** Recalled by its sender; `text` is then the raw body, not readable text. */
+  deleted: boolean;
+}
+
+export interface ThreadMessagePage {
+  /** Newest first, as the listing returns them. */
+  messages: ThreadMessage[];
+  /** False when the topic has more messages than `maxPages` covered. */
+  complete: boolean;
+}
+
+/**
+ * Up to `maxPages` pages (50 messages each) of one topic, newest first. The
+ * newest are kept on purpose: a topic longer than the cap loses its oldest
+ * messages, never the ones that show where the work stands. Read as the bot,
+ * without reactions. Throws when the listing itself fails.
+ */
+export async function readThreadMessages(
+  cliPath: string,
+  threadId: string,
+  options: { maxPages?: number } = {},
+): Promise<ThreadMessagePage> {
+  const maxPages = Math.min(20, Math.max(1, Math.floor(options.maxPages ?? 1)));
+  const payload = await runCli(
+    cliPath,
+    [
+      "im",
+      "+threads-messages-list",
+      "--thread",
+      threadId,
+      "--as",
+      "bot",
+      "--no-reactions",
+      "--order",
+      "desc",
+      "--page-all",
+      "--page-limit",
+      String(maxPages),
+      "--format",
+      "json",
+    ],
+    "读取话题消息",
+  );
+  const data = (payload.data ?? {}) as Record<string, unknown>;
+  const list = Array.isArray(data.messages) ? data.messages : [];
+  const messages: ThreadMessage[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.message_id !== "string" || !record.message_id) continue;
+    const sender = record.sender as { name?: unknown; sender_type?: unknown } | undefined;
+    messages.push({
+      messageId: record.message_id,
+      createTime: typeof record.create_time === "string" ? record.create_time.trim() : "",
+      text: typeof record.content === "string" ? record.content : "",
+      messageType: typeof record.msg_type === "string" ? record.msg_type : null,
+      senderType: typeof sender?.sender_type === "string" ? sender.sender_type : null,
+      senderName: typeof sender?.name === "string" && sender.name ? sender.name : null,
+      deleted: record.deleted === true,
+    });
+  }
+  const pagination = (payload as { meta?: { pagination?: { complete?: unknown } } }).meta
+    ?.pagination;
+  return { messages, complete: data.has_more !== true && pagination?.complete !== false };
+}
+
 export interface LarkChat {
   chatId: string;
   name: string;
