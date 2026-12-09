@@ -340,6 +340,55 @@ test("merge 冲突：状态、解决、继续", async () => {
   });
 });
 
+/**
+ * A conflict with nothing in progress — what restoring a stash (or the
+ * autostash of a pull) leaves when the stashed change hits a line that moved:
+ * `hello.txt` is unmerged, no merge/rebase is under way, and the stash entry stays.
+ */
+async function restoreConflict(root: string): Promise<string> {
+  await writeFile(join(root, "hello.txt"), "stashed\n", "utf8");
+  await git(root, "stash", "push", "-q", "--", "hello.txt");
+  await writeFile(join(root, "hello.txt"), "upstream\n", "utf8");
+  await git(root, "commit", "-qam", "同一行的另一处改动");
+  const head = (await git(root, "rev-parse", "HEAD")).trim();
+  await git(root, "stash", "pop").catch(() => undefined); // exits 1 and keeps the stash on a conflict
+  assert.equal((await git(root, "diff", "--name-only", "--diff-filter=U")).trim(), "hello.txt");
+  assert.equal((await gitSequenceState(testRun, root)).kind, "none");
+  return head;
+}
+
+test("没有进行中的合并时，仍带冲突标记的文件不能直接提交；采用一方后可以", async () => {
+  await withFixtureRepo(async (repo) => {
+    await cleanTree(repo.root);
+    const head = await restoreConflict(repo.root);
+
+    const refused = await gitCommitCreate(testRun, repo.root, "不应提交冲突标记", ["hello.txt"], false);
+    assert.equal(refused.ok, false);
+    assert.match(refused.error ?? "", /仍有未解决的冲突：hello\.txt/);
+    assert.equal((await git(repo.root, "rev-parse", "HEAD")).trim(), head, "没有产生提交");
+    assert.match(await readFile(join(repo.root, "hello.txt"), "utf8"), /^<<<<<<< /m, "文件原样保留");
+
+    const resolved = await gitConflictResolve(testRun, repo.root, "hello.txt", "theirs");
+    assert.equal(resolved.ok, true, resolved.error ?? "");
+    const committed = await gitCommitCreate(testRun, repo.root, "采用贮藏里的改动", ["hello.txt"], false);
+    assert.equal(committed.ok, true, committed.error ?? "");
+    assert.equal(await git(repo.root, "show", "HEAD:hello.txt"), "stashed\n", "提交的是选定的那一方，不带标记");
+  });
+});
+
+test("冲突标记已手动清掉的文件可以直接提交，提交即视为已解决", async () => {
+  await withFixtureRepo(async (repo) => {
+    await cleanTree(repo.root);
+    await restoreConflict(repo.root);
+    await writeFile(join(repo.root, "hello.txt"), "by hand\n", "utf8");
+
+    const committed = await gitCommitCreate(testRun, repo.root, "手动解决后提交", ["hello.txt"], false);
+    assert.equal(committed.ok, true, committed.error ?? "");
+    assert.equal(await git(repo.root, "show", "HEAD:hello.txt"), "by hand\n");
+    assert.equal((await git(repo.root, "diff", "--name-only", "--diff-filter=U")).trim(), "");
+  });
+});
+
 test("merge 无冲突直接完成", async () => {
   await withFixtureRepo(async (repo) => {
     await cleanTree(repo.root);

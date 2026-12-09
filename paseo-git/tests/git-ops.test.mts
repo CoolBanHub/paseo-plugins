@@ -35,7 +35,9 @@ import {
   parseTagsBody,
   parseWorktreeList,
   resolveWorktreePath,
+  verdictLines,
 } from "../server/git-ops.ts";
+import type { GitRun } from "../server/git-ops.ts";
 import { createBinaryCommit, git, testRun, withFixtureRepo } from "./fixture.mts";
 
 test("gitStatus 解析分支、领先落后与工作区状态", async () => {
@@ -950,16 +952,303 @@ test("gitPull 默认仍只快进：分叉时不合并也不变基，而是报出
   }
 });
 
-test("gitPull 只快进因本地改动会被覆盖而失败时，不报成分叉", async () => {
-  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-overwritten-"));
+test("gitPull 未提交的改动与远端改到同一文件时自动贮藏后快进，改动合并回来", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-parked-"));
+  try {
+    const { clone } = await overlappingClones(base);
+    await writeFile(join(clone, "shared.txt"), "one\ntwo\nthree\nfour\nFIVE\n", "utf8"); // 未提交，第 5 行
+
+    const pulled = await gitPull(testRun, clone);
+    assert.equal(pulled.ok, true, pulled.error ?? "");
+    assert.equal(pulled.conflicts, false);
+    assert.equal(pulled.diverged, null);
+    assert.match(pulled.message ?? "", /已快进 1 个提交/);
+    assert.match(pulled.message ?? "", /未提交的改动已自动贮藏并恢复/);
+    assert.equal(await readFile(join(clone, "shared.txt"), "utf8"), MERGED_ROOMY, "改动合并到了远端版本上");
+    assert.equal((await git(clone, "status", "--porcelain")).trimEnd(), " M shared.txt");
+    assert.equal((await git(clone, "rev-parse", "HEAD")).trim(), (await git(clone, "rev-parse", "origin/main")).trim());
+    assert.equal((await git(clone, "stash", "list")).trim(), "", "贮藏已用完，不留条目");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPull 自动贮藏恢复后，原先已暂存的改动变为未暂存，新增文件仍暂存", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-parked-staged-"));
+  try {
+    const { clone } = await overlappingClones(base);
+    await writeFile(join(clone, "shared.txt"), "one\ntwo\nthree\nfour\nFIVE\n", "utf8");
+    await git(clone, "add", "shared.txt");
+    await writeFile(join(clone, "new.txt"), "staged\n", "utf8");
+    await git(clone, "add", "new.txt");
+
+    const pulled = await gitPull(testRun, clone);
+    assert.equal(pulled.ok, true, pulled.error ?? "");
+    // git 的 autostash 恢复时不还原暂存状态（新增文件除外）；OVERVIEW.md 写明了这一点
+    assert.equal((await git(clone, "status", "--porcelain")).trimEnd(), "A  new.txt\n M shared.txt");
+    assert.equal(await readFile(join(clone, "shared.txt"), "utf8"), MERGED_ROOMY);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPull 恢复自动贮藏的改动时冲突：分支已快进，报 conflicts 且改动仍在贮藏", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-restash-conflict-"));
   try {
     const { clone } = await divergedClones(base);
-    await git(clone, "reset", "-q", "--hard", "HEAD~1"); // 只落后，不领先
-    await writeFile(join(clone, "shared.txt"), "uncommitted\n", "utf8"); // 远端提交改的正是这个文件
+    await git(clone, "reset", "-q", "--hard", "HEAD~1");
+    await writeFile(join(clone, "shared.txt"), "uncommitted\n", "utf8"); // 与远端提交改的是同一行
+
+    const pulled = await gitPull(testRun, clone);
+    assert.equal(pulled.ok, true, pulled.error ?? "");
+    assert.equal(pulled.conflicts, true, "git 此时退出码是 0，只能按未合并路径判定");
+    assert.equal(pulled.diverged, null);
+    assert.match(pulled.message ?? "", /已快进 1 个提交.*但未提交的改动与远端更新冲突：改动已保留在贮藏，请先解决这些冲突/);
+    assert.equal((await git(clone, "rev-parse", "HEAD")).trim(), (await git(clone, "rev-parse", "origin/main")).trim());
+    assert.equal((await git(clone, "diff", "--name-only", "--diff-filter=U")).trim(), "shared.txt");
+    assert.match(await git(clone, "stash", "list"), /autostash/);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPull 未提交的改动不在远端改动的文件里时不贮藏，暂存状态原样保留", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-unstashed-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await git(clone, "reset", "-q", "--hard", "HEAD~1");
+    await writeFile(join(clone, "a.txt"), "one\nuncommitted\n", "utf8"); // 远端提交没有动这个文件
+    await git(clone, "add", "a.txt");
+
+    const pulled = await gitPull(testRun, clone);
+    assert.equal(pulled.ok, true, pulled.error ?? "");
+    assert.doesNotMatch(pulled.message ?? "", /自动贮藏/);
+    assert.equal((await git(clone, "status", "--porcelain")).trimEnd(), "M  a.txt");
+    assert.equal((await git(clone, "stash", "list")).trim(), "");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPull 旧版 git 不认识 --autostash 时，仍说明是未提交的改动挡住了拉取", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-old-git-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await git(clone, "reset", "-q", "--hard", "HEAD~1");
+    const head = (await git(clone, "rev-parse", "HEAD")).trim();
+    await writeFile(join(clone, "shared.txt"), "uncommitted\n", "utf8");
+    // 2.27 之前没有 --autostash：让 git 像不认识这个选项一样失败
+    const oldGit: GitRun = (args, cwd, timeoutMs) =>
+      testRun(args.map((arg) => (arg === "--autostash" ? "--no-such-option" : arg)), cwd, timeoutMs);
+
+    const pulled = await gitPull(oldGit, clone);
+    assert.equal(pulled.ok, false);
+    assert.equal(pulled.diverged, null);
+    assert.equal(pulled.error, "未提交的改动会被拉取覆盖，请先提交或贮藏：shared.txt");
+    assert.equal((await git(clone, "rev-parse", "HEAD")).trim(), head, "分支没有移动");
+    assert.equal(await readFile(join(clone, "shared.txt"), "utf8"), "uncommitted\n", "改动原样保留");
+    assert.equal((await git(clone, "status", "--porcelain")).trimEnd(), " M shared.txt");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPull 远端新增的文件与本地未跟踪的文件同名时点名列出，不被 fetch 输出淹没", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-untracked-"));
+  try {
+    const { clone, other } = await divergedClones(base);
+    await git(clone, "reset", "-q", "--hard", "HEAD~1");
+    const head = (await git(clone, "rev-parse", "HEAD")).trim();
+    // 远端多出一个新文件和三个新分支：拉取会先把这四样都报一遍
+    await writeFile(join(other, "new.txt"), "remote\n", "utf8");
+    await commitAll(other, "远端新增文件");
+    for (const name of ["feature/x", "feature/y", "release/z"]) {
+      await git(other, "branch", name);
+      await git(other, "push", "-q", "origin", name);
+    }
+    await git(other, "push", "-q", "origin", "main");
+    await writeFile(join(clone, "new.txt"), "local\n", "utf8");
+
     const pulled = await gitPull(testRun, clone);
     assert.equal(pulled.ok, false);
     assert.equal(pulled.diverged, null);
-    assert.match(pulled.error ?? "", /would be overwritten by merge/);
+    assert.match(pulled.error ?? "", /远端新增的文件与本地未跟踪的文件同名.*new\.txt/);
+    assert.doesNotMatch(pulled.error ?? "", /From |\[new branch\]/);
+    assert.equal(await readFile(join(clone, "new.txt"), "utf8"), "local\n", "未跟踪文件没有被覆盖");
+    assert.equal((await git(clone, "rev-parse", "HEAD")).trim(), head, "分支没有移动");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPull 同时有会被覆盖的改动和同名未跟踪文件时，点名的是未跟踪文件，改动原样保留", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-untracked-dirty-"));
+  try {
+    const { clone, other } = await divergedClones(base);
+    await git(clone, "reset", "-q", "--hard", "HEAD~1");
+    await writeFile(join(other, "new.txt"), "remote\n", "utf8");
+    await commitAll(other, "远端新增文件");
+    await git(other, "push", "-q", "origin", "main");
+    await writeFile(join(clone, "new.txt"), "local\n", "utf8");
+    await writeFile(join(clone, "shared.txt"), "base\nuncommitted\n", "utf8");
+
+    const pulled = await gitPull(testRun, clone);
+    assert.equal(pulled.ok, false);
+    assert.match(pulled.error ?? "", /未跟踪的文件同名.*new\.txt/);
+    assert.equal((await git(clone, "status", "--porcelain")).trimEnd(), " M shared.txt\n?? new.txt", "自动贮藏的改动已放回");
+    assert.equal((await git(clone, "stash", "list")).trim(), "");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPull 当前分支没有上游时说明原因，而不是 git 的用法说明", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-no-upstream-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await git(clone, "checkout", "-q", "-b", "no-up");
+    const pulled = await gitPull(testRun, clone);
+    assert.equal(pulled.ok, false);
+    assert.equal(pulled.diverged, null);
+    assert.equal(pulled.error, "当前分支 no-up 没有上游分支，无法拉取；推送一次并建立跟踪后即可拉取");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPull 分离头指针时说明没有可拉取的分支", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-detached-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await git(clone, "checkout", "-q", "--detach");
+    const pulled = await gitPull(testRun, clone);
+    assert.equal(pulled.ok, false);
+    assert.equal(pulled.diverged, null);
+    assert.equal(pulled.error, "当前是分离头指针，没有可拉取的分支");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPull 合并停在冲突时先提示解决冲突，而不是报成分叉", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-unresolved-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await conflictOnSharedFile(clone);
+    await git(clone, "fetch", "-q", "origin");
+    await git(clone, "merge", "origin/main").catch(() => undefined); // 停在冲突
+    assert.equal((await git(clone, "diff", "--name-only", "--diff-filter=U")).trim(), "shared.txt");
+
+    const pulled = await gitPull(testRun, clone);
+    assert.equal(pulled.ok, false);
+    assert.equal(pulled.diverged, null, "与远端确实分叉，但先得解决眼前的冲突");
+    assert.equal(pulled.error, "有未解决的冲突，请先在「改动」中解决，再拉取");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPull 识别不了的失败保留 git 的判定行，不被前面的 fetch 输出挤掉", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-unreachable-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await git(clone, "remote", "set-url", "origin", join(base, "nowhere"));
+    // 让报错前面带上 fetch 的输出（真实拉取里它们在最前面，四个分支更新就占满 toast）
+    const chatty: GitRun = async (args, cwd, timeoutMs) => {
+      try {
+        return await testRun(args, cwd, timeoutMs);
+      } catch (err) {
+        const fetched = [
+          "From origin",
+          " * [new branch]      feature/x -> origin/feature/x",
+          " * [new branch]      feature/y -> origin/feature/y",
+          " = [up to date]      main       -> origin/main",
+        ];
+        const stderr = `${fetched.join("\n")}\n${(err as { stderr: string }).stderr}`;
+        throw Object.assign(new Error("pull failed"), { stderr, cause: err });
+      }
+    };
+
+    const pulled = await gitPull(chatty, clone);
+    assert.equal(pulled.ok, false);
+    assert.equal(pulled.diverged, null);
+    assert.ok(
+      pulled.error?.startsWith(
+        `fatal: '${join(base, "nowhere")}' does not appear to be a git repository\nfatal: Could not read from remote repository.`,
+      ),
+      pulled.error ?? "",
+    );
+    assert.doesNotMatch(pulled.error ?? "", /From |\[new branch\]/);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("verdictLines 从 git 的判定行开始取，跳过前面的 fetch 输出；没有判定行时从头取", () => {
+  const refusal = [
+    "error: The following untracked working tree files would be overwritten by merge:",
+    "\tnew.txt",
+    "Please move or remove them before you merge.",
+    "Aborting",
+  ];
+  const stderr = [
+    "From /tmp/origin",
+    "   a1b2c3d..e4f5a6b  main -> origin/main",
+    " * [new branch]      feature/x -> origin/feature/x",
+    ...refusal,
+    "x",
+  ].join("\n");
+  assert.equal(verdictLines(stderr), refusal.join("\n"));
+  assert.equal(verdictLines("hook: step 1\n\nhook: step 2\nhook: step 3\nhook: step 4\nhook: step 5"), [
+    "hook: step 1",
+    "hook: step 2",
+    "hook: step 3",
+    "hook: step 4",
+  ].join("\n"));
+  assert.equal(verdictLines(""), "");
+});
+
+test("变基/合并策略在本地没有未推送提交时就是快进拉取：改动不在同一文件就不贮藏，暂存状态保留", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-integrate-ff-"));
+  try {
+    for (const strategy of ["rebase", "merge"] as const) {
+      const { clone } = await divergedClones(join(base, strategy));
+      await git(clone, "reset", "-q", "--hard", "HEAD~1");
+      await writeFile(join(clone, "a.txt"), "one\nuncommitted\n", "utf8"); // 远端提交没有动这个文件
+      await git(clone, "add", "a.txt");
+
+      const pulled = await gitPull(testRun, clone, strategy);
+      assert.equal(pulled.ok, true, `${strategy}：${pulled.error ?? ""}`);
+      assert.match(pulled.message ?? "", /已快进 1 个提交/);
+      assert.doesNotMatch(pulled.message ?? "", /自动贮藏/);
+      assert.equal((await git(clone, "status", "--porcelain")).trimEnd(), "M  a.txt", `${strategy}：仍处于暂存状态`);
+    }
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("变基/合并策略在本地没有未推送提交时就是快进拉取：同一文件有改动时自动贮藏，恢复冲突同样停下", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-integrate-ff-parked-"));
+  try {
+    for (const strategy of ["rebase", "merge"] as const) {
+      const clean = await overlappingClones(join(base, strategy, "clean"));
+      await writeFile(join(clean.clone, "shared.txt"), "one\ntwo\nthree\nfour\nFIVE\n", "utf8");
+      const pulled = await gitPull(testRun, clean.clone, strategy);
+      assert.equal(pulled.ok, true, `${strategy}：${pulled.error ?? ""}`);
+      assert.equal(pulled.conflicts, false);
+      assert.match(pulled.message ?? "", /已快进 1 个提交.*未提交的改动已自动贮藏并恢复/);
+      assert.equal(await readFile(join(clean.clone, "shared.txt"), "utf8"), MERGED_ROOMY);
+
+      const conflicting = await divergedClones(join(base, strategy, "conflicting"));
+      await git(conflicting.clone, "reset", "-q", "--hard", "HEAD~1");
+      await writeFile(join(conflicting.clone, "shared.txt"), "uncommitted\n", "utf8"); // 与远端改的是同一行
+      const conflicted = await gitPull(testRun, conflicting.clone, strategy);
+      assert.equal(conflicted.ok, true, `${strategy}：${conflicted.error ?? ""}`);
+      assert.equal(conflicted.conflicts, true, `${strategy}：恢复冲突时停下`);
+      assert.match(conflicted.message ?? "", /已快进 1 个提交.*但未提交的改动与远端更新冲突：改动已保留在贮藏/);
+      assert.equal((await git(conflicting.clone, "diff", "--name-only", "--diff-filter=U")).trim(), "shared.txt");
+    }
   } finally {
     await rm(base, { recursive: true, force: true });
   }
@@ -1109,6 +1398,34 @@ async function conflictOnSharedFile(clone: string): Promise<void> {
   await writeFile(join(clone, "shared.txt"), "local\n", "utf8");
   await commitAll(clone, "本地改动 shared.txt");
 }
+
+const ROOMY = ["one", "two", "three", "four", "five"];
+
+/**
+ * A bare origin with two clones like divergedClones, but `clone` has nothing
+ * of its own and `other` rewrote only line 1 of a five-line shared.txt. An
+ * uncommitted edit lower in the same file still merges with it; git refuses
+ * the pull all the same until the edit is parked.
+ */
+async function overlappingClones(base: string): Promise<{ clone: string; other: string }> {
+  const seed = join(base, "seed");
+  await initRepo(seed);
+  await writeFile(join(seed, "shared.txt"), `${ROOMY.join("\n")}\n`, "utf8");
+  await commitAll(seed, "c1");
+  const origin = join(base, "origin");
+  await git(base, "clone", "-q", "--bare", seed, origin);
+  const clone = join(base, "clone");
+  const other = join(base, "other");
+  await git(base, "clone", "-q", origin, clone);
+  await git(base, "clone", "-q", origin, other);
+  await writeFile(join(other, "shared.txt"), ["REMOTE", ...ROOMY.slice(1)].join("\n") + "\n", "utf8");
+  await commitAll(other, "远端提交");
+  await git(other, "push", "-q", "origin", "main");
+  return { clone, other };
+}
+
+/** shared.txt as it looks once the remote's line 1 and the local line 5 are both in. */
+const MERGED_ROOMY = ["REMOTE", "two", "three", "four", "FIVE"].join("\n") + "\n";
 
 test("gitCheckout 与 gitCommit 拒绝会被 git 当作选项的值", async () => {
   await withFixtureRepo(async (repo) => {

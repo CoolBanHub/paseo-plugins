@@ -378,12 +378,16 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
     setBusy("pull");
     try {
       const result = await pullRpc({ repoPath });
-      if (result.ok) {
-        toast.show(result.message ?? "拉取完成", { variant: "success" });
-        afterMutation();
-      } else if (result.diverged) {
+      if (!result.ok && result.diverged) {
         setIntegrate({ gap: result.diverged, pushAfter: false });
         void refresh({ quiet: true }); // the pull fetched before it refused
+      } else if (result.conflicts) {
+        // The branch moved, but restoring the autostashed changes conflicted: the changes tab takes over.
+        toast.show(result.message ?? "拉取遇到冲突，请先解决", { variant: "warning" });
+        afterMutation();
+      } else if (result.ok) {
+        toast.show(result.message ?? "拉取完成", { variant: "success" });
+        afterMutation();
       } else {
         toast.error(result.error ?? "拉取失败");
       }

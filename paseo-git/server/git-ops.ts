@@ -142,6 +142,22 @@ export function fullStderr(err: unknown): string | null {
   return typeof stderr === "string" ? stderr : null;
 }
 
+const GIT_VERDICT = /^(?:fatal|error|CONFLICT)/;
+
+/**
+ * The four lines a toast keeps, chosen from git's whole stderr by its first
+ * verdict. A pull reports its fetch first — `From …` and every ref it moved —
+ * so read from the top, the four lines are all that and none of the refusal.
+ * What follows the verdict stays in git's order, keeping the files listed
+ * under an `error:` line with it. Hook output before a verdict is dropped,
+ * which is why describeError does not use this for everything.
+ */
+export function verdictLines(stderr: string): string {
+  const lines = stderr.split("\n").filter((line) => line.trim().length > 0);
+  const from = Math.max(lines.findIndex((line) => GIT_VERDICT.test(line)), 0);
+  return lines.slice(from, from + 4).join("\n");
+}
+
 /**
  * Global options carried by every invocation. git quotes non-ASCII paths as
  * C-style octal escapes by default (`core.quotepath`), which turns Chinese
@@ -1022,6 +1038,16 @@ async function upstreamOf(run: GitRun, root: string): Promise<string | null> {
   }
 }
 
+/** The branch HEAD is on; null when detached. */
+async function branchOf(run: GitRun, root: string): Promise<string | null> {
+  try {
+    const branch = (await runChecked(run, ["rev-parse", "--abbrev-ref", "HEAD"], root)).trim();
+    return branch === "HEAD" ? null : branch;
+  } catch {
+    return null;
+  }
+}
+
 export interface DiffStat {
   files: number;
   additions: number;
@@ -1078,7 +1104,9 @@ export interface PullResult extends ActionResult {
 /**
  * The default pull fast-forwards only, so the panel can describe the result
  * itself: git's stdout is a full per-file diffstat, far too noisy for a toast
- * (and it used to leak octal-escaped paths). `merge` / `rebase` also integrate
+ * (and it used to leak octal-escaped paths). Uncommitted changes standing in
+ * its way are autostashed around it; a refusal comes back in the panel's own
+ * words unless the branches diverged. `merge` / `rebase` also integrate
  * commits the remote holds; see pullIntegrating.
  */
 export async function gitPull(run: GitRun, cwd: string, strategy: PullStrategy = "ff-only"): Promise<PullResult> {
@@ -1090,36 +1118,119 @@ export async function gitPull(run: GitRun, cwd: string, strategy: PullStrategy =
   } catch (err) {
     return failed(err instanceof Error ? err.message : String(err));
   }
+  return pullFastForward(run, root);
+}
+
+/**
+ * `git pull --ff-only` with the outcome put in the panel's words: the summary
+ * of what moved, `conflicts` when restoring the autostashed changes did not
+ * finish clean, `diverged` when the remote cannot simply be fast-forwarded,
+ * and a described refusal for the rest.
+ */
+async function pullFastForward(run: GitRun, root: string): Promise<PullResult> {
+  const failed = (error: string): PullResult => ({ ok: false, error, message: null, conflicts: false, diverged: null });
   try {
     const before = await headOrNull(run, root);
-    await runChecked(run, ["pull", "--ff-only"], root, 120_000);
+    const parked = await pullParkingChanges(run, root);
     const after = (await runChecked(run, ["rev-parse", "HEAD"], root)).trim();
-    if (before === null) {
-      // Empty repository: the pull seeded the first commits.
-      return { ok: true, error: null, message: `已拉取到 ${after.slice(0, 8)}`, conflicts: false, diverged: null };
-    }
-    if (before === after) {
-      return { ok: true, error: null, message: "已是最新，没有可拉取的提交", conflicts: false, diverged: null };
-    }
-    const commits = await countCommits(run, root, `${before}..${after}`);
-    const statText = await runChecked(run, ["diff", "--no-ext-diff", "--shortstat", before, after], root);
-    return {
-      ok: true,
-      error: null,
-      message: formatPullSummary(before, after, commits, parseShortStat(statText)),
-      conflicts: false,
-      diverged: null,
+    const summary = async (): Promise<string> => {
+      if (before === null) return `已拉取到 ${after.slice(0, 8)}`; // Empty repository: the pull seeded the first commits.
+      if (before === after) return "已是最新，没有可拉取的提交";
+      const commits = await countCommits(run, root, `${before}..${after}`);
+      const statText = await runChecked(run, ["diff", "--no-ext-diff", "--shortstat", before, after], root);
+      return formatPullSummary(before, after, commits, parseShortStat(statText));
     };
+    const done = { ok: true, error: null, diverged: null } as const;
+    if (!parked) return { ...done, message: await summary(), conflicts: false };
+    // git exits 0 when restoring the autostash conflicts; the unmerged paths have the last word.
+    if ((await unmergedPaths(run, root)).length > 0) {
+      return {
+        ...done,
+        message: `${await summary()}，但未提交的改动与远端更新冲突：改动已保留在贮藏，请先解决这些冲突`,
+        conflicts: true,
+      };
+    }
+    return { ...done, message: `${await summary()}；未提交的改动已自动贮藏并恢复`, conflicts: false };
   } catch (err) {
-    const result = failed(err instanceof Error ? err.message : String(err));
+    const stderr = fullStderr(err) ?? "";
+    // A refusal with words of its own outranks divergence: an unfinished merge always comes with one, and cannot be acted on yet.
+    const known = await knownPullFailure(run, root, stderr);
+    if (known !== null) return failed(known);
     const diverged = await divergedGap(run, root);
-    if (diverged === null) return result;
-    return {
-      ...result,
-      diverged,
-      error: `本地与 ${diverged.upstream} 分叉：本地有 ${diverged.ahead} 个提交未推送，远端另有 ${diverged.behind} 个提交，无法只快进`,
-    };
+    if (diverged !== null) {
+      return {
+        ok: false,
+        error: `本地与 ${diverged.upstream} 分叉：本地有 ${diverged.ahead} 个提交未推送，远端另有 ${diverged.behind} 个提交，无法只快进`,
+        message: null,
+        conflicts: false,
+        diverged,
+      };
+    }
+    return failed(verdictLines(stderr) || (err instanceof Error ? err.message : String(err)));
   }
+}
+
+/** git's refusal to fast-forward over files with uncommitted changes, with the files it lists. */
+const LOCAL_CHANGES_IN_THE_WAY =
+  /^(?:error: )?Your local changes to the following files would be overwritten by merge:\n((?:\t[^\n]+\n?)+)/m;
+/** The same for untracked files; no stash parks those. */
+const UNTRACKED_IN_THE_WAY =
+  /^(?:error: )?The following untracked working tree files would be overwritten by merge:\n((?:\t[^\n]+\n?)+)/m;
+
+/**
+ * Runs the pull; resolves to whether uncommitted changes went through a
+ * stash. Uncommitted changes in files the remote also changed are what most
+ * often stops a plain pull — git looks at the files only once it knows a
+ * fast-forward is possible, and leaves everything untouched when it refuses —
+ * so the pull runs again with `--autostash`, which parks them and merges them
+ * back. Changes elsewhere are never stashed: their staged state survives.
+ */
+async function pullParkingChanges(run: GitRun, root: string): Promise<boolean> {
+  try {
+    await runChecked(run, ["pull", "--ff-only"], root, 120_000);
+    return false;
+  } catch (refused) {
+    if (!LOCAL_CHANGES_IN_THE_WAY.test(fullStderr(refused) ?? "")) throw refused;
+    try {
+      await runChecked(run, ["pull", "--ff-only", "--autostash"], root, 120_000);
+      return true;
+    } catch (retry) {
+      // A git without --autostash stops at the flag, which says less than the refusal that named the files.
+      throw UNTRACKED_IN_THE_WAY.test(fullStderr(retry) ?? "") ? retry : refused;
+    }
+  }
+}
+
+const NO_UPSTREAM = /^There is no tracking information for the current branch\./m;
+const DETACHED_PULL = /^You are not currently on a branch\./m;
+const UNRESOLVED_CONFLICTS = /^error: Pulling is not possible because you have unmerged files\./m;
+
+/**
+ * A refusal git words always the same way, said in the panel's words instead;
+ * null for anything else. `stderr` is read whole — a pull reports its fetch
+ * first, and the four lines a toast keeps would all be that.
+ */
+async function knownPullFailure(run: GitRun, root: string, stderr: string): Promise<string | null> {
+  if (NO_UPSTREAM.test(stderr)) {
+    const branch = await branchOf(run, root);
+    return `当前分支${branch ? ` ${branch}` : ""} 没有上游分支，无法拉取；推送一次并建立跟踪后即可拉取`;
+  }
+  if (DETACHED_PULL.test(stderr)) return "当前是分离头指针，没有可拉取的分支";
+  if (UNRESOLVED_CONFLICTS.test(stderr)) return "有未解决的冲突，请先在「改动」中解决，再拉取";
+  /** The files git lists under a refusal, one tab-indented path per line. */
+  const listed = (block: string): string =>
+    block
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .join("、");
+  const local = LOCAL_CHANGES_IN_THE_WAY.exec(stderr);
+  if (local !== null) return `未提交的改动会被拉取覆盖，请先提交或贮藏：${listed(local[1] ?? "")}`;
+  const untracked = UNTRACKED_IN_THE_WAY.exec(stderr);
+  if (untracked !== null) {
+    return `远端新增的文件与本地未跟踪的文件同名，拉取会覆盖它们；请先移走、提交或删除：${listed(untracked[1] ?? "")}`;
+  }
+  return null;
 }
 
 /**
@@ -1154,13 +1265,13 @@ async function pullIntegrating(run: GitRun, cwd: string, strategy: "merge" | "re
   const root = rootInfo.root;
   const upstream = await upstreamOf(run, root);
   const target = upstream ?? "上游";
-  // With nothing of ours to replay, `pull --rebase` merely fast-forwards.
-  const action =
-    upstream !== null && (await drift(run, root, upstream))?.ahead === 0
-      ? "快进到"
-      : strategy === "rebase"
-        ? "变基到"
-        : "合并";
+  // With nothing of ours to replay, integrating is the plain fast-forward pull.
+  if (upstream !== null && (await drift(run, root, upstream))?.ahead === 0) {
+    const pulled = await pullFastForward(run, root);
+    // Divergence is the one refusal without words of its own: a remote that moved on again, which integrating is for.
+    if (pulled.ok || pulled.diverged === null) return pulled;
+  }
+  const action = strategy === "rebase" ? "变基到" : "合并";
   const done = `已${action} ${target}`;
   const paused = await runSequencer(
     run,
@@ -1480,6 +1591,12 @@ export async function gitCommitCreate(
       // amend with no checked files: reword HEAD without pulling unrelated staged changes.
       await runChecked(run, commitArgs, root, 60_000);
     } else {
+      // `add` below would resolve a conflicted file whatever it holds now, so git's own
+      // "unmerged files" refusal never gets a say. Hold the ones still carrying their markers.
+      const unresolved = await unresolvedConflicts(run, root, paths);
+      if (unresolved.length > 0) {
+        return failed(`仍有未解决的冲突：${unresolved.join("、")}。请先处理文件里的冲突标记，或在文件菜单中选择采用本方 / 采用对方`);
+      }
       try {
         await runChecked(run, ["add", "--", ...paths], root, 30_000);
       } catch {
@@ -1934,18 +2051,30 @@ async function unmergedPaths(run: GitRun, root: string): Promise<string[]> {
 async function stageResolvedConflicts(run: GitRun, root: string): Promise<string | null> {
   const paths = await unmergedPaths(run, root);
   if (paths.length === 0) return null;
-  const unresolved: string[] = [];
-  for (const rel of paths) {
-    const text = await readTextSafe(pathJoin(root, rel));
-    if (text !== null && (text.includes("\0") || CONFLICT_MARKER.test(text))) {
-      unresolved.push(rel);
-    }
-  }
+  const unresolved = await unresolvedConflicts(run, root, paths);
   if (unresolved.length > 0) {
     return `仍有未解决的冲突：${unresolved.join("、")}`;
   }
   await runChecked(run, ["add", "-A", "--", ...paths], root, 30_000);
   return null;
+}
+
+/**
+ * The conflicted files among `paths` that are not resolved yet: the file still
+ * holds conflict markers, or is binary. Unmerged but marker-free files are left
+ * out — staging them is how they get resolved.
+ */
+async function unresolvedConflicts(run: GitRun, root: string, paths: readonly string[]): Promise<string[]> {
+  const unmerged = new Set(await unmergedPaths(run, root));
+  const unresolved: string[] = [];
+  for (const rel of paths) {
+    if (!unmerged.has(rel)) continue;
+    const text = await readTextSafe(pathJoin(root, rel));
+    if (text !== null && (text.includes("\0") || CONFLICT_MARKER.test(text))) {
+      unresolved.push(rel);
+    }
+  }
+  return unresolved;
 }
 
 export async function gitSequenceAction(

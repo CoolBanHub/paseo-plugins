@@ -43,6 +43,16 @@ merge/rebase/cherry-pick banners.
 - **状态头** — 仓库名、当前分支与上游领先/落后、改动计数（点击切到
   改动 Tab）；fetch（`--prune`）、pull（`--ff-only`）、push、手动刷新；
   每 45 秒静默刷新。拉取/推送只提示一行摘要。
+- **拉取** — 「拉取并快进」与分支菜单的「更新（拉取）」都是
+  `git pull --ff-only`。未提交的改动与远端改到同一文件时 git 会拒绝移动
+  分支，插件加 `--autostash` 重试：改动先自动贮藏、快进后合并回来（改动
+  不在同一文件时照常拉取，不贮藏，暂存状态原样保留）。合并回来时冲突则
+  停下：文件进入「合并冲突」组，提示改动仍保留在贮藏。git 恢复自动贮藏
+  时不还原暂存状态——原先已暂存的修改会变为未暂存，新增文件仍保持暂存。
+  其余拒绝也不弹英文原文：当前分支没有上游、处于分离头指针、有未解决的
+  冲突（合并/变基/挑拣停在中途）时各给一句说明，远端新增的文件与本地
+  未跟踪文件同名时点名列出文件；其他失败取 git 的判定行（跳过前面的
+  fetch 输出）。
 - **分叉时整合远端** — 领先/落后按上次 fetch 的结果计数，面板不联网；
   远端被别处（另一台机器、其他 worktree、同事）推了新提交后，推送会被
   拒绝（`fetch first`），只快进的拉取也无法完成。这两种情况不再弹 git
@@ -50,11 +60,11 @@ merge/rebase/cherry-pick banners.
   对话框（远端多 N 个提交、本地有 M 个未推送）选择「变基」
   （`git pull --rebase`，历史保持线性）或「合并」（`git pull --no-rebase`，
   生成合并提交）；推送场景下整合完成后接着推送，本地没有未推送提交时
-  直接拉取。未提交的改动由 `--autostash` 自动收起、完成后恢复。遇到冲突
-  停在冲突状态交给横幅处理，不会继续推送（收起的改动在继续或中止后
-  恢复）；整合完成但恢复这些改动时冲突，改动保留在贮藏并提示，同样不
-  推送。默认选中项跟随仓库的 `pull.rebase` / `branch.<name>.rebase` 配置
-  （未配置时为合并）。
+  直接拉取（即上面的「拉取」）。变基/合并时未提交的改动由 `--autostash`
+  自动收起、完成后恢复。遇到冲突停在冲突状态交给横幅处理，不会继续推送
+  （收起的改动在继续或中止后恢复）；整合完成但恢复这些改动时冲突，改动
+  保留在贮藏并提示，同样不推送。默认选中项跟随仓库的 `pull.rebase` /
+  `branch.<name>.rebase` 配置（未配置时为合并）。
 
 ### 改动 Tab（IDEA 提交流程）
 
@@ -70,7 +80,10 @@ merge/rebase/cherry-pick banners.
 - **冲突解决** — 冲突组内每文件可「采用本方/采用对方」（变基期间自动按
   用户视角翻转 git 的 ours/theirs，使本方始终指向当前分支改动）并自动 stage；
   面板顶部出现 merge/rebase（step/total）/cherry-pick/revert 状态横幅，提供继续（绿）/
-  跳过（橙）/中止（红）。
+  跳过（橙）/中止（红）。文件里仍有冲突标记时，「继续」和「提交」都会
+  拒绝并点名列出，不会把标记提交进去；手工处理掉标记后可直接提交，或用
+  「采用本方/对方」选边。没有进行中的合并/变基时（如恢复贮藏、拉取后
+  自动贮藏的改动发生冲突）同样如此。
 - **贮藏（Stash）子 Tab** — 列出贮藏条目（标题/相对时间/文件数），
   可按勾选文件或全部贮藏（`stash push -u`，含未跟踪）、恢复（保留或
   删除贮藏）、删除。
@@ -100,7 +113,7 @@ merge/rebase/cherry-pick banners.
   拉取/推送时注入 `HTTP(S)_PROXY`/`ALL_PROXY`；`git@` SSH 远端可选经
   `nc` 走代理。
 - 非 Git 工作区显示友好空态（子目录中也没发现仓库时会注明）；git 报错
-  以 toast 展示原文（推送被拒、拉取分叉除外，见「分叉时整合远端」）。
+  以 toast 展示原文（推送被拒、拉取分叉及「拉取」所列的几种拒绝除外）。
 
 ## How it works
 
@@ -134,10 +147,24 @@ merge/rebase/cherry-pick banners.
   upstream and reads `pull.rebase`. The refusal is recognised in git's
   complete output — a pre-push hook writing to stderr can push the verdict
   past the four lines a toast keeps. `git.pull` takes a `strategy`;
-  merge/rebase run `pull --rebase` / `--no-rebase` with `--autostash`, and
+  merge/rebase run `pull --rebase` / `--no-rebase` with `--autostash` (with
+  nothing of ours to replay, that is the plain fast-forward pull below), and
   because git still exits 0 when restoring the autostash conflicts, the
   unmerged paths decide whether the pull really finished. The integrate
   dialog's wording is `client/integrate.ts` (pure, tested).
+- A fast-forward pull runs `git pull --ff-only` and, only when git refused
+  it over uncommitted changes to files the remote also changed, once more
+  with `--autostash`; changes elsewhere are never stashed, so their staged
+  state survives. The refusals git always words the same way (no upstream,
+  detached HEAD, unmerged files, local or untracked files in the way) come
+  back in the panel's words, recognised in the whole stderr because a pull
+  reports its fetch before anything else; anything else keeps git's verdict
+  lines (`verdictLines`). A refusal with words outranks divergence: a merge
+  stopped on conflicts is diverged too, and cannot be acted on yet.
+- Committing checked files stages them first, which would resolve a
+  conflicted file whatever it holds and bypass git's own "unmerged files"
+  refusal. So, like 继续, the commit refuses files that are unmerged and
+  still carry conflict markers (or are binary); marker-free ones go through.
 - The commit graph is rendered from a lane model computed client-side
   (`client/graph.ts`, gitgraph.js-style assignment) and drawn with plain
   RN Views: vertical stubs, rotated diagonals whose height equals the
@@ -163,8 +190,9 @@ merge/rebase/cherry-pick banners.
 ## Requirements
 
 - `git` (>= 2.16 for pathspec stash) on the daemon's PATH. 变基/合并整合
-  远端需要 >= 2.27（`pull --autostash` 依赖 `merge --autostash`）；更旧的
-  git 上这两项报错，其余功能不受影响。
+  远端与拉取时的自动贮藏需要 >= 2.27（`pull --autostash` 依赖
+  `merge --autostash`）；更旧的 git 上变基/合并报错，拉取则退回为提示
+  先提交或贮藏，其余功能不受影响。
 - Paseo >= 0.18.2.
 
 ## Limits
@@ -180,10 +208,12 @@ merge/rebase/cherry-pick banners.
   （`--force-with-lease` 已在服务端支持，UI 暂未暴露）。
 - 分叉整合只针对已有上游的当前分支：没有上游的分支首次推送被拒
   （远端已有同名分支）或强推被拒时仍显示 git 原文。远端新增了与本地
-  未跟踪文件同名的文件时，整合会被 git 拒绝并提示文件名，需先移走或
-  提交该文件。
-- 除上述两种分叉外，git 报错仍只取 stderr 的前 4 行：pre-push 等钩子往
-  stderr 输出较多时，toast 里可能只剩钩子输出。
+  未跟踪文件同名的文件时，拉取与整合都会被 git 拒绝（拉取点名列出
+  文件），需先移走、提交或删除该文件。
+- 除两种分叉和「拉取」所列的几种拒绝外，git 报错仍只取 stderr 的前
+  4 行：pre-push 等钩子往 stderr 输出较多时，toast 里可能只剩钩子输出。
+- 拉取后恢复自动贮藏时冲突，留下的 `autostash` 贮藏条目不会自动清除，
+  解决冲突后需在「贮藏」子 Tab 手动删除。
 - 标签仅管理本地引用；没有远端标签的 push/delete。
 - Cherry-pick 一次一个提交（菜单逐个触发）。
 - 多仓库目录一次只展示一个仓库：没有跨仓库的改动汇总，切换列表里也
@@ -206,7 +236,10 @@ non-negative although git prints it signed), repository discovery under a
 folder of repositories, the workspace-to-repository path rule, a push the
 remote refuses because it moved on (and one that fails for any other
 reason), pull with rebase/merge (autostash, conflict pauses, a conflicting
-autostash restore), and the integrate dialog's wording).
+autostash restore), a fast-forward pull that parks uncommitted changes
+(clean and conflicting restore, a git without `--autostash`), the pull
+refusals put in the panel's words, a commit that refuses files still
+carrying conflict markers, and the integrate dialog's wording).
 After editing, `paseo plugin reload git-manager` picks up server changes.
 
 ## 参数校验（2026-11 加固）
