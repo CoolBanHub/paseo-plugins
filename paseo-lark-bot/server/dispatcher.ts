@@ -662,8 +662,8 @@ export function createDispatcher(options: DispatcherOptions) {
   const issueActionRuns = new Map<string, number>();
   /** Avoid concurrent model reviews for the same record. */
   const issueStatusReviewing = new Set<string>();
-  /** In-flight consultation reviews per topic; turn-end waits for them. */
-  const consultationReviews = new Map<string, Promise<IssueRecord | null>>();
+  /** In-flight reviews of set-aside topics per topic; turn-end waits for them. */
+  const setAsideReviews = new Map<string, Promise<IssueRecord | null>>();
 
   const sessions = createSessionRegistry({
     paseo: options.paseo,
@@ -1360,14 +1360,16 @@ export function createDispatcher(options: DispatcherOptions) {
   }
 
   /**
-   * A consultation is not a ledger item until the discussion turns into
+   * A set-aside topic is not a ledger item until the discussion turns into
    * work: someone asks for a change, or the thread confirms a bug that has
-   * to be handled. Re-judge the topic with the new message and the recent
-   * discussion; only an explicit 问题/需求 registers it. Anything unclear
-   * stays unregistered — the fallback is a manual `/issue type`, not a wrong
-   * record in the ledger.
+   * to be handled. That covers consultations and topics the model left out
+   * on too little text (an image, a bare page name): the discussion often
+   * says what the root did not. Re-judge the topic with the new message and
+   * the recent discussion; only an explicit 问题/需求 registers it. Anything
+   * unclear stays unregistered — the fallback is a manual `/issue type`, not
+   * a wrong record in the ledger.
    */
-  function maybePromoteConsultation(
+  function reviewSetAsideTopic(
     cliPath: string,
     values: BotValues,
     binding: ChatBinding,
@@ -1385,8 +1387,11 @@ export function createDispatcher(options: DispatcherOptions) {
     if (!triggered && !ISSUE_PROMOTION_HINT.test(text)) return Promise.resolve(null);
     const topicKey = topicKeyFor(event);
     if (tracker.recordForTopic(event.chat_id, topicKey)) return Promise.resolve(null);
-    if (!tracker.isConsultation(event.chat_id, topicKey)) return Promise.resolve(null);
-    const pending = consultationReviews.get(topicKey);
+    // The marker may sit under the root or the thread id, whichever the gate saw.
+    if (!tracker.isSetAside(event.chat_id, [topicKey, rootId, event.thread_id])) {
+      return Promise.resolve(null);
+    }
+    const pending = setAsideReviews.get(topicKey);
     if (pending) return pending;
     const review = (async (): Promise<IssueRecord | null> => {
       const rootDetail = await readThreadRootDetail(cliPath, rootId).catch(() => null);
@@ -1394,7 +1399,7 @@ export function createDispatcher(options: DispatcherOptions) {
       const comments = recentIssueComments(topicKey, rootDetail?.senderOpenId ?? null);
       let type: IssueType;
       if (binding.issueAiClassify) {
-        const target = await issueAiTarget(binding, resolveCwd(binding.cwd), "咨询话题复核");
+        const target = await issueAiTarget(binding, resolveCwd(binding.cwd), "未登记话题复核");
         const result = await reviewConsultationWithModel({
           ...target,
           chatId: binding.chatId,
@@ -1404,7 +1409,7 @@ export function createDispatcher(options: DispatcherOptions) {
           log,
         });
         if (!result || !result.track || !result.type || result.type === "咨询") {
-          log(`咨询话题复核后保持不登记：${result?.reason || "模型未给出明确类型"}`);
+          log(`话题复核后保持不登记：${result?.reason || "模型未给出明确类型"}`);
           return null;
         }
         type = result.type;
@@ -1418,17 +1423,17 @@ export function createDispatcher(options: DispatcherOptions) {
         type = keyword;
       }
       const record = await tracker.registerTopic(event, binding, values, { type });
-      if (record) log(`咨询话题已变为「${type}」，补登记到问题跟踪：${record.title}`);
+      if (record) log(`话题复核后判定为「${type}」，补登记到问题跟踪：${record.title}`);
       return record;
     })()
       .catch((error) => {
-        log("复核咨询话题失败", error instanceof Error ? error.message : String(error));
+        log("复核搁置话题失败", error instanceof Error ? error.message : String(error));
         return null;
       })
       .finally(() => {
-        if (consultationReviews.get(topicKey) === review) consultationReviews.delete(topicKey);
+        if (setAsideReviews.get(topicKey) === review) setAsideReviews.delete(topicKey);
       });
-    consultationReviews.set(topicKey, review);
+    setAsideReviews.set(topicKey, review);
     return review;
   }
 
@@ -1630,9 +1635,9 @@ export function createDispatcher(options: DispatcherOptions) {
   ): Promise<void> {
     if (outcome.outcome !== "completed") return;
     const tracker = options.issueTracker;
-    // A follow-up @ in a consultation topic may still be under review; the
+    // A follow-up @ in a set-aside topic may still be under review; the
     // ledger decision has to land before the turn result is applied to it.
-    await (consultationReviews.get(topicKey) ?? null);
+    await (setAsideReviews.get(topicKey) ?? null);
     const current = tracker?.recordForTopic(chatId, topicKey) ?? null;
     if (!tracker || !current) return;
     const agentId = sessions.agentIdForTopic(topicKey);
@@ -2179,9 +2184,9 @@ export function createDispatcher(options: DispatcherOptions) {
 
       recordHistory(event);
       if (!triggered && allowed) {
-        // Register a consultation that turned into work before the status
+        // Register a set-aside topic that turned into work before the status
         // review, so a completion report in the same comment can advance it.
-        void maybePromoteConsultation(cliPath, values, binding, event, false)
+        void reviewSetAsideTopic(cliPath, values, binding, event, false)
           .then(() => maybeReviewIssueStatus(cliPath, values, binding, event))
           .catch((error) =>
             log("复核话题评论失败", error instanceof Error ? error.message : String(error)),
@@ -2312,9 +2317,9 @@ export function createDispatcher(options: DispatcherOptions) {
         )
       ) {
         if (triggered && !guestInfo) {
-          // A consultation may have turned into a change request with this @;
+          // A set-aside topic may have turned into a change request with this @;
           // the ledger decision lands before the record is marked 处理中.
-          void maybePromoteConsultation(cliPath, values, binding, event, true)
+          void reviewSetAsideTopic(cliPath, values, binding, event, true)
             .then(() => options.issueTracker?.markWorking(event, binding, values))
             .catch((error) =>
               log("更新问题状态为处理中失败", error instanceof Error ? error.message : String(error)),

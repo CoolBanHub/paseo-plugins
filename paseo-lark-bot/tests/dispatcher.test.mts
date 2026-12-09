@@ -3154,6 +3154,7 @@ describe("ambient issue status review", () => {
       observe: () => {},
       recordForTopic: () => record,
       isConsultation: () => false,
+      isSetAside: () => false,
       markDone: async () => {
         markDoneCalls += 1;
         return { ...record, status: "待验收" as const };
@@ -3370,7 +3371,7 @@ describe("ambient issue status review", () => {
   });
 });
 
-describe("consultation promotion", () => {
+describe("review of set-aside topics", () => {
   const ROOT_TEXT = "现在生产环境1生成的邀请码会被人破解拿去用吗";
 
   function consultationValues(overrides: Partial<ChatBinding> = {}): BotValues {
@@ -3400,6 +3401,8 @@ describe("consultation promotion", () => {
   function promotionHarness(options: {
     lastMessage: string | null;
     consultation?: boolean;
+    /** False when the gate never set the topic aside. */
+    setAside?: boolean;
     binding?: Partial<ChatBinding>;
     /** Held promise: the review's model call only returns once it resolves. */
     holdRun?: Promise<void>;
@@ -3436,7 +3439,7 @@ describe("consultation promotion", () => {
     const paseo = {
       agents: {
         create: async (request: { title?: string | null }) => {
-          if (request.title === "咨询话题复核") {
+          if (request.title === "未登记话题复核") {
             if (localOn) throw new Error("a local review must not create an agent");
             return {
               id: "helper-consultation",
@@ -3465,6 +3468,7 @@ describe("consultation promotion", () => {
       observe: () => {},
       recordForTopic: () => registered,
       isConsultation: () => options.consultation ?? true,
+      isSetAside: () => options.setAside ?? true,
       registerTopic: async (_event: unknown, _binding: unknown, _values: unknown, extra?: { type?: string }) => {
         order.push("register");
         registrations.push(extra?.type);
@@ -3608,16 +3612,52 @@ describe("consultation promotion", () => {
     assert.deepEqual(thanks.registrations, []);
   });
 
-  it("does not call the model for topics that are not consultations", async () => {
+  it("does not call the model for a topic the gate never set aside", async () => {
     const { h, order, prompts, registrations } = promotionHarness({
       lastMessage: '{"track":true,"type":"需求"}',
-      consultation: false,
+      setAside: false,
     });
     await h.dispatch.handleMessageEvent(followUp("om_follow", "那改成一次性的"));
     await flush();
     assert.equal(prompts.length, 0);
     assert.deepEqual(registrations, []);
     assert.deepEqual(order, ["markWorking"]);
+  });
+
+  it("reviews a topic the model chose not to track, not only consultations", async () => {
+    // The root said too little for the gate ("[图片] 支付宝提现和支付"); a
+    // consultation marker is absent, the topic is still set aside.
+    const { h, order, prompts, registrations } = promotionHarness({
+      lastMessage: '{"track":true,"type":"需求","reason":"讨论确认是待做的需求"}',
+      consultation: false,
+    });
+    await h.dispatch.handleMessageEvent(followUp("om_follow", "这个先做一下吧"));
+    await flush();
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(registrations, ["需求"]);
+    assert.deepEqual(order, ["register", "markWorking"]);
+  });
+
+  it("reviews a set-aside topic on an ambient comment that sounds like work", async () => {
+    const harness = promotionHarness({
+      local: true,
+      consultation: false,
+      lastMessage: '{"track":true,"type":"需求","reason":"留到以后做的需求"}',
+    });
+    await harness.h.dispatch.handleMessageEvent(
+      groupEvent({
+        message_id: "om_later",
+        root_id: "om_root",
+        thread_id: "omt_1",
+        sender_id: "ou_user",
+        content: "暂时不支持，后面做",
+        mentions: [],
+      }),
+    );
+    await flush();
+    assert.equal(harness.prompts.length, 1);
+    assert.deepEqual(harness.registrations, ["需求"]);
+    assert.deepEqual(harness.order, ["register"], "no turn started, so nothing to mark 处理中");
   });
 
   it("falls back to the keyword classifier when the AI gate is off", async () => {
@@ -3669,6 +3709,7 @@ describe("consultation promotion", () => {
         observe: () => {},
         recordForTopic: () => null,
         isConsultation: () => true,
+        isSetAside: () => true,
         registerTopic: async (
           _event: unknown,
           _binding: unknown,
@@ -3760,6 +3801,7 @@ describe("consultation promotion", () => {
         observe: () => {},
         recordForTopic: () => record,
         isConsultation: () => false,
+        isSetAside: () => false,
         setType: async (_recordId: string, type: string) => {
           typed.push(type);
           return record;
@@ -4951,6 +4993,7 @@ describe("recalled messages", () => {
       recordFor: () => null,
       recordForTopic: () => null,
       isConsultation: () => false,
+      isSetAside: () => false,
       openRecords: () => [],
       withdraw: async (input: unknown) => {
         withdraws.push(input);

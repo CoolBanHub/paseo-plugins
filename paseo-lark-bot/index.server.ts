@@ -178,12 +178,13 @@ function ensureDispatcher(
         error instanceof Error ? error.message : String(error),
       );
     }
+    const trackerLog = (message: string, detail?: unknown) =>
+      console.log("[lark-bot] " + message, detail === undefined ? "" : detail);
     issueTracker = createIssueTracker({
       readValues,
       storePath: join(PLUGIN_DATA_ROOT, "issue-records.json"),
       baseStorePath: join(PLUGIN_DATA_ROOT, "issue-bases.json"),
-      log: (message, detail) =>
-        console.log("[lark-bot] " + message, detail === undefined ? "" : detail),
+      log: trackerLog,
       classify: async ({ text, binding, values, topicKey }) => {
         try {
           if (usesLocalIssueAi(values, binding)) {
@@ -192,6 +193,10 @@ function ensureDispatcher(
               chatId: binding.chatId,
               topicKey,
               text,
+              // Without a log the pass is silent: a model failure that drops
+              // to the keyword classifier, and the latency of every call,
+              // would reach neither the plugin log nor anyone watching it.
+              log: trackerLog,
             });
           }
           const issueAi = issueAiModelChoice(binding);
@@ -216,6 +221,7 @@ function ensureDispatcher(
             chatId: binding.chatId,
             topicKey,
             text,
+            log: trackerLog,
           });
         } catch (error) {
           console.log(

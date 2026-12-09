@@ -94,7 +94,7 @@ export function commandHelp(): string {
     "`/issue done [说明]` 把当前话题标记为待验收；`/issue release` 标记已发布",
     "`/issue card` 重发当前记录的卡片：待验收时重发验收卡片（含动作按钮），其他状态重发动作按钮卡片",
     "`/issue close [原因]` 关闭当前话题的问题记录",
-    "`/issue type 问题|需求|咨询` 修正当前话题的类型；咨询类话题指定「问题/需求」即补登记",
+    "`/issue type 问题|需求|咨询` 修正当前话题的类型；未登记的话题（如咨询）指定「问题/需求」即补登记",
     "`/issue track` 强制把当前话题登记到跟踪表（跳过 AI 判断）",
     "`/remember <规则>` 记住一条纠正，后续消息自动遵守；`/memory` 查看，`/forget <编号>` 删除",
     "`/collab` 查看本话题协作状态；`/collab open @成员 [24h] [范围]` 开启限时只读协作；`/collab close` 关闭",

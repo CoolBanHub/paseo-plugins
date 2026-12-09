@@ -519,6 +519,247 @@ describe("consultation topics", () => {
   });
 });
 
+describe("set-aside topics", () => {
+  const REJECTION = { track: false, type: null, reason: "只有页面截图" };
+  const pause = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+  const wrote = (calls: string[][], command: string) => calls.some((args) => args.includes(command));
+  const lookups = (calls: string[][]) =>
+    calls.filter((args) => args.includes("+record-list") && args.includes("--filter-json")).length;
+  const emptyList: LarkPayload = { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+  /** A ledger row someone added by hand, found through the root message id. */
+  const handRow: LarkPayload = {
+    ok: true,
+    data: {
+      fields: ["标题", "状态"],
+      data: [["手工登记的行", ["处理中"]]],
+      record_id_list: ["rec_hand"],
+    },
+  };
+  const rootDetail = async () => ({
+    text: "首页 [图片]",
+    senderOpenId: USER,
+    senderName: "测试",
+    messageType: "text",
+  });
+  function trackerIn(
+    dir: string,
+    fake: ReturnType<typeof fakeRun>,
+    options: Partial<Parameters<typeof createIssueTracker>[0]>,
+  ) {
+    return createIssueTracker({
+      readValues: async () => values(),
+      storePath: join(dir, "records.json"),
+      baseStorePath: join(dir, "base.json"),
+      run: fake.run,
+      ...options,
+    });
+  }
+  /** A ledger with no rows; every create becomes rec_1. */
+  const emptyLedger = () =>
+    fakeRun((args) => {
+      if (args.includes("+record-list")) return emptyList;
+      if (args.includes("+record-batch-create")) {
+        return { ok: true, data: { record_id_list: ["rec_1"] } };
+      }
+      return { ok: true, data: {} };
+    });
+
+  it("sets a model rejection aside under both topic ids and logs the model's verdicts", async () => {
+    const dirs: string[] = [];
+    const freshDir = async () => {
+      const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+      dirs.push(dir);
+      return dir;
+    };
+    try {
+      const logs: string[] = [];
+      const fake = emptyLedger();
+      const rejected = trackerIn(await freshDir(), fake, {
+        log: (message) => logs.push(message),
+        classify: async () => REJECTION,
+      });
+      rejected.observe(rootEvent({ content: "首页 [图片]" }), binding(), values());
+      await waitFor(() => rejected.isSetAside(CHAT, [THREAD]));
+      // Set aside by the model is not the same as judged a consultation.
+      assert.equal(rejected.isSetAside(CHAT, [ROOT]), true);
+      assert.equal(rejected.isConsultation(CHAT, THREAD), false);
+      assert.equal(rejected.isSetAside(CHAT, ["omt_unknown"]), false);
+      assert.equal(rejected.recordForTopic(CHAT, THREAD), null);
+      assert.equal(wrote(fake.calls, "+record-batch-create"), false);
+      assert.deepEqual(logs, ["AI 判断不纳入问题跟踪：首页 [图片]"]);
+
+      // One store per tracker: the rejection above is on disk by now.
+      logs.length = 0;
+      const tracked = trackerIn(await freshDir(), fake, {
+        log: (message) => logs.push(message),
+        classify: async () => ({ track: true, type: "问题", reason: "闪退" }),
+      });
+      tracked.observe(rootEvent(), binding(), values());
+      await waitFor(() => tracked.recordForTopic(CHAT, THREAD) !== null);
+      assert.ok(logs.includes("AI 判断纳入问题跟踪（问题）：登录后偶发闪退，麻烦看下"));
+
+      // Without a model verdict there is no "the model decided" line: the
+      // keyword fallback is still fail-open, but is not passed off as a verdict.
+      logs.length = 0;
+      const unanswered = trackerIn(await freshDir(), fake, {
+        log: (message) => logs.push(message),
+      });
+      unanswered.observe(rootEvent(), binding(), values());
+      await waitFor(() => unanswered.recordForTopic(CHAT, THREAD) !== null);
+      assert.equal(logs.some((entry) => entry.startsWith("AI 判断")), false);
+    } finally {
+      for (const dir of dirs) await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("adopts a ledger row that was added by hand, without judging the topic again", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const logs: string[] = [];
+      let classified = 0;
+      const fake = fakeRun((args) => {
+        if (!args.includes("+record-list")) return { ok: true, data: {} };
+        return args.some((arg) => arg.includes(ROOT)) ? handRow : emptyList;
+      });
+      const tracker = trackerIn(dir, fake, {
+        log: (message) => logs.push(message),
+        classify: async () => {
+          classified += 1;
+          return REJECTION;
+        },
+        readRoot: rootDetail,
+      });
+      tracker.observe(rootEvent({ content: "首页 [图片]" }), binding(), values());
+      await waitFor(() => tracker.isSetAside(CHAT, [THREAD]));
+
+      tracker.observe(replyEvent({ content: "这个页面加载失败了" }), binding(), values());
+      await waitFor(() => tracker.recordForTopic(CHAT, THREAD) !== null);
+
+      const record = tracker.recordForTopic(CHAT, THREAD);
+      assert.equal(record?.recordId, "rec_hand");
+      assert.equal(record?.title, "手工登记的行");
+      assert.equal(record?.status, "处理中");
+      assert.equal(record?.requesterOpenId, USER);
+      assert.equal(classified, 1);
+      assert.equal(wrote(fake.calls, "+record-batch-create"), false);
+      assert.ok(logs.includes("话题此前被搁置，跟踪表里已有记录，改为沿用：手工登记的行"));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("looks for that row again at most every ten minutes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      // From zero: a clock that starts small must not read as "just checked".
+      let clock = 0;
+      let rootReads = 0;
+      const fake = emptyLedger();
+      const tracker = trackerIn(dir, fake, {
+        now: () => clock,
+        classify: async () => REJECTION,
+        readRoot: async () => {
+          rootReads += 1;
+          return rootDetail();
+        },
+      });
+      tracker.observe(rootEvent({ content: "首页 [图片]" }), binding(), values());
+      await waitFor(() => tracker.isSetAside(CHAT, [THREAD]));
+
+      tracker.observe(replyEvent({ message_id: "om_reply_1" }), binding(), values());
+      // Asked by root message id, then by thread id.
+      await waitFor(() => lookups(fake.calls) === 2);
+      assert.equal(rootReads, 1);
+
+      clock += 60_000;
+      tracker.observe(replyEvent({ message_id: "om_reply_2" }), binding(), values());
+      tracker.markWorking(replyEvent({ message_id: "om_reply_3" }), binding(), values());
+      await pause();
+      assert.equal(lookups(fake.calls), 2);
+      assert.equal(rootReads, 1);
+
+      clock += 10 * 60_000;
+      tracker.observe(replyEvent({ message_id: "om_reply_4" }), binding(), values());
+      await waitFor(() => lookups(fake.calls) === 4);
+      assert.equal(rootReads, 2);
+      assert.equal(tracker.recordForTopic(CHAT, THREAD), null);
+      assert.equal(wrote(fake.calls, "+record-batch-create"), false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("brings no ledger into being for a set-aside topic", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const logs: string[] = [];
+      const fake = emptyLedger();
+      const current = values({
+        chats: [binding({ issueBaseToken: "", issueTableId: "", issueBaseUrl: "" })],
+      });
+      const chat = current.chats[0]!;
+      const tracker = createIssueTracker({
+        readValues: async () => current,
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run: fake.run,
+        log: (message) => logs.push(message),
+        classify: async () => REJECTION,
+      });
+      tracker.observe(rootEvent({ content: "首页 [图片]" }), chat, current);
+      await waitFor(() => tracker.isSetAside(CHAT, [THREAD]));
+
+      tracker.observe(replyEvent(), chat, current);
+      tracker.markWorking(replyEvent({ message_id: "om_reply_2" }), chat, current);
+      await pause();
+      assert.equal(await tracker.config(CHAT, current), null);
+      assert.equal(lookups(fake.calls), 0);
+      assert.equal(wrote(fake.calls, "+record-batch-create"), false);
+      assert.equal(logs.some((entry) => entry.includes("正在用机器人身份创建")), false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not count a recalled root as set aside", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      const fake = fakeRun((args) => {
+        if (args.includes("+record-list")) return emptyList;
+        if (args.includes("+record-batch-create")) {
+          return { ok: true, data: { record_id_list: ["rec_1"] } };
+        }
+        if (args.includes("+record-get")) {
+          return {
+            ok: true,
+            data: { fields: ["状态", "根消息ID"], data: [["处理中", ROOT]], record_id_list: ["rec_1"] },
+          };
+        }
+        return { ok: true, data: {} };
+      });
+      const tracker = trackerIn(dir, fake, {
+        classify: async () => ({ track: true, type: "问题", reason: "闪退" }),
+      });
+      tracker.observe(rootEvent(), binding(), values());
+      await waitFor(() => tracker.recordForTopic(CHAT, THREAD) !== null);
+      assert.equal(
+        await tracker.withdraw({ chatId: CHAT, rootMessageId: ROOT, values: values() }),
+        "deleted",
+      );
+      assert.equal(tracker.isSetAside(CHAT, [THREAD, ROOT]), false);
+
+      // A later reply neither registers the topic nor looks for a hand-added row.
+      tracker.observe(replyEvent(), binding(), values());
+      await pause();
+      assert.equal(tracker.recordForTopic(CHAT, THREAD), null);
+      assert.equal(lookups(fake.calls), 2);
+      assert.equal(fake.calls.filter((args) => args.includes("+record-batch-create")).length, 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("issue tracker", () => {
   it("records a new topic root without starting an agent", async () => {
     const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));

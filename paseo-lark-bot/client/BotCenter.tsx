@@ -1278,7 +1278,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                       ) : null}
                       <ToggleRow
                         label="AI 判断是否纳入并分类"
-                        hint="新话题先用「跟踪 AI 模型」（未单独配置时用绑定主模型）判断是否属于问题/需求并给出类型；咨询类话题不进表，之后讨论里提出修改才补登记（多一次复核调用）；模型失败时回退关键词"
+                        hint="新话题先用「跟踪 AI 模型」（未单独配置时用绑定主模型）判断是否属于问题/需求并给出类型；不属于的（闲聊、公告、咨询等）不进表，之后讨论里提出修改才补登记（多一次复核调用）；模型失败时回退关键词"
                         value={chat.issueAiClassify}
                         onChange={(value) =>
                           patchBinding(chat.chatId, { issueAiClassify: value })

@@ -26,6 +26,8 @@ const CLI_MAX_BUFFER = 8 * 1024 * 1024;
 const ISSUE_TIME_ZONE = "Asia/Shanghai";
 const MAX_RECORDS = 1_000;
 const ACTIVITY_WRITE_MS = 10 * 60_000;
+/** How long an empty ledger lookup holds for a set-aside topic before it is tried again. */
+const ADOPT_RECHECK_MS = 10 * 60_000;
 const RECORD_STORE_VERSION = 1;
 /** Attachment column the topic media is appended to. */
 export const ISSUE_ATTACHMENT_FIELD = "附件";
@@ -506,6 +508,12 @@ export interface IssueTracker {
    * with a 问题/需求 type (see `registerTopic`).
    */
   isConsultation(chatId: string, topicKey: string): boolean;
+  /**
+   * True when the gate set the topic aside — a consultation, or one the
+   * model chose not to track — so a later change request may register it.
+   * False for topics that were never judged and for recalled roots.
+   */
+  isSetAside(chatId: string, keys: Array<string | null | undefined>): boolean;
   /** The one ledger for this chat (binding config first, auto-created next). */
   config(chatId: string, values?: BotValues): Promise<IssueBaseConfig | null>;
   /** Create the fixed ledger with the bot identity and grant chat access. */
@@ -816,6 +824,8 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
   const backfilledChats = new Set<string>();
   const backfillInFlight = new Set<string>();
   const skipped = new Map<string, SkippedTopic>();
+  /** Set-aside topics whose ledger lookup came back empty, and when; see `ensureRecord`. */
+  const adoptChecked = new Map<string, number>();
   /** Columns whose existence was checked (and created when missing). */
   const checkedFields = new Set<string>();
   /** recordId:messageId pairs currently uploading, to keep sync single-shot. */
@@ -991,12 +1001,41 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     return skipped.get(`${chatId}:${topicKey}`)?.consultation === true;
   }
 
+  /** True when one of the keys is marked as a recalled root. */
+  function isWithdrawn(chatId: string, keys: Array<string | null | undefined>): boolean {
+    return keys.some((key) => key && skipped.get(`${chatId}:${key}`)?.reason === WITHDRAWN_REASON);
+  }
+
+  /**
+   * A topic the gate set aside — a consultation, or one the model chose not
+   * to track — so a later change request can still register it. A recalled
+   * root is skipped for good and is never reviewed.
+   */
+  function isSetAside(chatId: string, keys: Array<string | null | undefined>): boolean {
+    return isSkipped(chatId, keys) && !isWithdrawn(chatId, keys);
+  }
+
   function clearSkipped(chatId: string, keys: Array<string | null | undefined>): void {
     let changed = false;
     for (const key of keys) {
       if (key && skipped.delete(`${chatId}:${key}`)) changed = true;
     }
     if (changed) scheduleSave();
+  }
+
+  /** True when this set-aside topic's ledger lookup came back empty just now. */
+  function adoptCheckedRecently(lookupKey: string): boolean {
+    const checkedAt = adoptChecked.get(lookupKey);
+    return checkedAt !== undefined && now() - checkedAt < ADOPT_RECHECK_MS;
+  }
+
+  function markAdoptChecked(lookupKey: string): void {
+    adoptChecked.set(lookupKey, now());
+    while (adoptChecked.size > MAX_RECORDS) {
+      const oldest = adoptChecked.keys().next().value;
+      if (!oldest) break;
+      adoptChecked.delete(oldest);
+    }
   }
 
   function allForChat(chatId: string): IssueRecord[] {
@@ -1262,6 +1301,7 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     const { binding } = input;
     let type: IssueType | undefined;
     let reason = "咨询类话题";
+    let classified = false;
     if (binding.issueAiClassify && options.classify) {
       const classification = await options.classify({
         text: input.text,
@@ -1270,12 +1310,15 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
         topicKey: input.topicKey,
       });
       if (classification && !classification.track) {
-        markSkipped(binding.chatId, [input.topicKey], classification.reason);
+        // Under both ids, like a consultation, so a later review of the
+        // discussion finds the marker whichever id the event carries.
+        markSkipped(binding.chatId, [input.topicKey, ...input.skipKeys], classification.reason);
         log(`AI 判断不纳入问题跟踪：${clip(input.text, 60)}`);
         return { skip: true };
       }
       type = classification?.type ?? undefined;
       if (classification?.reason) reason = classification.reason;
+      classified = classification !== null;
     }
     type ??= classifyIssueType(input.title);
     if (type === "咨询") {
@@ -1283,6 +1326,7 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
       log(`咨询类话题不登记到问题跟踪：${clip(input.text, 60)}`);
       return { skip: true };
     }
+    if (classified) log(`AI 判断纳入问题跟踪（${type}）：${clip(input.text, 60)}`);
     return { skip: false, type };
   }
 
@@ -1333,30 +1377,41 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     const key = threadId || rootMessageId;
     const existing = find(event.chat_id, key) ?? find(event.chat_id, rootMessageId);
     if (existing) return existing;
-    if (!mode.force && isSkipped(event.chat_id, [threadId, rootMessageId, event.message_id])) {
-      return null;
-    }
+    const skipKeys = [threadId, rootMessageId, event.message_id];
+    // A set-aside topic is never registered on its own, but it still adopts
+    // a record that was added to the ledger by hand; a recalled root stays out.
+    const setAside = !mode.force && isSetAside(event.chat_id, skipKeys);
+    if (!mode.force && !setAside && isSkipped(event.chat_id, skipKeys)) return null;
     const keys = creationKeys(event.chat_id, rootMessageId, threadId);
+    const lookupKey = keys[0] ?? key;
+    // This path runs for every message in a topic the ledger does not know,
+    // so an empty lookup is not repeated right away.
+    if (setAside && adoptCheckedRecently(lookupKey)) return null;
     return runCreation(keys, Boolean(mode.force), async () => {
       const already = find(event.chat_id, key) ?? find(event.chat_id, rootMessageId);
       if (already) return already;
-      if (mode.force) clearSkipped(event.chat_id, [threadId, rootMessageId, event.message_id]);
+      if (mode.force) clearSkipped(event.chat_id, skipKeys);
       const title = sanitizeTopicText(event.content, 60) || "未命名话题";
       try {
-        const gate = mode.force
-          ? { skip: false, type: mode.type }
-          : await gateTopic({
-              text: sanitizeTopicText(event.content, 1200),
-              title,
-              binding,
-              values,
-              topicKey: key,
-              skipKeys: [rootMessageId, threadId],
-            });
+        const gate =
+          setAside || mode.force
+            ? { skip: false, type: mode.type }
+            : await gateTopic({
+                text: sanitizeTopicText(event.content, 1200),
+                title,
+                binding,
+                values,
+                topicKey: key,
+                skipKeys: [rootMessageId, threadId],
+              });
         if (gate.skip) return null;
         // The gate is a model call: the root may have been recalled meanwhile.
-        if (!mode.force && isSkipped(event.chat_id, [threadId, rootMessageId, event.message_id])) return null;
-        const config = await ensureBase(values, event.chat_id);
+        if (!mode.force && !setAside && isSkipped(event.chat_id, skipKeys)) return null;
+        // A set-aside topic must not bring a ledger into being; it only looks
+        // for a row that was added to an existing one.
+        const config = setAside
+          ? await loadConfig(values, event.chat_id)
+          : await ensureBase(values, event.chat_id);
         if (!config) return null;
         const found = await findBaseRecord(values, config, rootMessageId, threadId);
         if (found) {
@@ -1377,7 +1432,12 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
             updatedAt: now(),
           };
           register(record);
+          if (setAside) log(`话题此前被搁置，跟踪表里已有记录，改为沿用：${clip(found.title, 60)}`);
           return record;
+        }
+        if (setAside) {
+          markAdoptChecked(lookupKey);
+          return null;
         }
         return await createRecord(values, config, {
           chatId: event.chat_id,
@@ -1406,36 +1466,42 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     const threadId = event.thread_id || null;
     const existing = find(event.chat_id, rootMessageId) ?? (threadId ? find(event.chat_id, threadId) : null);
     if (existing) return existing;
-    if (
-      !mode.force &&
-      isSkipped(event.chat_id, [rootMessageId, threadId, event.message_id])
-    ) {
-      return null;
-    }
+    const skipKeys = [rootMessageId, threadId, event.message_id];
+    // Same as `ensureRecord`: a set-aside topic only adopts an existing row.
+    const setAside = !mode.force && isSetAside(event.chat_id, skipKeys);
+    if (!mode.force && !setAside && isSkipped(event.chat_id, skipKeys)) return null;
     const keys = creationKeys(event.chat_id, rootMessageId, threadId);
+    const lookupKey = keys[0] ?? rootMessageId;
+    // Before the root read below: a set-aside topic needs it only to adopt a row.
+    if (setAside && adoptCheckedRecently(lookupKey)) return null;
     return runCreation(keys, Boolean(mode.force), async () => {
       const already = find(event.chat_id, rootMessageId) ?? (threadId ? find(event.chat_id, threadId) : null);
       if (already) return already;
-      if (mode.force) clearSkipped(event.chat_id, [rootMessageId, threadId, event.message_id]);
+      if (mode.force) clearSkipped(event.chat_id, skipKeys);
       try {
         const cli = await cliPath(values);
         const readRoot = options.readRoot ?? readMessageDetail;
         const detail = await readRoot(cli, rootMessageId);
         const title = sanitizeTopicText(detail?.text ?? "", 60) || "未命名话题";
-        const gate = mode.force
-          ? { skip: false, type: mode.type }
-          : await gateTopic({
-              text: sanitizeTopicText(detail?.text ?? "", 1200),
-              title,
-              binding,
-              values,
-              topicKey: rootMessageId,
-              skipKeys: [rootMessageId, threadId],
-            });
+        const gate =
+          setAside || mode.force
+            ? { skip: false, type: mode.type }
+            : await gateTopic({
+                text: sanitizeTopicText(detail?.text ?? "", 1200),
+                title,
+                binding,
+                values,
+                topicKey: rootMessageId,
+                skipKeys: [rootMessageId, threadId],
+              });
         if (gate.skip) return null;
         // The gate is a model call: the root may have been recalled meanwhile.
-        if (!mode.force && isSkipped(event.chat_id, [threadId, rootMessageId, event.message_id])) return null;
-        const config = await ensureBase(values, event.chat_id);
+        if (!mode.force && !setAside && isSkipped(event.chat_id, skipKeys)) return null;
+        // A set-aside topic must not bring a ledger into being; it only looks
+        // for a row that was added to an existing one.
+        const config = setAside
+          ? await loadConfig(values, event.chat_id)
+          : await ensureBase(values, event.chat_id);
         if (!config) return null;
         const found = await findBaseRecord(values, config, rootMessageId, threadId);
         if (found) {
@@ -1456,8 +1522,13 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
             updatedAt: now(),
           };
           register(record);
+          if (setAside) log(`话题此前被搁置，跟踪表里已有记录，改为沿用：${clip(found.title, 60)}`);
           queueMediaSync(values, record, rootMessageId, detail?.messageType);
           return record;
+        }
+        if (setAside) {
+          markAdoptChecked(lookupKey);
+          return null;
         }
         const created = await createRecord(values, config, {
           chatId: event.chat_id,
@@ -2619,6 +2690,7 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     recordFor,
     recordForTopic,
     isConsultation,
+    isSetAside,
     config: (chatId: string, values?: BotValues) => loadConfig(values, chatId),
     createBase,
     verifyBase,
