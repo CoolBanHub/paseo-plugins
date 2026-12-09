@@ -6,7 +6,8 @@ Paseo alongside Claude Code, Codex and ZCode: you can start sessions in
 any project directory, send prompts, rewind to an earlier message to
 withdraw or edit it, watch the timeline (reasoning, tool calls, replies),
 answer permission prompts, and switch models, reasoning effort, dsh Agent
-presets, dsh permission presets and dsh Agent Teams independently.
+presets, dsh permission presets and dsh Agent Teams independently, and see
+which skills a session injects and switch them.
 
 ## How it works
 
@@ -200,6 +201,54 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   Agent Teams and what the session saved after every session open, because
   a resumed session can be registered after its response has left the
   connector.
+- Skills (the `skill` tool and the catalog dsh publishes into the
+  conversation before the model's first step) are shown and selectable: one
+  **注入 Skills** setting per session, and a **Skills** list of every skill
+  the session's dsh resolves.
+  - **注入 Skills** is a composer setting beside 智能体团队, per session and
+    on by default, offered only where the session's dsh composition has a
+    `skill` tool. Like Agent Teams it is a two-choice select (**Skills
+    已开启** / **Skills 已关闭**), so the current choice stays on the
+    composer; the bridge and dsh deal in a boolean, and a write that still
+    sends one is accepted. Unlike Agent Teams the setting is Paseo's own: dsh
+    has no switch for one session's Skill tool, so the bridge plugin takes
+    the tool away with `ctx.tools.restrict`, the service dsh's own preset
+    composition uses, and dsh publishes an empty catalog in place of the old
+    one before the model's next step. dsh's session log records exactly that:
+    a `tool-removal` for `skill`, the next model request going without the
+    tool, and a `skill` call from then on failing with `unknown tool
+    "skill"`. A catalog already published stays in the model's conversation
+    history, as it does when skills change in dsh itself; dsh's replacement
+    message says it supersedes every earlier list. A session opened with the
+    setting off never gets a catalog. Switching it back on restores the tool
+    and dsh publishes the catalog again. Paseo remembers the setting per
+    agent and replays it when the session is reopened, in time for the first
+    prompt, and a subagent started in a session that injects no skills
+    starts without the tool and without a catalog. dsh's refusal fails the
+    change and leaves the setting where it was; each change renders as a
+    timeline notice. The setting is not written to dsh's session log, and
+    dsh Web loads no bridge: a session continued there has its usual tools.
+  - The **Skills** button in a dsh agent's composer and the **dsh Skills**
+    settings screen are one list: the skills the session's dsh resolves,
+    grouped by the source dsh reports (project and user `.agents/skills` and
+    `.dsh/skills`, custom, dsh's bundled and runtime skills), with a switch
+    per skill, a search box and all-at-once actions. The per-skill switches
+    are one list for every dsh session and subagent, kept by this plugin in
+    `<PASEO_HOME>/plugin-data/dsh/skills.json`: dsh has no skill selection of
+    its own, and dsh Web still offers every skill. A switched-off skill keeps
+    its place in dsh's registry and only stops being offered. The bridge
+    registers a same-name entry in the agent's own scope layer that is
+    neither model- nor user-invocable, and dsh's registry lets the nearest
+    layer's entry win, so the next catalog leaves the skill out and a `skill`
+    call for it fails with `skill "name" is not available for model
+    invocation`. Every dsh process this plugin starts reads the list file and
+    follows its changes within a poll, so a change reaches every agent it
+    hosts, subagents included, before its next model step, and each session
+    shows it as a timeline notice. The settings screen, opened with no dsh
+    session, shows what sessions have reported so far. A skill dsh itself
+    keeps from the model is listed as such; switching it changes nothing dsh
+    does. Skills never keep an agent from starting: what dsh refused or
+    failed is logged, and the agent runs with what dsh resolves by itself.
 - Retries and compaction surface as they happen: `llm/retry` becomes a
   warning notice (with the failure's stable code mapped to a short Chinese
   explanation), and `compaction/start|summary|end` becomes Paseo's native
@@ -364,3 +413,13 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
 Run `npm run typecheck` for TypeScript checks. After editing this
 directory, run `paseo plugin reload dsh` to load the changes into the
 daemon.
+
+`tests/dsh-skills-live.mts` is not part of `npm test`. It drives one real
+dsh session (dsh installed, a working model route for the `acp` profile)
+through the provider this plugin registers and spends a few short turns on
+it; what the model was given it reads from dsh's own session log, since a
+model asked what tools it has answers from its memory of earlier turns. Run
+it with `node --experimental-strip-types tests/dsh-skills-live.mts`. It uses
+a scratch `PASEO_HOME` and working directory, so the switched-off list it
+writes is not the one your Paseo reads, and it removes the dsh sessions it
+created.

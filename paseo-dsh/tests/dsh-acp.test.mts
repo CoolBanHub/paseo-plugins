@@ -16,6 +16,7 @@ import {
 } from "@getpaseo/plugin/server/provider";
 import { createDshConnector, enrichPermissionToolCall, revertFilesFromReceiptLog, type DshRevertRegistry } from "../server/dsh-acp.ts";
 import { createDshProvider } from "../server/provider.ts";
+import { DshSkillsService, sessionSkillViews, type DshSkillInfo } from "../server/dsh-skills.ts";
 import {
   DEFAULT_PERMISSION_OPTIONS,
   PERMISSION_LABELS,
@@ -802,6 +803,248 @@ test("the Agent Teams toggle is saved by dsh and reported back through the provi
   }
 });
 
+test("the 注入 Skills setting is switched inside dsh, and the Skills list reads the session through the provider", async () => {
+  const skills = new DshSkillsService(join(home, "plugin-data", "dsh", "skills-test.json"));
+  const dataDir = join(home, "plugin-data", "dsh");
+  const provider = createDshProvider(noLog, skills);
+  const connect = async () => {
+    const connection = await provider.connect({
+      versions: [PROVIDER_PROTOCOL_VERSION],
+      capabilities: PROVIDER_CAPABILITIES,
+      clientInfo: { name: "test", version: "1" },
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => {
+      events.push(event);
+    });
+    return { connection, events };
+  };
+  // The daemon delivers the legacy setting under both option maps. A select
+  // is written as a plain string; a client that cached the older boolean
+  // shape keeps sending a boolean.
+  const selection = (injected: boolean, shape: "string" | "boolean" = "string") => {
+    const value = shape === "string" ? String(injected) : injected;
+    return {
+      providerOptions: { paseo_dsh_skills_inject: value },
+      settings: { paseo_dsh_skills_inject: value },
+    };
+  };
+  const open = (connection: ProviderConnection, sessionId: string, config: Record<string, unknown> = {}) => connection.send({
+    type: "session.open",
+    requestId: `open-${sessionId}`,
+    sessionId,
+    history: "skip",
+    config: {
+      cwd: "/tmp", env: {}, mcpServers: {}, settings: {}, providerOptions: {}, persist: false, mode: "standard",
+      ...config,
+    },
+  });
+  type ConfigEvent = Extract<ProviderEvent, { type: "session.config" }>;
+  const configs = (events: ProviderEvent[]) => events.filter((event): event is ConfigEvent => event.type === "session.config");
+  const skillsSetting = (events: ProviderEvent[]) => {
+    const setting = configs(events).at(-1)?.config.settings?.find((entry) => entry.id === "paseo_dsh_skills_inject");
+    // A select, so the current choice stays on the composer: Paseo draws a
+    // toggle for a provider setting as an icon whose state only shows in a tooltip.
+    return setting?.type === "select" ? setting : undefined;
+  };
+  type NoticeEvent = Extract<ProviderEvent, { type: "session.notice" }>;
+  const notices = (events: ProviderEvent[]) =>
+    events.filter((event): event is NoticeEvent => event.type === "session.notice").map((event) => event.notice);
+  const ready = (events: ProviderEvent[]) =>
+    until(() => events.find((event) => event.type === "session.ready"), "session.ready");
+  const listed: DshSkillInfo[] = [
+    { name: "lark-doc", description: "Docs.", source: "user-agents", path: "/home/u/.agents/skills/lark-doc/SKILL.md", modelInvocable: true, userInvocable: true },
+    { name: "lark-mail", description: "Mail.", source: "user-agents", path: "/home/u/.agents/skills/lark-mail/SKILL.md", modelInvocable: true, userInvocable: true },
+  ];
+  const shadowed = (names: string[]) => listed.map((skill) => names.includes(skill.name) ? { ...skill, modelInvocable: false, userInvocable: false } : skill);
+  const state = (injected: boolean, skillsNow: DshSkillInfo[] = listed) => ({ ok: true, result: { available: true, injected, skills: skillsNow } });
+  const isState = (request: Record<string, unknown>) => request.kind === "skills-state";
+  const completed = (events: ProviderEvent[], requestId: string) =>
+    until(() => events.find((event) => event.type === "request.completed" && event.requestId === requestId), `${requestId} to complete`);
+
+  const first = await connect();
+  try {
+    await open(first.connection, "agent-skills");
+    await ready(first.events);
+    const offered = skillsSetting(first.events);
+    assert.equal(offered?.label, "注入 Skills", "a new session injects skills, behind a setting beside the others");
+    assert.equal(offered?.value, "true");
+    assert.deepEqual(
+      offered?.options.map((option) => option.label),
+      ["Skills 已开启", "Skills 已关闭"],
+      "both choices name the state on the control",
+    );
+    // Every session open has the bridge apply what Paseo saved for the agent.
+    const asked = await answerBridge(isState, state(true));
+    assert.equal(asked?.inject, true);
+    assert.deepEqual(asked?.disabled, [], "the bridge is told the plugin's switched-off list");
+
+    // The Skills list reads the session through the connector hosting it.
+    const reading = skills.list("agent-skills");
+    await answerBridge(isState, state(true));
+    assert.deepEqual(await reading, {
+      skills: sessionSkillViews([], listed),
+      injected: true,
+      supported: true,
+      live: true,
+    });
+    // What it listed is kept for the list shown with no session open.
+    assert.deepEqual(await skills.list(), {
+      skills: sessionSkillViews([], listed),
+      injected: null,
+      supported: true,
+      live: false,
+    });
+
+    // Saving hands the new list to the bridge first, so the answer is what the session runs with.
+    const saving = skills.save({ sessionId: "agent-skills", disabled: ["lark-doc"] });
+    const appliedList = await answerBridge(isState, state(true, shadowed(["lark-doc"])));
+    assert.deepEqual(appliedList?.disabled, ["lark-doc"]);
+    const saved = await saving;
+    assert.deepEqual(saved.skills.map(({ name, enabled, active }) => [name, enabled, active]), [
+      ["lark-doc", false, false],
+      ["lark-mail", true, true],
+    ]);
+    assert.deepEqual([saved.injected, saved.supported, saved.live], [true, true, true]);
+
+    // Paseo's setting takes the session's Skill tool away inside dsh, and says so on the timeline.
+    const turningOff = first.connection.send({
+      type: "session.configure",
+      requestId: "skills-off",
+      sessionId: "agent-skills",
+      changes: selection(false),
+    });
+    const dshSession = await answerBridge((request) => isState(request) && request.inject === false, state(false, shadowed(["lark-doc"])));
+    assert.ok(dshSession, "the switch reaches the bridge");
+    await turningOff;
+    await completed(first.events, "skills-off");
+    assert.equal(skillsSetting(first.events)?.value, "false", "Paseo is shown what the session now runs with");
+    // A notice is addressed by the Paseo session it is shown in.
+    const offNotice = await until(
+      () => notices(first.events).find((notice) => notice.id === "dsh:skills-inject:agent-skills:1"),
+      "the notice of the switch",
+    );
+    assert.match(offNotice.description ?? "", /已关闭：下一步模型请求起不再提供 skills 清单/);
+    const switched = skills.list("agent-skills");
+    await answerBridge(isState, state(false, shadowed(["lark-doc"])));
+    assert.equal((await switched).injected, false);
+
+    // dsh's refusal fails the change and leaves the setting where it was.
+    const turningOn = first.connection.send({
+      type: "session.configure",
+      requestId: "skills-refused",
+      sessionId: "agent-skills",
+      changes: selection(true),
+    });
+    await answerBridge((request) => isState(request) && request.inject === true, { ok: false, error: "scope-local tool cannot be restricted" });
+    await turningOn;
+    const failed = await until(
+      () => first.events.find(
+        (event): event is Extract<ProviderEvent, { type: "request.failed" }> =>
+          event.type === "request.failed" && event.requestId === "skills-refused",
+      ),
+      "the refused change to fail",
+    );
+    assert.equal(failed.error.message, "无法切换 Skills 注入：scope-local tool cannot be restricted");
+    assert.equal(skillsSetting(first.events)?.value, "false");
+
+    // A switch dsh accepts again is announced as its own notice.
+    const backOn = first.connection.send({
+      type: "session.configure",
+      requestId: "skills-on",
+      sessionId: "agent-skills",
+      changes: selection(true),
+    });
+    await answerBridge((request) => isState(request) && request.inject === true, state(true, shadowed(["lark-doc"])));
+    await backOn;
+    await completed(first.events, "skills-on");
+    assert.equal(skillsSetting(first.events)?.value, "true");
+    assert.match(
+      (await until(
+        () => notices(first.events).find((notice) => notice.id === "dsh:skills-inject:agent-skills:3"),
+        "the notice of the switch back on",
+      )).description ?? "",
+      /已开启：下一步模型请求起恢复 skills 清单/,
+    );
+
+    // A write that still names the state as a boolean is read the same way.
+    const legacyOff = first.connection.send({
+      type: "session.configure",
+      requestId: "skills-legacy-off",
+      sessionId: "agent-skills",
+      changes: selection(false, "boolean"),
+    });
+    await answerBridge((request) => isState(request) && request.inject === false, state(false, shadowed(["lark-doc"])));
+    await legacyOff;
+    await completed(first.events, "skills-legacy-off");
+    assert.equal(skillsSetting(first.events)?.value, "false", "a boolean write switches it off too");
+
+    // The bridge announcing a changed list becomes a notice of the live session.
+    const eventFile = readdirSync(dataDir).find((file) => file.startsWith("dsh-events-"));
+    assert.ok(eventFile, "per-process event sidecar exists");
+    appendFileSync(join(dataDir, eventFile!), `${JSON.stringify({
+      n: 1,
+      kind: "skills-change",
+      sessionId: dshSession.sessionId,
+      data: { seq: 7, disabled: ["lark-doc", "lark-mail"] },
+    })}\n`);
+    assert.match(
+      (await until(
+        () => notices(first.events).find((notice) => notice.id === "dsh:skills:agent-skills:7"),
+        "the notice of the changed list",
+      )).description ?? "",
+      /已停用：lark-doc、lark-mail/,
+    );
+  } finally {
+    await first.connection.close();
+  }
+
+  // A session Paseo saved with Skills switched off opens with the bridge applying
+  // that. Paseo replays its saved switch as the session opens, and the connector
+  // asks for the same thing, so both reach the bridge before the session is ready.
+  const second = await connect();
+  try {
+    const opening = open(second.connection, "agent-skills-off", selection(false, "boolean"));
+    const applied: Array<Record<string, unknown> | undefined> = [];
+    for (let index = 0; index < 2; index += 1) {
+      applied.push(await answerBridge((request) => isState(request) && request.inject === false, state(false)));
+    }
+    await opening;
+    await ready(second.events);
+    assert.deepEqual(applied.map((request) => request?.inject), [false, false]);
+    assert.equal(skillsSetting(second.events)?.value, "false", "what an older client saved as a boolean is shown as the choice it is");
+  } finally {
+    await second.connection.close();
+  }
+
+  // A dsh without the Skill tool has no setting, and its list says it.
+  const third = await connect();
+  try {
+    await open(third.connection, "agent-skills-bare");
+    await ready(third.events);
+    assert.ok(skillsSetting(third.events), "shown until the bridge has answered");
+    const bare = { ok: true, result: { available: false, injected: true, skills: [] } };
+    await answerBridge(isState, bare);
+    await until(() => (skillsSetting(third.events) === undefined ? "withdrawn" : undefined), "the setting to be withdrawn");
+    const reading = skills.list("agent-skills-bare");
+    await answerBridge(isState, bare);
+    assert.deepEqual(await reading, { skills: [], injected: true, supported: false, live: true });
+  } finally {
+    await third.connection.close();
+  }
+
+  // A session is read through its connector for as long as its process lives.
+  let gone: Awaited<ReturnType<typeof skills.list>> | undefined;
+  for (const deadline = Date.now() + 5_000; gone === undefined && Date.now() < deadline;) {
+    const result = await skills.list("agent-skills");
+    if (result.live === false) gone = result;
+    else await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.ok(gone, "the closed sessions are released");
+  assert.deepEqual([gone.injected, gone.live], [null, false]);
+  assert.deepEqual(gone.skills.map(({ name, enabled }) => [name, enabled]), [["lark-doc", false], ["lark-mail", true]]);
+});
+
 test("a live prompt becomes rewindable through the provider the plugin registers", async () => {
   const provider = createDshProvider(noLog);
   const connection = await provider.connect({
@@ -1055,7 +1298,12 @@ test("session-open mode context survives async provider dispatch", async () => {
     },
   } as never);
 
-  assert.deepEqual(observed, { cwd: "/workspace/project-a", mode: "full-access", settings: {} });
+  assert.deepEqual(observed, {
+    cwd: "/workspace/project-a",
+    mode: "full-access",
+    settings: {},
+    paseoSessionId: "session",
+  });
 });
 
 test("session-open context reads providerOptions ahead of the deprecated settings", async () => {
@@ -1093,6 +1341,7 @@ test("session-open context reads providerOptions ahead of the deprecated setting
     cwd: "/workspace/project-b",
     mode: undefined,
     settings: { paseo_dsh_permission_preset: "read-only", legacy_only: "kept" },
+    paseoSessionId: "session",
   });
 });
 

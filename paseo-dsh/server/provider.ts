@@ -1,6 +1,7 @@
 import type { ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
 import { createDshConnector, type DshRevertRegistry } from "./dsh-acp.ts";
+import type { DshSkillsService } from "./dsh-skills.ts";
 import { dshCatalogCacheKey } from "./dsh-catalog.ts";
 import { dshPtcTransformer } from "./ptc-present.ts";
 import { dshToolTransformer } from "./tool-present.ts";
@@ -22,7 +23,7 @@ export type DshLog = (message: string, detail?: unknown) => void;
  * dropped transformer, a wrapper left out) then fails a test rather than
  * every session in production.
  */
-export function createDshProvider(log: DshLog): ProviderRegistration {
+export function createDshProvider(log: DshLog, skills?: DshSkillsService): ProviderRegistration {
   // Live dsh sessions by id, for Paseo's native session.revert: every
   // connector stream registers the sessions it hosts.
   const reverts: DshRevertRegistry = new Map();
@@ -50,7 +51,7 @@ export function createDshProvider(log: DshLog): ProviderRegistration {
       dshEventTransformer,
       dshSubagentTransformer,
     ],
-    connector: createDshConnector(log, currentDshSessionLaunchContext, reverts),
+    connector: createDshConnector(log, currentDshSessionLaunchContext, reverts, skills),
   });
 
   // Subagents sit outside history replay: a reopened parent adopts its

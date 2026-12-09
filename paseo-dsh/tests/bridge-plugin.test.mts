@@ -88,6 +88,7 @@ function fakeContext(team?: unknown) {
     get(name: string) {
       if (name === "commands") return commands;
       if (name === "agentTeams") return team;
+      if (name === "workingDirectory") return { ensure: async () => "/tmp" };
       return undefined;
     },
     logger: { warn() {} },
@@ -825,4 +826,239 @@ test("the bridge mirrors Agent Teams and saves Paseo's toggle through dsh's agen
     ok: true,
     result: { available: false, enabled: false, tasks: [] },
   });
+});
+
+test("the bridge shadows switched-off skills, takes a session's Skill tool away, and follows the list file", async (t) => {
+  // Directories and a list file of its own: the bridges above still poll theirs.
+  const skillsRequestDir = join(home, "bridge-requests-skills");
+  const skillsResponseDir = join(home, "bridge-responses-skills");
+  const skillsFile = join(home, "skills-list.json");
+  mkdirSync(skillsRequestDir, { recursive: true });
+  mkdirSync(skillsResponseDir, { recursive: true });
+  const setList = (disabled: string[]) =>
+    writeFileSync(skillsFile, JSON.stringify({ version: 1, disabled, known: {} }));
+  setList([]);
+  const previous = {
+    requests: process.env.DSH_BRIDGE_REQUEST_DIR,
+    responses: process.env.DSH_BRIDGE_RESPONSE_DIR,
+    list: process.env.DSH_SKILLS_FILE,
+  };
+  process.env.DSH_BRIDGE_REQUEST_DIR = skillsRequestDir;
+  process.env.DSH_BRIDGE_RESPONSE_DIR = skillsResponseDir;
+  process.env.DSH_SKILLS_FILE = skillsFile;
+  t.after(() => {
+    process.env.DSH_BRIDGE_REQUEST_DIR = previous.requests;
+    process.env.DSH_BRIDGE_RESPONSE_DIR = previous.responses;
+    if (previous.list === undefined) delete process.env.DSH_SKILLS_FILE;
+    else process.env.DSH_SKILLS_FILE = previous.list;
+  });
+  const responseOf = (requestId: string): Record<string, unknown> | undefined => {
+    try {
+      return JSON.parse(readFileSync(join(skillsResponseDir, `${requestId}.json`), "utf8")) as Record<string, unknown>;
+    } catch {
+      return undefined;
+    }
+  };
+  const ask = (request: Record<string, unknown>) =>
+    writeFileSync(join(skillsRequestDir, `${String(request.requestId)}.json`), JSON.stringify(request));
+  const skillsChanges = () => readEvents().filter((event) => event.kind === "skills-change");
+
+  // A stand-in for dsh's registries: one layer of three skills, the layer of
+  // each agent the bridge's shadows land in, and a tool registry dsh restricts.
+  const layer = [
+    { name: "lark-doc", description: "Docs.", source: "user-agents", path: "/home/u/.agents/skills/lark-doc/SKILL.md" },
+    { name: "lark-mail", description: "Mail.", source: "user-agents", path: "/home/u/.agents/skills/lark-mail/SKILL.md" },
+    { name: "project-tool", description: "Ours.", source: "project-agents", path: "/tmp/.agents/skills/project-tool/SKILL.md" },
+  ];
+  const invocable = { modelInvocable: true, userInvocable: true };
+  const shadows = new Map<string, Map<string, Record<string, unknown>>>();
+  const denied = new Set<string>();
+  const restrictCalls: Array<[string, { deny: string[] }]> = [];
+  const registrations: Array<{ sessionId: string; entry: Record<string, unknown>; disposed: boolean }> = [];
+  const warnings: unknown[][] = [];
+  let restrictRefused = false;
+  let registerFails = false;
+  let noSkillTool = false;
+  // Holds one agent's skill listing, so an application can be caught in flight.
+  let listGate: { sessionId: string; released: Promise<void> } | undefined;
+  const agentOf = (id: string, header: Record<string, unknown> = {}) => ({
+    session: { id, header: { id, ...header } },
+    ctx: {
+      get: (name: string) => name === "skills" ? {
+        // dsh lists the winning entry of each name; the nearest layer wins outright.
+        list: async () => {
+          if (listGate?.sessionId === id) await listGate.released;
+          return layer.map((entry) => ({ ...entry, invocation: invocable }));
+        },
+        snapshot: async () => ({
+          complete: true,
+          skills: layer.map((entry) => {
+            const shadow = shadows.get(id)?.get(entry.name);
+            return shadow
+              ? { ...shadow, provider: "runtime", invocation: { modelInvocable: false, userInvocable: false } }
+              : { ...entry, invocation: invocable };
+          }),
+        }),
+        register: (entry: Record<string, unknown>) => {
+          if (registerFails) throw new Error("registry closed");
+          const mine = shadows.get(id) ?? new Map();
+          shadows.set(id, mine);
+          mine.set(String(entry.name), entry);
+          const record = { sessionId: id, entry, disposed: false };
+          registrations.push(record);
+          return () => {
+            record.disposed = true;
+            mine.delete(String(entry.name));
+          };
+        },
+      } : name === "tools" ? {
+        get: (name: string) => name === "skill" && !noSkillTool && !denied.has(id) ? { name } : undefined,
+        restrict: (filter: { deny: string[] }) => {
+          restrictCalls.push([id, filter]);
+          if (restrictRefused) throw new Error("scope-local tool cannot be restricted");
+          denied.add(id);
+          return () => denied.delete(id);
+        },
+      } : undefined,
+    },
+  });
+  const bridgePath = await generatedBridgePath();
+  const bridge = await import(`${pathToFileURL(bridgePath).href}?v=${Date.now()}-skills`) as { apply(ctx: unknown): void };
+  const fake = fakeContext();
+  fake.ctx.logger = { warn: (...args: unknown[]) => warnings.push(args) };
+  bridge.apply(fake.ctx);
+  const create = (agent: unknown) =>
+    (fake.handlers("agent/created")[0] as (arg: unknown) => Promise<void>)({ agent });
+  const session = "session-skills";
+  await create(agentOf(session));
+  // An empty list leaves the registry alone.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual([registrations, restrictCalls, skillsChanges()], [[], [], []]);
+
+  // A changed list reaches the agent within a poll, as a shadow in its own layer.
+  setList(["lark-doc"]);
+  const change = await until(() => skillsChanges()[0], "the skills-change event");
+  assert.deepEqual([change.kind, change.sessionId, change.data], ["skills-change", session, { seq: 1, disabled: ["lark-doc"] }]);
+  assert.deepEqual(registrations.map(({ sessionId: id, entry, disposed }) => [id, entry, disposed]), [[
+    session,
+    {
+      name: "lark-doc",
+      description: "Docs.",
+      source: "user-agents",
+      path: "/home/u/.agents/skills/lark-doc/SKILL.md",
+      content: "This skill is switched off in Paseo.",
+      invocation: { modelInvocable: false, userInvocable: false },
+    },
+    false,
+  ]]);
+  const listed = (modelInvocable: Record<string, boolean>) => layer.map((entry) => ({
+    ...entry,
+    modelInvocable: modelInvocable[entry.name] ?? true,
+    userInvocable: modelInvocable[entry.name] ?? true,
+  }));
+  const answer = (injected: boolean, skills: ReturnType<typeof listed>) => ({ ok: true, result: { available: true, injected, skills } });
+
+  ask({ kind: "skills-state", requestId: "look-1", sessionId: session });
+  assert.deepEqual(await until(() => responseOf("look-1"), "the state's answer"),
+    answer(true, listed({ "lark-doc": false })));
+
+  // Paseo's 注入 Skills switch takes the session's Skill tool away, and puts it back.
+  ask({ kind: "skills-state", requestId: "off-1", sessionId: session, inject: false });
+  assert.deepEqual(await until(() => responseOf("off-1"), "the switched-off answer"), answer(false, listed({ "lark-doc": false })));
+  assert.deepEqual([restrictCalls, denied.has(session)], [[[session, { deny: ["skill"] }]], true]);
+  ask({ kind: "skills-state", requestId: "off-2", sessionId: session, inject: false });
+  await until(() => responseOf("off-2"), "the second switched-off answer");
+  assert.equal(restrictCalls.length, 1, "switching off what is off restricts nothing again");
+  ask({ kind: "skills-state", requestId: "on-1", sessionId: session, inject: true });
+  assert.deepEqual(await until(() => responseOf("on-1"), "the switched-on answer"), answer(true, listed({ "lark-doc": false })));
+  assert.equal(denied.size, 0);
+  assert.equal(restrictCalls.length, 1);
+
+  // A request naming the list applies it before it answers: lark-doc's shadow
+  // goes, lark-mail's is added. The connector writes the list before it asks,
+  // so the asking session is told here, and the poll has nothing left to say.
+  ask({ kind: "skills-state", requestId: "list-1", sessionId: session, disabled: ["lark-mail"] });
+  assert.deepEqual(await until(() => responseOf("list-1"), "the list's answer"), answer(true, listed({ "lark-mail": false })));
+  assert.deepEqual(registrations.map(({ entry, disposed }) => [entry.name, disposed]), [["lark-doc", true], ["lark-mail", false]]);
+  const requested = skillsChanges()[1];
+  assert.deepEqual([requested.kind, requested.sessionId, requested.data], ["skills-change", session, { seq: 2, disabled: ["lark-mail"] }]);
+
+  // A subagent starts where its parent is: the list is applied to it, and a
+  // parent that injects no skills keeps its whole tree free of them. The file
+  // says what the request above applied, as it does when the connector asks.
+  ask({ kind: "skills-state", requestId: "off-3", sessionId: session, inject: false });
+  await until(() => responseOf("off-3"), "the third switched-off answer");
+  setList(["lark-mail"]);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(skillsChanges().length, 2, "a list the session already runs with is not announced again");
+  const child = agentOf("child-skills", { origin: "subagent", parentSession: session });
+  await create(child);
+  assert.equal(denied.has("child-skills"), true, "the child's Skill tool is taken away with the parent's");
+  assert.ok(registrations.some(({ sessionId: id, entry }) => id === "child-skills" && entry.name === "lark-mail"));
+  await create(agentOf("grandchild-skills", { origin: "subagent", parentSession: "child-skills" }));
+  assert.equal(denied.has("grandchild-skills"), true, "and its child's in turn");
+  // Another session shares the list, and only the list. Opening it is no
+  // change: the list it already runs with, asked for again, announces nothing.
+  await create(agentOf("session-other"));
+  assert.equal(denied.has("session-other"), false);
+  assert.ok(registrations.some(({ sessionId: id, entry }) => id === "session-other" && entry.name === "lark-mail"));
+  ask({ kind: "skills-state", requestId: "open-1", sessionId: "session-other", disabled: ["lark-mail"] });
+  await until(() => responseOf("open-1"), "the opened session's answer");
+  assert.equal(skillsChanges().length, 2);
+
+  // dsh refusing to restrict fails the request and leaves the session as it was.
+  restrictRefused = true;
+  ask({ kind: "skills-state", requestId: "refused", sessionId: "session-other", inject: false });
+  assert.deepEqual(await until(() => responseOf("refused"), "the refused answer"), {
+    ok: false,
+    error: "scope-local tool cannot be restricted",
+  });
+  ask({ kind: "skills-state", requestId: "after-refusal", sessionId: "session-other" });
+  assert.equal(((await until(() => responseOf("after-refusal"), "the answer after the refusal")).result as { injected: boolean }).injected, true);
+  restrictRefused = false;
+
+  // A session whose dsh has no Skill tool has nothing to switch.
+  noSkillTool = true;
+  ask({ kind: "skills-state", requestId: "no-tool", sessionId: "session-other" });
+  const bare = (await until(() => responseOf("no-tool"), "the answer without a tool")).result as { available: boolean };
+  assert.equal(bare.available, false);
+  noSkillTool = false;
+
+  // Two applications can overlap: the list an agent gets at creation is
+  // still waiting for its skill listing when the skill is switched back on
+  // and a request applies the newer list. The newer list wins: the shadow
+  // the first application registers is taken away again, instead of landing
+  // on a skill the list says is on.
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  listGate = { sessionId: "session-race", released };
+  const creating = create(agentOf("session-race"));
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  setList([]);
+  ask({ kind: "skills-state", requestId: "race-1", sessionId: "session-race", disabled: [] });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  release();
+  await creating;
+  assert.deepEqual(await until(() => responseOf("race-1"), "the newer list's answer"), answer(true, listed({})));
+  const racers = () => registrations.filter(({ sessionId }) => sessionId === "session-race");
+  assert.deepEqual(racers().map(({ entry, disposed }) => [entry.name, disposed]), [["lark-mail", true]]);
+  const raceChanges = skillsChanges().filter((event) => event.sessionId === "session-race");
+  assert.deepEqual(raceChanges.map((event) => (event.data as { disabled?: unknown }).disabled), [[]], "taking the shadow away is announced once");
+  listGate = undefined;
+  setList(["lark-mail"]);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+
+  // A registry that fails never keeps an agent from starting, nor a later
+  // change from passing: nothing is announced, and the log says which session.
+  registerFails = true;
+  await create(agentOf("session-late"));
+  const warnedFor = () => warnings
+    .filter((args) => args[0] === "paseo-dsh: skills could not be applied")
+    .map((args) => (args[1] as { sessionId: string }).sessionId);
+  assert.deepEqual(warnedFor(), ["session-late"]);
+  const announced = skillsChanges().length;
+  setList(["lark-doc", "lark-mail", "project-tool"]);
+  await until(() => warnedFor().includes("session-other") ? true : undefined, "the poll's warning");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(skillsChanges().length, announced, "a change that could not be applied is announced nowhere");
 });

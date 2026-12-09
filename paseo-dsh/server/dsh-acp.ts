@@ -37,6 +37,11 @@ import {
   PERMISSION_SETTING_DESCRIPTION,
   PERMISSION_SETTING_ID,
   PERMISSION_SETTING_NAME,
+  SKILLS_SETTING_CATEGORY,
+  SKILLS_SETTING_DESCRIPTION,
+  SKILLS_SETTING_ID,
+  SKILLS_SETTING_NAME,
+  SKILLS_SETTING_OPTIONS,
   TEAM_SETTING_CATEGORY,
   TEAM_SETTING_DESCRIPTION,
   TEAM_SETTING_ID,
@@ -45,6 +50,13 @@ import {
 } from "./dsh-labels.ts";
 import type { DshModeId } from "./dsh-labels.ts";
 import { foldTeamTask, parseTeamTask, type DshTeamBoard } from "./dsh-team.ts";
+import {
+  dshSkillsFile,
+  sessionSkillViews,
+  type DshSkillInfo,
+  type DshSkillsService,
+  type DshSkillsState,
+} from "./dsh-skills.ts";
 import {
   loadProtectedSessionIds,
   removeEmptyProbeSession,
@@ -181,6 +193,9 @@ const toolCalls = new Map();
 const subagentRuns = new Map();
 const startedRuns = new Set();
 const pendingWrites = new Map();
+const skillShadows = new Map();
+const skillDenials = new Map();
+const skillsInject = new Map();
 const controlFile = process.env.DSH_PERMISSION_CONTROL_FILE;
 const catalogFile = process.env.DSH_PERMISSION_CATALOG_FILE;
 const ptcEventFile = process.env.DSH_PTC_EVENT_FILE;
@@ -189,6 +204,12 @@ const requestDir = process.env.DSH_BRIDGE_REQUEST_DIR;
 const responseDir = process.env.DSH_BRIDGE_RESPONSE_DIR;
 const commandCatalogFile = process.env.DSH_COMMAND_CATALOG_FILE;
 const receiptFile = process.env.DSH_RECEIPT_FILE;
+const skillsFile = process.env.DSH_SKILLS_FILE;
+let skillsStamp;
+let skillsDisabled = new Set();
+let appliedSkills;
+let skillsSeq = 0;
+const skillApplies = new Map();
 let questionSeq = 0;
 let pollTick = 0;
 let processingRequests = false;
@@ -974,6 +995,173 @@ async function teamState(ctx, sessionId) {
   return { available: true, enabled, tasks, ...(failure ? { failure } : {}) };
 }
 
+// ---- Skills -------------------------------------------------------------
+// dsh offers every skill its registry resolves and has no selection of its
+// own on the ACP interface. Paseo keeps one list of switched-off skills in a
+// file every bridge reads, and each session has its own 注入 Skills switch.
+
+// The switched-off skills, read again whenever the list file changed.
+function disabledSkills() {
+  if (!skillsFile) return skillsDisabled;
+  let stamp;
+  try {
+    const stats = statSync(skillsFile);
+    stamp = stats.mtimeMs + ":" + stats.size;
+  } catch {
+    return skillsDisabled;
+  }
+  if (stamp === skillsStamp) return skillsDisabled;
+  skillsStamp = stamp;
+  const parsed = readJson(skillsFile);
+  skillsDisabled = new Set(parsed && Array.isArray(parsed.disabled) ? parsed.disabled.filter((name) => typeof name === "string") : []);
+  return skillsDisabled;
+}
+
+function skillRegistry(agent) {
+  try {
+    return agent.ctx.get("skills");
+  } catch {
+    return undefined;
+  }
+}
+
+function disposeQuietly(dispose) {
+  try {
+    dispose();
+  } catch {
+    // The agent's scope went away first and took the entry with it.
+  }
+}
+
+// One application at a time per agent. Two that overlapped, the one an agent
+// gets at creation and a request's with a newer list, would settle in the
+// order their skill listings came back: an older list could land after the
+// newer one and leave a shadow on a skill that was just switched back on.
+function applyDisabledSkills(ctx, agent, disabled) {
+  const sessionId = agent.session.id;
+  const run = (skillApplies.get(sessionId) || Promise.resolve()).catch(() => {}).then(() => shadowSkills(ctx, agent, disabled));
+  skillApplies.set(sessionId, run);
+  const forget = () => {
+    if (skillApplies.get(sessionId) === run) skillApplies.delete(sessionId);
+  };
+  run.then(forget, forget);
+  return run;
+}
+
+// A skill switched off keeps its place in dsh's registry and only stops
+// being invokable: the agent's own scope layer gets a same-name entry that
+// is neither model- nor user-invocable, and dsh's registry lets the nearest
+// layer's entry win outright. True when a shadow was added or removed.
+async function shadowSkills(ctx, agent, disabled) {
+  const skills = skillRegistry(agent);
+  if (!skills || typeof skills.register !== "function" || typeof skills.list !== "function") return false;
+  const sessionId = agent.session.id;
+  const mine = skillShadows.get(sessionId) || new Map();
+  skillShadows.set(sessionId, mine);
+  let changed = false;
+  for (const [name, dispose] of mine) {
+    if (disabled.has(name)) continue;
+    mine.delete(name);
+    disposeQuietly(dispose);
+    changed = true;
+  }
+  if (Array.from(disabled).every((name) => mine.has(name))) return changed;
+  let listed;
+  try {
+    const cwd = await ctx.get("workingDirectory").ensure(agent);
+    listed = await skills.list({ scope: agent, cwd });
+  } catch (error) {
+    ctx.logger.warn("paseo-dsh: skill list unavailable", { sessionId, error });
+    return changed;
+  }
+  for (const entry of Array.isArray(listed) ? listed : []) {
+    if (!entry || typeof entry.name !== "string" || !disabled.has(entry.name) || mine.has(entry.name)) continue;
+    mine.set(entry.name, agent.ctx.get("skills").register({
+      name: entry.name,
+      description: typeof entry.description === "string" ? entry.description : "",
+      ...(typeof entry.source === "string" ? { source: entry.source } : {}),
+      ...(typeof entry.path === "string" ? { path: entry.path } : {}),
+      content: "This skill is switched off in Paseo.",
+      invocation: { modelInvocable: false, userInvocable: false },
+    }));
+    changed = true;
+  }
+  return changed;
+}
+
+// A session's switched-off skills changed, here or in another bridge's
+// process: the connector shows it in that session's timeline.
+function announceSkillsChange(sessionId, disabled) {
+  appendEvent("skills-change", sessionId, { seq: ++skillsSeq, disabled: Array.from(disabled).filter((name) => typeof name === "string").sort() });
+}
+
+// The session's Skill tool, off or on. dsh has no switch for one session's
+// tool; ctx.tools.restrict is the service its own preset composition uses,
+// filed in the agent's scope layer. Without the tool dsh publishes no skills
+// catalog and loads none, before the model's next step.
+function setSkillInjection(ctx, agent, injected) {
+  const sessionId = agent.session.id;
+  const previous = skillDenials.get(sessionId);
+  if (injected) {
+    skillDenials.delete(sessionId);
+    skillsInject.set(sessionId, true);
+    if (previous) disposeQuietly(previous);
+    return;
+  }
+  if (previous) {
+    skillsInject.set(sessionId, false);
+    return;
+  }
+  // Unknown and scope-local names fail here: dsh refuses, and the caller
+  // learns that this session's Skill tool cannot be switched off.
+  skillDenials.set(sessionId, agent.ctx.get("tools").restrict({ deny: ["skill"] }));
+  skillsInject.set(sessionId, false);
+}
+
+// What the connector needs for the Skills toggle and list: whether the
+// session's dsh has a Skill tool, whether it injects skills, and the skills
+// it resolves. What the request asks for is applied before this answers, so
+// the answer is what the session runs with now.
+async function skillsState(ctx, request) {
+  const agent = await liveAgent(request.sessionId);
+  if (!agent) throw new Error("会话尚未就绪，暂时读不到 skills");
+  if (Array.isArray(request.disabled)) {
+    const disabled = new Set(request.disabled.filter((name) => typeof name === "string"));
+    // The connector writes the list before it asks, so a change reaches the
+    // asking session's agent here first and the poll finds nothing left to
+    // announce for it.
+    if (await applyDisabledSkills(ctx, agent, disabled)) announceSkillsChange(agent.session.id, disabled);
+  }
+  if (typeof request.inject === "boolean") setSkillInjection(ctx, agent, request.inject);
+  const sessionId = agent.session.id;
+  let toolVisible = skillDenials.has(sessionId);
+  let entries = [];
+  let failure;
+  try {
+    const tools = agent.ctx.get("tools");
+    if (!toolVisible && tools && typeof tools.get === "function") toolVisible = tools.get("skill", agent) !== undefined;
+    const cwd = await ctx.get("workingDirectory").ensure(agent);
+    const snapshot = await agent.ctx.get("skills").snapshot({ scope: agent, cwd });
+    if (snapshot && Array.isArray(snapshot.skills)) entries = snapshot.skills;
+  } catch (error) {
+    failure = error && error.message ? error.message : String(error);
+    ctx.logger.warn("paseo-dsh: skill catalog unavailable", { sessionId, error });
+  }
+  return {
+    available: toolVisible,
+    injected: skillsInject.get(sessionId) !== false,
+    skills: entries.filter((entry) => entry && typeof entry.name === "string").map((entry) => ({
+      name: entry.name,
+      description: typeof entry.description === "string" ? entry.description : "",
+      source: typeof entry.source === "string" ? entry.source : "",
+      ...(typeof entry.path === "string" ? { path: entry.path } : {}),
+      modelInvocable: Boolean(entry.invocation && entry.invocation.modelInvocable),
+      userInvocable: Boolean(entry.invocation && entry.invocation.userInvocable),
+    })),
+    ...(failure ? { failure } : {}),
+  };
+}
+
 // Commands arrive as request files from the connector.
 async function processRequests(ctx) {
   if (processingRequests || !requestDir || !responseDir) return;
@@ -1044,6 +1232,8 @@ async function processRequests(ctx) {
           await writeCatalog(ctx);
         } else if (request.kind === "team-state") {
           writeJson(responseFile, { ok: true, result: await teamState(ctx, request.sessionId) });
+        } else if (request.kind === "skills-state") {
+          writeJson(responseFile, { ok: true, result: await skillsState(ctx, request) });
         } else {
           writeJson(responseFile, { ok: false, error: "unknown bridge request" });
         }
@@ -1075,6 +1265,20 @@ export function apply(ctx) {
     await applyPermission(ctx, agent, selectedPermissions()[agent.session.id]);
     await writeCatalog(ctx);
     writeCommandCatalog(ctx);
+    // Skills never keep an agent from starting: dsh refused or failed, the
+    // agent runs with what it resolves by itself and the log says why. A
+    // subagent starts where its parent is, so a session that injects no
+    // skills keeps its whole tree free of them.
+    try {
+      const header = agent.session.header;
+      if (header && header.origin === "subagent" && skillsInject.get(header.parentSession) === false) {
+        skillsInject.set(agent.session.id, false);
+      }
+      await applyDisabledSkills(ctx, agent, disabledSkills());
+      setSkillInjection(ctx, agent, skillsInject.get(agent.session.id) !== false);
+    } catch (error) {
+      ctx.logger.warn("paseo-dsh: skills could not be applied", { sessionId: agent.session.id, error });
+    }
   });
 
   const poll = setInterval(() => {
@@ -1082,6 +1286,19 @@ export function apply(ctx) {
     const selections = selectedPermissions();
     for (const entry of permissionAgents) {
       void applyPermission(ctx, entry[1], selections[entry[0]]);
+    }
+    // A changed list reaches every agent this process hosts, subagents
+    // included; the connector turns a change into a timeline notice.
+    const disabled = disabledSkills();
+    if (disabled !== appliedSkills) {
+      appliedSkills = disabled;
+      for (const entry of permissionAgents) {
+        applyDisabledSkills(ctx, entry[1], disabled).then((changed) => {
+          if (changed) announceSkillsChange(entry[0], disabled);
+        }).catch((error) => {
+          ctx.logger.warn("paseo-dsh: skills could not be applied", { sessionId: entry[0], error });
+        });
+      }
     }
     void processRequests(ctx);
     if (pollTick % 10 === 0) writeCommandCatalog(ctx);
@@ -1216,15 +1433,27 @@ function teamConfigOption(enabled: boolean): ConfigOption {
 }
 
 /**
- * Read a Team selection from ACP. The option is a select so Paseo keeps its
- * state on the composer, and ACP sends a select write as a plain string. A
- * boolean is still accepted, because a client that cached the older option
+ * Read an on/off selection from ACP. The option is a select so Paseo keeps
+ * its state on the composer, and ACP sends a select write as a plain string.
+ * A boolean is still accepted, because a client that cached the older option
  * shape keeps sending one.
  */
-function teamSettingValue(value: unknown): boolean | undefined {
+function onOffValue(value: unknown): boolean | undefined {
   if (typeof value === "boolean") return value;
   if (value === "true" || value === "false") return value === "true";
   return undefined;
+}
+
+function skillsConfigOption(injected: boolean): ConfigOption {
+  return {
+    id: SKILLS_SETTING_ID,
+    name: SKILLS_SETTING_NAME,
+    description: SKILLS_SETTING_DESCRIPTION,
+    category: SKILLS_SETTING_CATEGORY,
+    type: "select",
+    currentValue: String(injected),
+    options: SKILLS_SETTING_OPTIONS.map((option) => ({ value: option.value, name: option.name })),
+  };
 }
 
 function permissionConfigOption(
@@ -1251,6 +1480,8 @@ function decorateConfigOptions(
   currentPermission: string,
   // The Team toggle's value; left out where dsh provides no Agent Teams.
   team?: boolean,
+  // The Skills toggle's value; left out where the session's dsh has no skill tool.
+  skills?: boolean,
 ): ConfigOption[] {
   const options = Array.isArray(source) ? source as ConfigOption[] : [];
   const insert = (next: ConfigOption[], setting: ConfigOption): ConfigOption[] => {
@@ -1260,7 +1491,43 @@ function decorateConfigOptions(
     return next;
   };
   const decorated = insert([...options], permissionConfigOption(permissionOptions, currentPermission));
-  return team === undefined ? decorated : insert(decorated, teamConfigOption(team));
+  const withTeam = team === undefined ? decorated : insert(decorated, teamConfigOption(team));
+  return skills === undefined ? withTeam : insert(withTeam, skillsConfigOption(skills));
+}
+
+/** The bridge's answer to `skills-state`; see skillsState in the bridge source. */
+interface BridgeSkills {
+  /** The session's dsh has a Skill tool to switch and list. */
+  available: boolean;
+  injected: boolean;
+  skills: DshSkillInfo[];
+  /** Why the skills could not all be read; what was read is still listed. */
+  failure?: string;
+}
+
+function parseBridgeSkills(value: unknown): BridgeSkills {
+  const state = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const listed = Array.isArray(state.skills) ? state.skills : [];
+  const skills: DshSkillInfo[] = [];
+  for (const entry of listed) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const skill = entry as Record<string, unknown>;
+    if (typeof skill.name !== "string" || !skill.name) continue;
+    skills.push({
+      name: skill.name,
+      description: typeof skill.description === "string" ? skill.description : "",
+      source: typeof skill.source === "string" ? skill.source : "",
+      ...(typeof skill.path === "string" && skill.path ? { path: skill.path } : {}),
+      modelInvocable: skill.modelInvocable === true,
+      userInvocable: skill.userInvocable === true,
+    });
+  }
+  return {
+    available: state.available === true,
+    injected: state.injected !== false,
+    skills,
+    ...(typeof state.failure === "string" ? { failure: state.failure } : {}),
+  };
 }
 
 function writePermissionSelections(file: string, selections: Map<string, string>): void {
@@ -1603,6 +1870,8 @@ export function createDshConnector(
   log: (message: string, detail?: unknown) => void,
   getLaunchContext?: () => DshSessionLaunchContext | undefined,
   reverts?: DshRevertRegistry,
+  // The Skills list every dsh session shares, and the live sessions that resolve it.
+  skills?: DshSkillsService,
 ): AcpConnector {
   const dataDir = join(
     process.env.PASEO_HOME ?? join(process.env.HOME ?? homedir(), ".paseo"),
@@ -1719,6 +1988,8 @@ export function createDshConnector(
     env.DSH_BRIDGE_RESPONSE_DIR = bridgeResponseDir;
     env.DSH_COMMAND_CATALOG_FILE = commandCatalogFile;
     env.DSH_RECEIPT_FILE = receiptFile;
+    // The switched-off skills, read by the bridge inside dsh whenever it changes.
+    env.DSH_SKILLS_FILE = skills?.file ?? dshSkillsFile();
     log("starting dsh acp", {
       node,
       script,
@@ -1833,6 +2104,14 @@ export function createDshConnector(
     const teamSelections = new Map<string, boolean>();
     const teamChanges = new Map<string, number>();
     const teamBoards = new Map<string, DshTeamBoard>();
+    // Skills. What each session's toggle last showed, and how many toggle
+    // requests it received, so a state read a later change overtakes is
+    // discarded. The switched-off skills themselves are the plugin's list.
+    const skillsInject = new Map<string, boolean>();
+    const skillsChanges = new Map<string, number>();
+    // The Paseo session this process was opened for, registered with the
+    // Skills list while the connection lives.
+    let unhostSkills: (() => void) | undefined;
     let currentMode = initialMode;
     const processMode = initialMode;
     let fromAgentController: { enqueue(chunk: AcpStreamMessage): void } | undefined;
@@ -1963,7 +2242,8 @@ export function createDshConnector(
               sessionId?: unknown;
               configId?: unknown;
             } | undefined;
-            if (params?.configId !== PERMISSION_SETTING_ID && params?.configId !== TEAM_SETTING_ID) {
+            if (params?.configId !== PERMISSION_SETTING_ID && params?.configId !== TEAM_SETTING_ID
+              && params?.configId !== SKILLS_SETTING_ID) {
               tracked.set(message.id, {
                 config: true,
                 sessionId: typeof params?.sessionId === "string" ? params.sessionId : undefined,
@@ -2004,7 +2284,7 @@ export function createDshConnector(
             if (params?.configId === TEAM_SETTING_ID) {
               // The bridge applies it inside dsh and answers when the
               // selection is saved; the answer is the session's new options.
-              const requested = teamSettingValue(params.value);
+              const requested = onOffValue(params.value);
               if (typeof params.sessionId !== "string" || requested === undefined) {
                 fromAgentController?.enqueue({
                   jsonrpc: "2.0",
@@ -2014,6 +2294,21 @@ export function createDshConnector(
                 return;
               }
               void setTeamMode(message.id, params.sessionId, requested);
+              return;
+            }
+            if (params?.configId === SKILLS_SETTING_ID) {
+              // The bridge switches the tool inside dsh and answers with the
+              // session's new options; dsh's refusal fails the request.
+              const requested = onOffValue(params.value);
+              if (typeof params.sessionId !== "string" || requested === undefined) {
+                fromAgentController?.enqueue({
+                  jsonrpc: "2.0",
+                  id: message.id,
+                  error: { code: -32602, message: "Skills setting requires a session id and an on/off value" },
+                });
+                return;
+              }
+              void setSkillsInject(message.id, params.sessionId, requested);
               return;
             }
             if (params?.configId === PERMISSION_SETTING_ID) {
@@ -2264,6 +2559,7 @@ export function createDshConnector(
                     catalog.agentTeam?.available === true
                       ? teamSelectionOf(catalog, sessionId, teamSelections)
                       : undefined,
+                    skillsInject.get(sessionId),
                   );
                   update.configOptions = decorated;
                   sessionConfigOptions.set(sessionId, decorated);
@@ -2325,18 +2621,32 @@ export function createDshConnector(
                     ? teamSelectionOf(catalog, sessionId, teamSelections)
                     : undefined;
                   if (team !== undefined) teamSelections.set(sessionId, team);
+                  // The Skills setting opens with what Paseo saved for the
+                  // agent; the bridge's own answer settles whether this dsh
+                  // has the tool at all.
+                  const injected = onOffValue(launchContext?.settings?.[SKILLS_SETTING_ID]) ?? true;
+                  if (!request.probe) skillsInject.set(sessionId, injected);
                   const decorated = decorateConfigOptions(
                     result.configOptions,
                     catalog.options,
                     currentPermission,
                     team,
+                    request.probe ? undefined : injected,
                   );
                   result.configOptions = decorated;
                   sessionConfigOptions.set(sessionId, decorated);
                   log("exposed dsh permission setting", { sessionId, currentPermission });
                   // The bridge may still be registering a resumed session
-                  // above; its own answer settles the toggle's presence and value.
-                  if (!request.probe) void reconcileTeam(sessionId);
+                  // above; its own answer settles the toggles' presence and value.
+                  if (!request.probe) {
+                    void reconcileTeam(sessionId);
+                    void reconcileSkills(sessionId, injected);
+                    // The Skills list of this agent's composer reads this process.
+                    if (skills && launchContext?.paseoSessionId) {
+                      unhostSkills?.();
+                      unhostSkills = skills.host(launchContext.paseoSessionId, { list: () => sessionSkills(sessionId) });
+                    }
+                  }
                 }
               }
               if (request?.config && request.sessionId) {
@@ -2353,6 +2663,7 @@ export function createDshConnector(
                   catalog.agentTeam?.available === true
                     ? teamSelectionOf(catalog, request.sessionId, teamSelections)
                     : undefined,
+                  skillsInject.get(request.sessionId),
                 );
                 result.configOptions = decorated;
                 sessionConfigOptions.set(request.sessionId, decorated);
@@ -2522,6 +2833,9 @@ export function createDshConnector(
         if (reverts?.get(sessionId) === target) reverts.delete(sessionId);
       }
       ownedReverts.clear();
+      // The bridge that would list a session's skills is going away with this process.
+      unhostSkills?.();
+      unhostSkills = undefined;
       // Unblock questions owned by this connector that are still waiting on
       // a client which just went away.
       cancelAllDshQuestions(bridgeId);
@@ -2825,7 +3139,7 @@ export function createDshConnector(
      * rewind's.
      */
     async function bridgeRequest(
-      kind: "rewind" | "locate" | "team-mode" | "team-state",
+      kind: "rewind" | "locate" | "team-mode" | "team-state" | "skills-state",
       sessionId: string,
       fields: Record<string, unknown>,
       options: { timeoutMs?: number; timeoutMessage?: string; failedMessage?: string } = {},
@@ -2858,7 +3172,9 @@ export function createDshConnector(
         const message = typeof response.error === "string"
           ? response.error
           : options.failedMessage ?? "回退失败，会话未改动";
-        log(kind.startsWith("team-") ? "team request rejected" : "rewind rejected", { sessionId, kind, error: message });
+        log(kind.startsWith("team-") ? "team request rejected"
+          : kind.startsWith("skills-") ? "skills request rejected"
+            : "rewind rejected", { sessionId, kind, error: message });
         throw new Error(message);
       }
       return response;
@@ -2897,10 +3213,19 @@ export function createDshConnector(
     // through ctx.agentTeams, so it survives a reopen and dsh Web sees it
     // too. The connector only shows it and reports what dsh answered.
 
-    /** The session's options with its Team toggle set to `enabled`, or without a toggle. */
-    function teamDecoratedOptions(sessionId: string, enabled: boolean | undefined): ConfigOption[] {
-      const others = (sessionConfigOptions.get(sessionId) ?? []).filter((option) => option.id !== TEAM_SETTING_ID);
-      return enabled === undefined ? others : [...others, teamConfigOption(enabled)];
+    /**
+     * The session's options with this plugin's toggles as given, in the order
+     * they follow the permission preset; a toggle that is `undefined` is
+     * removed.
+     */
+    function pluginOptions(sessionId: string, team: boolean | undefined, skills: boolean | undefined): ConfigOption[] {
+      const others = (sessionConfigOptions.get(sessionId) ?? [])
+        .filter((option) => option.id !== TEAM_SETTING_ID && option.id !== SKILLS_SETTING_ID);
+      return [
+        ...others,
+        ...(team === undefined ? [] : [teamConfigOption(team)]),
+        ...(skills === undefined ? [] : [skillsConfigOption(skills)]),
+      ];
     }
 
     /** Push the options a session is shown with as a config_option_update. */
@@ -2925,7 +3250,7 @@ export function createDshConnector(
 
     /** Show the toggle as `enabled`, or drop it when undefined; publish the change. */
     function showTeam(sessionId: string, enabled: boolean | undefined): void {
-      sessionConfigOptions.set(sessionId, teamDecoratedOptions(sessionId, enabled));
+      sessionConfigOptions.set(sessionId, pluginOptions(sessionId, enabled, skillsInject.get(sessionId)));
       if (enabled === undefined) teamSelections.delete(sessionId);
       else teamSelections.set(sessionId, enabled);
       publishSessionConfig(sessionId);
@@ -2974,18 +3299,21 @@ export function createDshConnector(
       }
     }
 
+    /** Answer one config request of ours, with the session's options or the reason it failed. */
+    function respondConfig(
+      requestId: string | number,
+      answer: { result: { configOptions: ConfigOption[] } } | { error: { code: number; message: string } },
+    ): void {
+      if (!fromAgentController) return;
+      try {
+        fromAgentController.enqueue({ jsonrpc: "2.0", id: requestId, ...answer });
+      } catch {
+        // The stream is gone, and so is the request.
+      }
+    }
+
     /** Apply Paseo's Team toggle inside dsh, then answer the config request. */
     async function setTeamMode(requestId: string | number, sessionId: string, enabled: boolean): Promise<void> {
-      const respond = (
-        answer: { result: { configOptions: ConfigOption[] } } | { error: { code: number; message: string } },
-      ) => {
-        if (!fromAgentController) return;
-        try {
-          fromAgentController.enqueue({ jsonrpc: "2.0", id: requestId, ...answer });
-        } catch {
-          // The stream is gone, and so is the request.
-        }
-      };
       teamChanges.set(sessionId, (teamChanges.get(sessionId) ?? 0) + 1);
       let state: { enabled?: unknown } | undefined;
       try {
@@ -2995,7 +3323,7 @@ export function createDshConnector(
           failedMessage: "切换智能体团队失败",
         })).result as { enabled?: unknown } | undefined;
       } catch (error) {
-        respond({
+        respondConfig(requestId, {
           error: {
             code: -32603,
             message: `无法切换智能体团队：${error instanceof Error ? error.message : String(error)}`,
@@ -3005,8 +3333,98 @@ export function createDshConnector(
       }
       const current = state?.enabled === true;
       showTeam(sessionId, current);
-      respond({ result: { configOptions: sessionConfigOptions.get(sessionId) ?? [] } });
+      respondConfig(requestId, { result: { configOptions: sessionConfigOptions.get(sessionId) ?? [] } });
       log("changed dsh agent team", { sessionId, enabled: current });
+    }
+
+    // ---- Skills -------------------------------------------------------------
+    // Which skills are switched off is the plugin's own list, one for every
+    // dsh session, and the bridge inside dsh applies it. Each session also
+    // has its 注入 Skills switch, which takes the session's Skill tool away
+    // and with it the catalog dsh publishes before each model step.
+
+    /** The session's skills from the bridge, which applies `fields` before it answers. */
+    async function readSkills(sessionId: string, fields: Record<string, unknown> = {}): Promise<BridgeSkills> {
+      const response = await bridgeRequest("skills-state", sessionId, {
+        disabled: skills?.disabled() ?? [],
+        ...fields,
+      }, {
+        timeoutMs: 15_000,
+        timeoutMessage: "读取 skills 超时",
+        failedMessage: "读取 skills 失败",
+      });
+      return parseBridgeSkills(response.result);
+    }
+
+    /** The session's skills for its Skills list; what it listed is kept for the list shown with no session open. */
+    async function sessionSkills(sessionId: string): Promise<DshSkillsState> {
+      const state = await readSkills(sessionId);
+      skills?.note(state.skills);
+      if (state.failure) {
+        // dsh resolved what it could; one skill it could not read about is no reason to hide the rest.
+        if (state.skills.length === 0) throw new Error(state.failure);
+        log("skills partly unreadable", { sessionId, error: state.failure });
+      }
+      return {
+        skills: sessionSkillViews(skills?.disabled() ?? [], state.skills),
+        injected: state.injected,
+        supported: state.available,
+      };
+    }
+
+    /** Show the toggle as `injected`, or drop it when undefined; publish the change. */
+    function showSkills(sessionId: string, injected: boolean | undefined): void {
+      if (injected === undefined) skillsInject.delete(sessionId);
+      else skillsInject.set(sessionId, injected);
+      sessionConfigOptions.set(sessionId, pluginOptions(sessionId, teamSelections.get(sessionId), injected));
+      publishSessionConfig(sessionId);
+    }
+
+    /**
+     * Have the bridge apply the selection a session opened with, and say
+     * whether its dsh has a Skill tool: without one there is no toggle.
+     */
+    async function reconcileSkills(sessionId: string, injected: boolean): Promise<void> {
+      const changes = skillsChanges.get(sessionId) ?? 0;
+      let state: BridgeSkills | undefined;
+      try {
+        state = await readSkills(sessionId, { inject: injected });
+      } catch (error) {
+        log("skills request rejected", { sessionId, error: String(error) });
+        // dsh may refuse to switch this session's tool off; what it has is still asked for.
+        try {
+          state = await readSkills(sessionId);
+        } catch {
+          // The bridge is gone or silent; the toggle keeps what it opened with.
+          return;
+        }
+      }
+      // A toggle request that started meanwhile reports its own outcome.
+      if ((skillsChanges.get(sessionId) ?? 0) !== changes) return;
+      showSkills(sessionId, state.available ? state.injected : undefined);
+    }
+
+    /** Switch the session's Skill tool inside dsh, then answer the config request. */
+    async function setSkillsInject(requestId: string | number, sessionId: string, enabled: boolean): Promise<void> {
+      const change = (skillsChanges.get(sessionId) ?? 0) + 1;
+      skillsChanges.set(sessionId, change);
+      let state: BridgeSkills;
+      try {
+        state = await readSkills(sessionId, { inject: enabled });
+      } catch (error) {
+        respondConfig(requestId, {
+          error: {
+            code: -32603,
+            message: `无法切换 Skills 注入：${error instanceof Error ? error.message : String(error)}`,
+          },
+        });
+        return;
+      }
+      const current = state.injected;
+      showSkills(sessionId, state.available ? current : undefined);
+      emitDshEvent(sessionId, "skills-inject", { enabled: current, change });
+      respondConfig(requestId, { result: { configOptions: sessionConfigOptions.get(sessionId) ?? [] } });
+      log("changed dsh skills injection", { sessionId, injected: current });
     }
 
     /** The provider's handle on one dsh session this process hosts. */

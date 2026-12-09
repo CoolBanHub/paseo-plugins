@@ -1,6 +1,7 @@
 import type { AcpTransformer, AcpVendorUpdate } from "@getpaseo/plugin/server/acp";
 import type { ProviderNotice, ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import { dshFailurePresentation } from "./dsh-error-present.ts";
+import { skillsChangeUpdate, skillsInjectUpdate } from "./dsh-skills.ts";
 import { parseTeamTask, teamBoardUpdate, teamModeUpdate } from "./dsh-team.ts";
 
 /**
@@ -438,6 +439,16 @@ export function dshEventUpdates(
           .map(parseTeamTask)
           .filter((task): task is NonNullable<typeof task> => task !== undefined),
       );
+    // Skills: the plugin's list changed while the session was open, and the
+    // session's own 注入 Skills switch was flipped.
+    case "skills-change":
+      return skillsChangeUpdate(
+        sessionId,
+        Array.isArray(data.disabled) ? data.disabled.filter((name): name is string => typeof name === "string") : [],
+        typeof data.seq === "number" ? data.seq : undefined,
+      );
+    case "skills-inject":
+      return skillsInjectUpdate(sessionId, data.enabled === true, typeof data.change === "number" ? data.change : undefined);
     case "working-directory": {
       const cwd = text(data.cwd);
       return cwd

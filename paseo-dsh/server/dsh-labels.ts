@@ -1,8 +1,8 @@
 /**
  * Presentation tables this plugin hardcodes into discovery results: the
- * Agent mode list, the permission preset setting and the Agent Teams
- * toggle. Labels mirror the dsh desktop app's zh-CN strings; the
- * accompanying values are dsh-protocol level and are forwarded to dsh
+ * Agent mode list, the permission preset setting, the Agent Teams toggle
+ * and the Skills toggle. Labels mirror the dsh desktop app's zh-CN strings;
+ * the accompanying values are dsh-protocol level and are forwarded to dsh
  * verbatim, never parsed back from labels.
  */
 
@@ -52,6 +52,17 @@ export const TEAM_SETTING_OPTIONS = [
   { value: "false", name: "团队已关闭" },
 ] as const;
 
+// The same label as the ZCode plugin's switch, so one wording serves both.
+// A select for the same reason as Agent Teams above.
+export const SKILLS_SETTING_ID = "paseo_dsh_skills_inject";
+export const SKILLS_SETTING_CATEGORY = "dsh_skills";
+export const SKILLS_SETTING_NAME = "注入 Skills";
+export const SKILLS_SETTING_DESCRIPTION = "把可用 skills 的清单放进模型上下文，并让模型能按需加载 skill。";
+export const SKILLS_SETTING_OPTIONS = [
+  { value: "true", name: "Skills 已开启" },
+  { value: "false", name: "Skills 已关闭" },
+] as const;
+
 /**
  * Everything from this file that surfaces through catalog discovery. dsh
  * Catalog cache keys hash this fingerprint, so editing any label here (or
@@ -73,5 +84,11 @@ export const dshCatalogShape = JSON.stringify({
     name: TEAM_SETTING_NAME,
     description: TEAM_SETTING_DESCRIPTION,
     options: TEAM_SETTING_OPTIONS,
+  },
+  skillsSetting: {
+    id: SKILLS_SETTING_ID,
+    name: SKILLS_SETTING_NAME,
+    description: SKILLS_SETTING_DESCRIPTION,
+    options: SKILLS_SETTING_OPTIONS,
   },
 });

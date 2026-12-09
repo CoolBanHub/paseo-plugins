@@ -5,6 +5,8 @@ export interface DshSessionLaunchContext {
   cwd: string;
   mode?: string;
   settings?: Readonly<Record<string, unknown>>;
+  /** The Paseo session being opened, for what the provider keeps per session. */
+  paseoSessionId?: string;
 }
 
 const launchContext = new AsyncLocalStorage<DshSessionLaunchContext>();
@@ -36,6 +38,7 @@ export function withDshSessionLaunchContext(provider: ProviderRegistration): Pro
               cwd: input.config.cwd,
               mode: input.config.mode,
               settings: { ...settings, ...providerOptions },
+              paseoSessionId: input.sessionId,
             },
             () => connection.send(input),
           );

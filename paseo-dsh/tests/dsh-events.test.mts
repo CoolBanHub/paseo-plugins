@@ -105,6 +105,39 @@ test("goal changes become a stable Goal row", () => {
   assert.equal(clearedItem?.type === "tool_call" && clearedItem.status, "completed");
 });
 
+test("a changed Skills list and the 注入 Skills switch become notices", () => {
+  assert.deepEqual(map("skills-change", { seq: 3, disabled: ["lark-doc", "lark-mail"] }), [{
+    type: "notice",
+    notice: {
+      id: "dsh:skills:paseo-session:3",
+      severity: "info",
+      title: "Skills",
+      description: "已停用：lark-doc、lark-mail",
+    },
+  }]);
+  // A long list is cut, and names that are not strings are left out.
+  const many = map("skills-change", { seq: 4, disabled: Array.from({ length: 60 }, (_, index) => `skill-${index}`) })[0];
+  const text = many?.type === "notice" ? many.notice.description ?? "" : "";
+  assert.ok(text.startsWith("已停用：skill-0、skill-1、") && text.endsWith("…"));
+  assert.equal(text.length, "已停用：".length + 400 + 1);
+  const cleared = map("skills-change", { seq: 5, disabled: [] })[0];
+  assert.equal(cleared?.type === "notice" && cleared.notice.id, "dsh:skills:paseo-session:5");
+  assert.equal(cleared?.type === "notice" && cleared.notice.description, "停用的 skills 已全部恢复");
+
+  assert.deepEqual(map("skills-inject", { enabled: false, change: 2 }), [{
+    type: "notice",
+    notice: {
+      id: "dsh:skills-inject:paseo-session:2",
+      severity: "info",
+      title: "注入 Skills",
+      description: "已关闭：下一步模型请求起不再提供 skills 清单和 Skill 工具",
+    },
+  }]);
+  const on = map("skills-inject", { enabled: true })[0];
+  assert.equal(on?.type === "notice" && on.notice.id, "dsh:skills-inject:paseo-session");
+  assert.equal(on?.type === "notice" && on.notice.description, "已开启：下一步模型请求起恢复 skills 清单");
+});
+
 test("a Team selection becomes a notice and the task board one stable row", () => {
   assert.deepEqual(map("team-mode", { enabled: true, seq: 12 }), [{
     type: "notice",
