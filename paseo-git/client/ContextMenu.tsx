@@ -80,7 +80,9 @@ export function ContextMenuModal({
     setPendingKey(item.key);
     onOpenChange(false);
     // Let the modal close before the action fires its own busy/toast state.
-    setImmediate(item.onPress);
+    // Not setImmediate: the web host does not define it, and every menu item
+    // then closed the menu and did nothing.
+    setTimeout(item.onPress, 0);
   };
 
   const sections: MenuItem[][] = [];
