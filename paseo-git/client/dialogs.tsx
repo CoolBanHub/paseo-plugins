@@ -4,6 +4,8 @@ import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/react-native";
 import { mixWithBackground } from "./colors";
 import { dialogWidth } from "./filters";
 import { HoverPressable, MONO_FONT, type PanelTheme, useInputMetrics, useTouchLayout } from "./parts";
+import { describeDrift, integrateAction, type Integration } from "./integrate";
+import type { BranchGap } from "../shared/types";
 
 /** Modal-based create/confirm dialogs shared by the branch pane sections. */
 
@@ -212,6 +214,159 @@ export function ConfirmDialog({
               onPress={() => {
                 onOpenChange(false);
                 onConfirm(force);
+              }}
+            />
+          </DialogFooter>
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// integrate the remote commits: a refused push, or a pull that cannot fast-forward
+// ---------------------------------------------------------------------------
+
+/** One selectable way to integrate the remote commits; the whole row is the tap target. */
+function ChoiceRow({
+  theme,
+  selected,
+  onSelect,
+  label,
+  hint,
+}: {
+  theme: PanelTheme;
+  selected: boolean;
+  onSelect: () => void;
+  label: string;
+  hint: string;
+}) {
+  const touch = useTouchLayout();
+  const size = touch ? 18 : 13;
+  return (
+    <HoverPressable
+      accessibilityRole="radio"
+      accessibilityLabel={label}
+      onPress={onSelect}
+      style={({ hovered }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+        paddingHorizontal: 8,
+        paddingVertical: touch ? 9 : 6,
+        borderRadius: 6,
+        borderWidth: 1,
+        borderColor: selected ? theme.colors.accent : theme.colors.border,
+        backgroundColor: selected
+          ? mixWithBackground(theme.colors.accent, theme.colors.surface0, 0.88)
+          : hovered
+            ? theme.colors.surface1
+            : "transparent",
+      })}
+    >
+      <View
+        style={{
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          borderWidth: 1,
+          borderColor: selected ? theme.colors.accent : theme.colors.border,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        {selected ? (
+          <View style={{ width: size / 2.5, height: size / 2.5, borderRadius: size / 2, backgroundColor: theme.colors.accent }} />
+        ) : null}
+      </View>
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: touch ? 12.5 : 11, fontWeight: selected ? "600" : "400" }}>
+          {label}
+        </Text>
+        <Text numberOfLines={2} style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11 : 9.5 }}>
+          {hint}
+        </Text>
+      </View>
+    </HoverPressable>
+  );
+}
+
+/**
+ * Asks how to integrate the commits each side of the upstream holds — rebase
+ * (linear history) or merge (a merge commit) — after a push the remote refused,
+ * or for a pull that cannot fast-forward. Both run `git pull`, which
+ * autostashes uncommitted changes around it; a refused push follows once the
+ * integration went through without conflicts.
+ */
+export function IntegrateDialog({
+  theme,
+  open,
+  onOpenChange,
+  gap,
+  pushAfter,
+  onIntegrate,
+}: {
+  theme: PanelTheme;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** How far the branch and its upstream drifted; the way to close it is the user's call. */
+  gap: BranchGap | null;
+  /** A refused push is waiting: it follows the integration. */
+  pushAfter: boolean;
+  onIntegrate: (strategy: Integration) => void;
+}) {
+  const [choice, setChoice] = useState<Integration>("merge");
+  const touch = useTouchLayout();
+  useEffect(() => {
+    // Preselect what a plain `git pull` would do on this branch.
+    if (open && gap) setChoice(gap.pullRebase ? "rebase" : "merge");
+  }, [open, gap]);
+
+  const copy = gap ? describeDrift(gap, pushAfter) : null;
+  const action = gap ? integrateAction(gap, pushAfter, choice) : null;
+
+  return (
+    <Modal
+      open={open}
+      onOpenChange={onOpenChange}
+      title={copy?.title ?? ""}
+      icon={<Icon name="TriangleAlert" size={16} color={theme.colors.statusWarning} />}
+    >
+      <Modal.Content scrollable={false}>
+        <View style={{ paddingVertical: 6, gap: 10, width: dialogWidth(400) }}>
+          <Text style={{ color: theme.colors.foreground, fontSize: touch ? 13 : 11.5, lineHeight: touch ? 20 : 17 }}>
+            {copy?.message}
+          </Text>
+          {(gap?.ahead ?? 0) > 0 ? (
+            <View style={{ gap: 6 }}>
+              <ChoiceRow
+                theme={theme}
+                selected={choice === "rebase"}
+                onSelect={() => setChoice("rebase")}
+                label="变基"
+                hint="git pull --rebase：本地提交接到远端提交之后，历史保持线性"
+              />
+              <ChoiceRow
+                theme={theme}
+                selected={choice === "merge"}
+                onSelect={() => setChoice("merge")}
+                label="合并"
+                hint="git pull --no-rebase：保留两边的提交，另生成一个合并提交"
+              />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11 : 9.5 }}>
+                有未提交的改动时会先自动贮藏，完成后恢复。
+              </Text>
+            </View>
+          ) : null}
+
+          <DialogFooter theme={theme}>
+            <DialogButton theme={theme} label="取消" kind="ghost" onPress={() => onOpenChange(false)} />
+            <DialogButton
+              theme={theme}
+              label={action?.label ?? ""}
+              onPress={() => {
+                onOpenChange(false);
+                if (action) onIntegrate(action.strategy);
               }}
             />
           </DialogFooter>

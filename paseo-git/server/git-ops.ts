@@ -16,6 +16,7 @@ import type {
   ActionResult,
   BranchEntry,
   BranchesResult,
+  BranchGap,
   ChangeEntry,
   ChangesResult,
   CommitDetail,
@@ -26,6 +27,7 @@ import type {
   LocalBranchEntry,
   LogResult,
   PathsResult,
+  PullStrategy,
   RawError,
   RecentMessagesResult,
   RepoCandidate,
@@ -45,6 +47,7 @@ export type {
   ActionResult,
   BranchEntry,
   BranchesResult,
+  BranchGap,
   ChangeEntry,
   ChangesResult,
   CommitDetail,
@@ -55,6 +58,7 @@ export type {
   LocalBranchEntry,
   LogResult,
   PathsResult,
+  PullStrategy,
   RawError,
   RecentMessagesResult,
   RepoCandidate,
@@ -128,6 +132,17 @@ export function describeError(err: unknown): string {
 }
 
 /**
+ * Everything git printed before a command runChecked wrapped failed.
+ * describeError keeps four lines for a toast, and what a hook (Git LFS upload
+ * progress, a test runner) writes to stderr comes first, which can push git's
+ * own verdict past them.
+ */
+export function fullStderr(err: unknown): string | null {
+  const stderr = (err as { cause?: { stderr?: unknown } } | null)?.cause?.stderr;
+  return typeof stderr === "string" ? stderr : null;
+}
+
+/**
  * Global options carried by every invocation. git quotes non-ASCII paths as
  * C-style octal escapes by default (`core.quotepath`), which turns Chinese
  * filenames into mojibake; print them verbatim instead.
@@ -138,8 +153,8 @@ async function runChecked(run: GitRun, args: readonly string[], cwd: string, tim
   try {
     return await run([...GIT_GLOBAL_ARGS, ...args], cwd, timeoutMs);
   } catch (err) {
-    //execFile rejects on non-zero exits; surface git's own words.
-    throw new Error(describeError(err));
+    //execFile rejects on non-zero exits; surface git's own words, keeping the whole output on `cause`.
+    throw new Error(describeError(err), { cause: err });
   }
 }
 
@@ -980,10 +995,30 @@ export async function gitTagDelete(run: GitRun, cwd: string, name: string): Prom
 export async function gitFetch(run: GitRun, cwd: string): Promise<ActionResult> {
   try {
     const root = (await runChecked(run, ["rev-parse", "--show-toplevel"], cwd)).trim();
-    await runChecked(run, ["fetch", "--prune"], root, 120_000);
+    await fetchAll(run, root);
     return { ok: true, error: null, message: "已从远端获取更新" };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err), message: null };
+  }
+}
+
+/** Refresh every remote-tracking ref (pruning gone ones); the fetch button and the push diagnosis share it. */
+async function fetchAll(run: GitRun, root: string): Promise<void> {
+  await runChecked(run, ["fetch", "--prune"], root, 120_000);
+}
+
+/** Commits in a revision range such as `HEAD..origin/main`. */
+async function countCommits(run: GitRun, cwd: string, range: string): Promise<number> {
+  const text = await runChecked(run, ["rev-list", "--count", range], cwd);
+  return Number.parseInt(text.trim(), 10) || 0;
+}
+
+/** The current branch's upstream, short-named like `origin/main`; null without one. */
+async function upstreamOf(run: GitRun, root: string): Promise<string | null> {
+  try {
+    return (await runChecked(run, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], root)).trim();
+  } catch {
+    return null; // branch.<name>.remote / .merge not configured yet
   }
 }
 
@@ -1029,36 +1064,150 @@ async function headOrNull(run: GitRun, cwd: string): Promise<string | null> {
   }
 }
 
+export interface PullResult extends ActionResult {
+  /**
+   * True when a merge/rebase pull stopped on conflicts — a paused sequence, or
+   * changes git autostashed that conflicted while it restored them. Whatever
+   * was meant to follow the pull must wait for the user.
+   */
+  conflicts: boolean;
+  /** Set when a fast-forward-only pull found the branch and its upstream diverged. */
+  diverged: BranchGap | null;
+}
+
 /**
- * Pull fast-forwards only, so the panel can describe the result itself: git's
- * stdout is a full per-file diffstat, far too noisy for a toast (and it used to
- * leak octal-escaped paths).
+ * The default pull fast-forwards only, so the panel can describe the result
+ * itself: git's stdout is a full per-file diffstat, far too noisy for a toast
+ * (and it used to leak octal-escaped paths). `merge` / `rebase` also integrate
+ * commits the remote holds; see pullIntegrating.
  */
-export async function gitPull(run: GitRun, cwd: string): Promise<ActionResult> {
+export async function gitPull(run: GitRun, cwd: string, strategy: PullStrategy = "ff-only"): Promise<PullResult> {
+  const failed = (error: string): PullResult => ({ ok: false, error, message: null, conflicts: false, diverged: null });
+  if (strategy !== "ff-only") return pullIntegrating(run, cwd, strategy);
+  let root: string;
   try {
-    const root = (await runChecked(run, ["rev-parse", "--show-toplevel"], cwd)).trim();
+    root = (await runChecked(run, ["rev-parse", "--show-toplevel"], cwd)).trim();
+  } catch (err) {
+    return failed(err instanceof Error ? err.message : String(err));
+  }
+  try {
     const before = await headOrNull(run, root);
     await runChecked(run, ["pull", "--ff-only"], root, 120_000);
     const after = (await runChecked(run, ["rev-parse", "HEAD"], root)).trim();
     if (before === null) {
       // Empty repository: the pull seeded the first commits.
-      return { ok: true, error: null, message: `已拉取到 ${after.slice(0, 8)}` };
+      return { ok: true, error: null, message: `已拉取到 ${after.slice(0, 8)}`, conflicts: false, diverged: null };
     }
     if (before === after) {
-      return { ok: true, error: null, message: "已是最新，没有可拉取的提交" };
+      return { ok: true, error: null, message: "已是最新，没有可拉取的提交", conflicts: false, diverged: null };
     }
-    const countText = await runChecked(run, ["rev-list", "--count", `${before}..${after}`], root);
-    const commits = Number.parseInt(countText.trim(), 10) || 0;
+    const commits = await countCommits(run, root, `${before}..${after}`);
     const statText = await runChecked(run, ["diff", "--no-ext-diff", "--shortstat", before, after], root);
-    return { ok: true, error: null, message: formatPullSummary(before, after, commits, parseShortStat(statText)) };
+    return {
+      ok: true,
+      error: null,
+      message: formatPullSummary(before, after, commits, parseShortStat(statText)),
+      conflicts: false,
+      diverged: null,
+    };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err), message: null };
+    const result = failed(err instanceof Error ? err.message : String(err));
+    const diverged = await divergedGap(run, root);
+    if (diverged === null) return result;
+    return {
+      ...result,
+      diverged,
+      error: `本地与 ${diverged.upstream} 分叉：本地有 ${diverged.ahead} 个提交未推送，远端另有 ${diverged.behind} 个提交，无法只快进`,
+    };
   }
+}
+
+/**
+ * The gap when a fast-forward pull cannot work: both sides hold commits the
+ * other lacks. The pull fetched before it refused, so the tracking ref is
+ * current and the counts need no network. Null whenever that is not the story.
+ */
+async function divergedGap(run: GitRun, root: string): Promise<BranchGap | null> {
+  try {
+    const upstream = await upstreamOf(run, root);
+    if (upstream === null) return null;
+    const counts = await drift(run, root, upstream);
+    if (counts === null || counts.behind === 0 || counts.ahead === 0) return null;
+    const branch = (await runChecked(run, ["rev-parse", "--abbrev-ref", "HEAD"], root)).trim();
+    return { upstream, ...counts, pullRebase: await pullRebaseConfigured(run, root, branch) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `git pull --rebase` / `--no-rebase` with the uncommitted changes autostashed
+ * around it, so the panel can integrate a remote that moved on in one step.
+ * Like merge/rebase it reports a conflict pause as success-shaped
+ * (`conflicts: true`) for the banner. Restoring the autostash can conflict
+ * too, and git still exits 0 there, so the unmerged paths have the last word.
+ */
+async function pullIntegrating(run: GitRun, cwd: string, strategy: "merge" | "rebase"): Promise<PullResult> {
+  const failed = (error: string): PullResult => ({ ok: false, error, message: null, conflicts: false, diverged: null });
+  const rootInfo = await gitRoot(run, cwd);
+  if ("error" in rootInfo) return failed(rootInfo.error);
+  const root = rootInfo.root;
+  const upstream = await upstreamOf(run, root);
+  const target = upstream ?? "上游";
+  // With nothing of ours to replay, `pull --rebase` merely fast-forwards.
+  const action =
+    upstream !== null && (await drift(run, root, upstream))?.ahead === 0
+      ? "快进到"
+      : strategy === "rebase"
+        ? "变基到"
+        : "合并";
+  const done = `已${action} ${target}`;
+  const paused = await runSequencer(
+    run,
+    root,
+    strategy,
+    ["pull", strategy === "rebase" ? "--rebase" : "--no-rebase", "--autostash"],
+    done,
+    `${action} ${target} 遇到冲突，请解决后继续`,
+  );
+  if (paused.conflicts) {
+    // Until the sequence ends the parked changes are in neither the working tree nor the stash list.
+    const parked = await autostashParked(run, root, strategy);
+    return {
+      ...paused,
+      diverged: null,
+      message: parked ? `${paused.message}；未提交的改动已自动收起，继续或中止后恢复` : paused.message,
+    };
+  }
+  const restashed = paused.ok && (await unmergedPaths(run, root)).length > 0;
+  return {
+    ...(restashed
+      ? {
+          ok: true,
+          error: null,
+          message: `${done}，但未提交的改动与远端更新冲突：改动已保留在贮藏，请先解决这些冲突`,
+          conflicts: true,
+        }
+      : paused),
+    diverged: null,
+  };
+}
+
+/** Whether a paused merge/rebase holds the autostashed changes until it ends. */
+async function autostashParked(run: GitRun, root: string, kind: "merge" | "rebase"): Promise<boolean> {
+  const gitDir = await gitDirOf(run, root);
+  if (kind === "merge") return pathExists(pathJoin(gitDir, "MERGE_AUTOSTASH"));
+  return (
+    (await pathExists(pathJoin(gitDir, "rebase-merge", "autostash"))) ||
+    pathExists(pathJoin(gitDir, "rebase-apply", "autostash"))
+  );
 }
 
 export interface PushResult extends ActionResult {
   /** True when the push was refused only because the branch has no upstream. */
   needsUpstream: boolean;
+  /** Set when the remote refused the push because it holds commits the branch lacks. */
+  rejected: BranchGap | null;
 }
 
 /** One toast-sized line, counted before pushing so the number survives the update. */
@@ -1067,38 +1216,98 @@ export function formatPushSummary(upstream: string, commits: number): string {
   return `已推送 ${commits} 个提交到 ${upstream}`;
 }
 
+/** git's verdict when the remote holds commits the pushed branch lacks. */
+const REJECTED_NOT_FAST_FORWARD = /\[rejected\][^\n]*\((?:fetch first|non-fast-forward)\)/;
+
+/**
+ * A plain `git pull` rebases on this branch when the branch or the repository
+ * is configured so (`branch.<name>.rebase` before `pull.rebase`). Decides only
+ * which integration the panel preselects; the pull itself always gets an
+ * explicit flag.
+ */
+async function pullRebaseConfigured(run: GitRun, root: string, branch: string): Promise<boolean> {
+  for (const key of [`branch.${branch}.rebase`, "pull.rebase"]) {
+    let value: string;
+    try {
+      value = (await runChecked(run, ["config", "--get", key], root)).trim();
+    } catch {
+      continue; // unset
+    }
+    if (value.length > 0) return value !== "false";
+  }
+  return false;
+}
+
+/** Commits each side of `upstream` has that the other lacks; null when git cannot tell. */
+async function drift(run: GitRun, root: string, upstream: string): Promise<{ behind: number; ahead: number } | null> {
+  try {
+    return {
+      behind: await countCommits(run, root, `HEAD..${upstream}`),
+      ahead: await countCommits(run, root, `${upstream}..HEAD`),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Refresh the tracking refs the refused push found stale, then measure the gap
+ * between the branch and its upstream. Null when git's refusal has no such
+ * explanation to offer — the fetch failed, or nothing is behind after all — in
+ * which case the push error is all there is to show.
+ */
+async function measureRejection(
+  run: GitRun,
+  root: string,
+  upstream: string | null,
+  branch: string,
+): Promise<BranchGap | null> {
+  if (upstream === null) return null;
+  try {
+    await fetchAll(run, root);
+  } catch {
+    return null;
+  }
+  const counts = await drift(run, root, upstream);
+  if (counts === null || counts.behind === 0) return null;
+  return { upstream, ...counts, pullRebase: await pullRebaseConfigured(run, root, branch) };
+}
+
 /**
  * Push the current branch. Without an upstream the push is refused with
  * `needsUpstream: true` — the panel asks, then retries with setUpstream to
  * run `push -u origin <branch>` (branch name comes from the repo itself,
- * never the client).
+ * never the client). A push the remote refuses because it moved on comes back
+ * as `rejected`, the gap already measured, for the panel to offer integrating.
  */
 export async function gitPush(run: GitRun, cwd: string, setUpstream: boolean, force = false): Promise<PushResult> {
-  const failed = (error: string): PushResult => ({ ok: false, error, message: null, needsUpstream: false });
+  const failed = (error: string): PushResult => ({ ok: false, error, message: null, needsUpstream: false, rejected: null });
   let root: string;
   try {
     root = (await runChecked(run, ["rev-parse", "--show-toplevel"], cwd)).trim();
   } catch (err) {
     return failed(err instanceof Error ? err.message : String(err));
   }
+  let branch = "";
+  let upstream: string | null = null;
   try {
-    const branch = (await runChecked(run, ["rev-parse", "--abbrev-ref", "HEAD"], root)).trim();
+    branch = (await runChecked(run, ["rev-parse", "--abbrev-ref", "HEAD"], root)).trim();
     if (branch === "HEAD") return failed("当前处于分离头指针状态，没有分支可推送");
-    let upstream: string | null = null;
-    try {
-      upstream = (await runChecked(run, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], root)).trim();
-    } catch {
-      upstream = null; // branch.<name>.remote / .push not configured yet
-    }
+    upstream = await upstreamOf(run, root);
     if (upstream === null) {
       if (!setUpstream) {
-        return { ok: false, error: `分支 ${branch} 没有上游分支`, message: null, needsUpstream: true };
+        return { ok: false, error: `分支 ${branch} 没有上游分支`, message: null, needsUpstream: true, rejected: null };
       }
       await runChecked(run, ["push", "-u", "origin", ...(force ? ["--force-with-lease"] : []), branch], root, 120_000);
-      return { ok: true, error: null, message: `已推送 ${branch} 并建立上游跟踪 origin/${branch}`, needsUpstream: false };
+      return {
+        ok: true,
+        error: null,
+        message: `已推送 ${branch} 并建立上游跟踪 origin/${branch}`,
+        needsUpstream: false,
+        rejected: null,
+      };
     }
-    const countText = await runChecked(run, ["rev-list", "--count", `${upstream}..HEAD`], root);
-    const commits = Number.parseInt(countText.trim(), 10) || 0;
+    const commits = await countCommits(run, root, `${upstream}..HEAD`);
     const pushArgs = ["push"];
     if (force) pushArgs.push("--force-with-lease");
     await runChecked(run, pushArgs, root, 120_000);
@@ -1109,9 +1318,21 @@ export async function gitPush(run: GitRun, cwd: string, setUpstream: boolean, fo
         ? `已强制推送到 ${upstream}`
         : formatPushSummary(upstream, commits),
       needsUpstream: false,
+      rejected: null,
     };
   } catch (err) {
-    return failed(err instanceof Error ? err.message : String(err));
+    const error = err instanceof Error ? err.message : String(err);
+    if (!REJECTED_NOT_FAST_FORWARD.test(fullStderr(err) ?? error)) return failed(error);
+    const rejected = await measureRejection(run, root, upstream, branch);
+    if (rejected === null) return failed(error);
+    const gap = `远端 ${rejected.upstream} 有 ${rejected.behind} 个本地没有的提交`;
+    return {
+      ok: false,
+      error: rejected.ahead === 0 ? `${gap}，需先拉取后才能推送` : `${gap}，需先整合（变基或合并）后才能推送`,
+      message: null,
+      needsUpstream: false,
+      rejected,
+    };
   }
 }
 

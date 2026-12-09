@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { test } from "node:test";
 import {
   formatPullSummary,
+  describeError,
+  fullStderr,
   gitBranchCreate,
   gitBranchDelete,
   gitBranches,
@@ -13,6 +15,7 @@ import {
   gitPaths,
   gitPull,
   gitPush,
+  gitSequenceState,
   gitStatus,
   gitCheckout,
   gitTagCreate,
@@ -761,6 +764,303 @@ test("gitPush 无上游分支时拒绝并提示，setUpstream 后推送到 origi
   }
 });
 
+// ---------------------------------------------------------------------------
+// push refused by a remote that moved on
+// ---------------------------------------------------------------------------
+
+test("gitPush 远端有本地没有的提交时量出分叉，而不是透传 git 原文", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-push-rejected-"));
+  try {
+    const { clone, otherHead } = await divergedClones(base);
+    // 面板按过期的 origin/main 计数：只看到本地领先，看不到远端的新提交
+    let status = await gitStatus(testRun, clone);
+    assert.equal(status.ahead, 1);
+    assert.equal(status.behind, 0);
+
+    const result = await gitPush(testRun, clone, false);
+    assert.equal(result.ok, false);
+    assert.equal(result.needsUpstream, false);
+    assert.deepEqual(result.rejected, { upstream: "origin/main", ahead: 1, behind: 1, pullRebase: false });
+    assert.match(result.error ?? "", /远端 origin\/main 有 1 个本地没有的提交，需先整合（变基或合并）后才能推送/);
+
+    // 诊断时已 fetch：面板的领先/落后随即与远端一致
+    status = await gitStatus(testRun, clone);
+    assert.equal(status.ahead, 1);
+    assert.equal(status.behind, 1);
+
+    const remoteHead = (await git(clone, "ls-remote", "origin", "refs/heads/main")).split(/\s+/)[0];
+    assert.equal(remoteHead, otherHead, "被拒的推送没有改动远端");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPush 上游已是最新而分叉时同样量出落后", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-push-diverged-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await git(clone, "fetch", "-q"); // 面板已经显示 ↓1，用户仍然点了推送
+    const result = await gitPush(testRun, clone, false);
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.rejected, { upstream: "origin/main", ahead: 1, behind: 1, pullRebase: false });
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPush 本地没有待推送的提交时只提示拉取", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-push-behind-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await git(clone, "reset", "-q", "--hard", "HEAD~1"); // 远端有了新提交，本地一个提交也没做
+    const result = await gitPush(testRun, clone, false);
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.rejected, { upstream: "origin/main", ahead: 0, behind: 1, pullRebase: false });
+    assert.match(result.error ?? "", /需先拉取后才能推送/);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPush 的 rejected.pullRebase 跟随仓库的 pull.rebase 配置", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-push-rebase-pref-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await git(clone, "config", "pull.rebase", "true");
+    assert.equal((await gitPush(testRun, clone, false)).rejected?.pullRebase, true);
+    await git(clone, "config", "branch.main.rebase", "false"); // 分支上的设置优先
+    assert.equal((await gitPush(testRun, clone, false)).rejected?.pullRebase, false);
+    await git(clone, "config", "--unset", "pull.rebase");
+    await git(clone, "config", "branch.main.rebase", "merges");
+    assert.equal((await gitPush(testRun, clone, false)).rejected?.pullRebase, true);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPush 其他失败不被当作落后：照旧返回 git 的原文", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-push-unreachable-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await git(clone, "remote", "set-url", "origin", join(base, "nowhere"));
+    const result = await gitPush(testRun, clone, false);
+    assert.equal(result.ok, false);
+    assert.equal(result.rejected, null);
+    assert.match(result.error ?? "", /nowhere/);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPush 钩子往 stderr 输出淹没了前几行时，仍能从完整输出里认出推送被拒", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-push-hook-noise-"));
+  try {
+    const { clone } = await divergedClones(base);
+    // Git LFS 的上传进度、测试脚本这类 pre-push 钩子往 stderr 写几行，会把 git 的结论
+    // 挤出 toast 保留的前 4 行（写到 stdout 的钩子输出不进 stderr，不算）
+    await writeFile(
+      join(clone, ".git", "hooks", "pre-push"),
+      '#!/bin/sh\nfor i in 1 2 3 4 5 6; do echo "hook line $i" >&2; done\nexit 0\n',
+      { mode: 0o755 },
+    );
+    const result = await gitPush(testRun, clone, false);
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.rejected, { upstream: "origin/main", ahead: 1, behind: 1, pullRebase: false });
+    assert.match(result.error ?? "", /远端 origin\/main 有 1 个本地没有的提交/);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("fullStderr 给出被包装命令的完整输出，describeError 仍只留 4 行", () => {
+  const original = Object.assign(new Error("Command failed"), {
+    stderr: "a\nb\nc\nd\ne\n ! [rejected]        main -> main (fetch first)",
+  });
+  const wrapped = new Error(describeError(original), { cause: original });
+  assert.equal(describeError(original), "a\nb\nc\nd");
+  assert.equal(fullStderr(wrapped), original.stderr);
+  assert.equal(fullStderr(original), null, "没有被包装过的错误没有 cause");
+  assert.equal(fullStderr(null), null);
+});
+
+// ---------------------------------------------------------------------------
+// integrate the remote commits, then push
+// ---------------------------------------------------------------------------
+
+test("分叉后变基再推送：历史保持线性，未提交的改动原样保留", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-rebase-"));
+  try {
+    const { clone, otherHead } = await divergedClones(base);
+    await writeFile(join(clone, "local.txt"), "local\nuncommitted\n", "utf8");
+    await writeFile(join(clone, "notes.txt"), "untracked\n", "utf8");
+
+    const pulled = await gitPull(testRun, clone, "rebase");
+    assert.equal(pulled.ok, true, pulled.error ?? "");
+    assert.equal(pulled.conflicts, false);
+    assert.match(pulled.message ?? "", /已变基到 origin\/main/);
+
+    assert.equal((await git(clone, "rev-parse", "HEAD~1")).trim(), otherHead, "本地提交接在远端提交之后");
+    assert.equal((await git(clone, "rev-list", "--merges", "--count", "HEAD")).trim(), "0", "没有合并提交");
+    assert.equal(await readFile(join(clone, "local.txt"), "utf8"), "local\nuncommitted\n", "自动贮藏的改动已恢复");
+    assert.equal((await git(clone, "status", "--porcelain")).trimEnd(), " M local.txt\n?? notes.txt");
+
+    const pushed = await gitPush(testRun, clone, false);
+    assert.equal(pushed.ok, true, pushed.error ?? "");
+    assert.match(pushed.message ?? "", /已推送 1 个提交到 origin\/main/);
+    const head = (await git(clone, "rev-parse", "HEAD")).trim();
+    assert.equal((await git(clone, "ls-remote", "origin", "refs/heads/main")).split(/\s+/)[0], head);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("分叉后合并再推送：生成一个合并提交", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-merge-"));
+  try {
+    const { clone } = await divergedClones(base);
+    const pulled = await gitPull(testRun, clone, "merge");
+    assert.equal(pulled.ok, true, pulled.error ?? "");
+    assert.equal(pulled.conflicts, false);
+    assert.match(pulled.message ?? "", /已合并 origin\/main/);
+    assert.equal((await git(clone, "rev-list", "--merges", "--count", "HEAD")).trim(), "1");
+
+    const pushed = await gitPush(testRun, clone, false);
+    assert.equal(pushed.ok, true, pushed.error ?? "");
+    assert.match(pushed.message ?? "", /已推送 2 个提交到 origin\/main/);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPull 默认仍只快进：分叉时不合并也不变基，而是报出分叉", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-ff-only-"));
+  try {
+    const { clone } = await divergedClones(base);
+    const pulled = await gitPull(testRun, clone);
+    assert.equal(pulled.ok, false);
+    assert.equal(pulled.conflicts, false);
+    assert.deepEqual(pulled.diverged, { upstream: "origin/main", ahead: 1, behind: 1, pullRebase: false });
+    assert.match(
+      pulled.error ?? "",
+      /本地与 origin\/main 分叉：本地有 1 个提交未推送，远端另有 1 个提交，无法只快进/,
+    );
+    assert.equal((await git(clone, "rev-list", "--merges", "--count", "HEAD")).trim(), "0", "没有产生合并提交");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitPull 只快进因本地改动会被覆盖而失败时，不报成分叉", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-overwritten-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await git(clone, "reset", "-q", "--hard", "HEAD~1"); // 只落后，不领先
+    await writeFile(join(clone, "shared.txt"), "uncommitted\n", "utf8"); // 远端提交改的正是这个文件
+    const pulled = await gitPull(testRun, clone);
+    assert.equal(pulled.ok, false);
+    assert.equal(pulled.diverged, null);
+    assert.match(pulled.error ?? "", /would be overwritten by merge/);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("变基遇到冲突时停在冲突状态交还面板，收起的未提交改动在继续或中止后恢复", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-rebase-conflict-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await conflictOnSharedFile(clone);
+    await writeFile(join(clone, "a.txt"), "uncommitted\n", "utf8");
+
+    const pulled = await gitPull(testRun, clone, "rebase");
+    assert.equal(pulled.ok, true, pulled.error ?? "");
+    assert.equal(pulled.conflicts, true);
+    assert.match(
+      pulled.message ?? "",
+      /变基到 origin\/main 遇到冲突，请解决后继续；未提交的改动已自动收起，继续或中止后恢复/,
+    );
+
+    const state = await gitSequenceState(testRun, clone);
+    assert.equal(state.ok, true);
+    assert.equal(state.kind, "rebase");
+    assert.deepEqual(state.conflicts, ["shared.txt"]);
+    // 收起的改动既不在工作区，也不在贮藏列表里
+    assert.equal(await readFile(join(clone, "a.txt"), "utf8"), "one\n");
+    assert.equal((await git(clone, "stash", "list")).trim(), "");
+
+    await git(clone, "rebase", "--abort");
+    assert.equal(await readFile(join(clone, "a.txt"), "utf8"), "uncommitted\n");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("合并遇到冲突时同样停在冲突状态，继续后收起的改动随之恢复", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-merge-conflict-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await conflictOnSharedFile(clone);
+    await writeFile(join(clone, "a.txt"), "uncommitted\n", "utf8");
+
+    const pulled = await gitPull(testRun, clone, "merge");
+    assert.equal(pulled.ok, true, pulled.error ?? "");
+    assert.equal(pulled.conflicts, true);
+    assert.match(pulled.message ?? "", /合并 origin\/main 遇到冲突，请解决后继续；未提交的改动已自动收起/);
+    assert.equal((await gitSequenceState(testRun, clone)).kind, "merge");
+
+    await writeFile(join(clone, "shared.txt"), "resolved\n", "utf8");
+    await git(clone, "add", "shared.txt");
+    await git(clone, "merge", "--continue");
+    assert.equal(await readFile(join(clone, "a.txt"), "utf8"), "uncommitted\n");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("远端新增了与本地未跟踪文件同名的文件时整合被 git 拒绝，未提交的改动原样保留", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-untracked-"));
+  try {
+    const { clone, other } = await divergedClones(base);
+    await writeFile(join(other, "notes.txt"), "from remote\n", "utf8");
+    await commitAll(other, "远端新增 notes.txt");
+    await git(other, "push", "-q", "origin", "main");
+    await writeFile(join(clone, "notes.txt"), "mine, untracked\n", "utf8");
+    await writeFile(join(clone, "local.txt"), "local\nuncommitted\n", "utf8");
+
+    for (const strategy of ["rebase", "merge"] as const) {
+      const pulled = await gitPull(testRun, clone, strategy);
+      assert.equal(pulled.ok, false, strategy);
+      assert.equal(pulled.conflicts, false);
+      assert.match(pulled.error ?? "", /notes\.txt/, "git 点名了挡路的文件");
+      assert.equal((await git(clone, "status", "--porcelain")).trimEnd(), " M local.txt\n?? notes.txt", "改动原样保留");
+      assert.equal((await gitSequenceState(testRun, clone)).kind, "none");
+      assert.equal(await readFile(join(clone, "notes.txt"), "utf8"), "mine, untracked\n");
+    }
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("变基本身成功、但收起的改动与远端冲突时不算完成（git 此时仍返回 0）", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-pull-autostash-conflict-"));
+  try {
+    const { clone } = await divergedClones(base);
+    await writeFile(join(clone, "shared.txt"), "uncommitted\n", "utf8"); // 与远端提交改同一行
+
+    const pulled = await gitPull(testRun, clone, "rebase");
+    assert.equal(pulled.ok, true, pulled.error ?? "");
+    assert.equal(pulled.conflicts, true, "恢复贮藏时的冲突不能被当成成功");
+    assert.match(
+      pulled.message ?? "",
+      /已变基到 origin\/main，但未提交的改动与远端更新冲突：改动已保留在贮藏，请先解决这些冲突/,
+    );
+    assert.match(await git(clone, "status", "--porcelain"), /UU shared\.txt/);
+    assert.match(await git(clone, "stash", "list"), /autostash/);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
 async function initRepo(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true });
   await git(dir, "init", "--initial-branch=main");
@@ -773,6 +1073,41 @@ async function commitAll(dir: string, message: string): Promise<string> {
   await git(dir, "add", "-A");
   await git(dir, "commit", "-q", "-m", message);
   return (await git(dir, "rev-parse", "HEAD")).trim();
+}
+
+/**
+ * A bare origin with two clones that have diverged: `other` published a commit
+ * (it rewrote line 1 of shared.txt) that `clone` has not fetched, and `clone`
+ * committed on top of the old tip. `clone` still counts itself as merely ahead.
+ */
+async function divergedClones(base: string): Promise<{ origin: string; clone: string; other: string; otherHead: string }> {
+  const seed = join(base, "seed");
+  await initRepo(seed);
+  await writeFile(join(seed, "a.txt"), "one\n", "utf8");
+  await writeFile(join(seed, "shared.txt"), "base\n", "utf8");
+  await commitAll(seed, "c1");
+  const origin = join(base, "origin");
+  await git(base, "clone", "-q", "--bare", seed, origin);
+
+  const clone = join(base, "clone");
+  const other = join(base, "other");
+  await git(base, "clone", "-q", origin, clone);
+  await git(base, "clone", "-q", origin, other);
+
+  await writeFile(join(other, "shared.txt"), "remote\n", "utf8");
+  const otherHead = await commitAll(other, "远端提交");
+  await git(other, "push", "-q", "origin", "main");
+
+  await writeFile(join(clone, "local.txt"), "local\n", "utf8");
+  await commitAll(clone, "本地提交");
+  return { origin, clone, other, otherHead };
+}
+
+/** Replace `clone`'s local commit with one that edits the same line as the remote commit. */
+async function conflictOnSharedFile(clone: string): Promise<void> {
+  await git(clone, "reset", "-q", "--hard", "HEAD~1");
+  await writeFile(join(clone, "shared.txt"), "local\n", "utf8");
+  await commitAll(clone, "本地改动 shared.txt");
 }
 
 test("gitCheckout 与 gitCommit 拒绝会被 git 当作选项的值", async () => {

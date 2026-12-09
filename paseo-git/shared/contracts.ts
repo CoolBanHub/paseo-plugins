@@ -304,11 +304,27 @@ export const gitFetchRpc = defineRpc({
   }),
 });
 
+/** How far a branch and its upstream have drifted, as the refreshed tracking refs show it. */
+const branchGap = z.object({
+  upstream: z.string(),
+  ahead: z.number().int(),
+  behind: z.number().int(),
+  /** Whether a plain git pull rebases on this branch. */
+  pullRebase: z.boolean(),
+});
+
 export const gitPullRpc = defineRpc({
   name: "git.pull",
-  input: repoInput,
+  input: repoInput.extend({
+    /** merge / rebase also integrate commits the remote holds that the branch lacks; the default refuses them. */
+    strategy: z.enum(["ff-only", "merge", "rebase"]).default("ff-only"),
+  }),
   output: gitError.extend({
     message: z.string().nullable(),
+    /** True when a merge/rebase pull stopped on conflicts instead of failing outright. */
+    conflicts: z.boolean().default(false),
+    /** Set when a fast-forward-only pull found the branch and its upstream diverged. */
+    diverged: branchGap.nullable().default(null),
   }),
 });
 
@@ -324,6 +340,8 @@ export const gitPushRpc = defineRpc({
     message: z.string().nullable(),
     /** True when the push was refused only because the branch has no upstream. */
     needsUpstream: z.boolean().default(false),
+    /** Set when the remote refused the push because it holds commits the branch lacks. */
+    rejected: branchGap.nullable().default(null),
   }),
 });
 

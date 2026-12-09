@@ -130,7 +130,7 @@ export default function contribute(server: PluginServerContext) {
   );
   server.handle(gitWorktreePruneRpc, ({ repoPath }) => gitWorktreePrune(run, repoPath));
   server.handle(gitFetchRpc, ({ repoPath }) => gitFetch(run, repoPath));
-  server.handle(gitPullRpc, ({ repoPath }) => gitPull(run, repoPath));
+  server.handle(gitPullRpc, ({ repoPath, strategy }) => gitPull(run, repoPath, strategy));
   server.handle(gitPushRpc, ({ repoPath, setUpstream, force }) =>
     gitPush(run, repoPath, setUpstream, force),
   );

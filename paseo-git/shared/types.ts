@@ -140,6 +140,25 @@ export interface ActionResult extends RawError {
   message: string | null;
 }
 
+/** How `git pull` integrates commits the remote holds that the branch lacks. */
+export type PullStrategy = "ff-only" | "merge" | "rebase";
+
+/**
+ * How far a branch and its upstream have drifted, counted after the tracking
+ * refs were refreshed — so `behind` is the remote's truth, not the panel's
+ * possibly stale ↑/↓.
+ */
+export interface BranchGap {
+  /** Upstream, short-named like `origin/main`. */
+  upstream: string;
+  /** Commits the remote holds that the branch lacks. */
+  behind: number;
+  /** Commits the branch holds that the remote lacks. */
+  ahead: number;
+  /** Whether a plain `git pull` rebases on this branch; the panel preselects that choice. */
+  pullRebase: boolean;
+}
+
 export interface PathsResult extends RawError {
   dir: string;
   dirs: string[];

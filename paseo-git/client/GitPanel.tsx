@@ -14,7 +14,8 @@ import { CommitDetails } from "./CommitDetails";
 import { CommitPanel } from "./CommitPanel";
 import { RepoPicker } from "./RepoPicker";
 import { resolveRepoPath, type RepoDiscovery } from "./repos";
-import { BranchCreateDialog, ConfirmDialog, TagCreateDialog } from "./dialogs";
+import { BranchCreateDialog, ConfirmDialog, IntegrateDialog, TagCreateDialog } from "./dialogs";
+import type { Integration } from "./integrate";
 import { isDateKey, localDateKey } from "./format";
 import {
   AuthorDropdown,
@@ -54,6 +55,7 @@ import {
 } from "../shared/contracts";
 import type {
   ActionResult,
+  BranchGap,
   BranchesResult,
   CommitDetail,
   CommitSummary,
@@ -137,6 +139,8 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
   const [commitRefreshKey, setCommitRefreshKey] = useState(0);
   /** Branch name while asking whether to push -u origin after an upstream-less push. */
   const [pushSetupBranch, setPushSetupBranch] = useState<string | null>(null);
+  /** How the branch and its upstream drifted, while asking how to integrate; pushAfter means a refused push follows. */
+  const [integrate, setIntegrate] = useState<{ gap: BranchGap; pushAfter: boolean } | null>(null);
   const [hardResetTarget, setHardResetTarget] = useState<string | null>(null);
   const [branchFromCommit, setBranchFromCommit] = useState<string | null>(null);
   const [tagFromCommit, setTagFromCommit] = useState<string | null>(null);
@@ -377,6 +381,9 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
       if (result.ok) {
         toast.show(result.message ?? "拉取完成", { variant: "success" });
         afterMutation();
+      } else if (result.diverged) {
+        setIntegrate({ gap: result.diverged, pushAfter: false });
+        void refresh({ quiet: true }); // the pull fetched before it refused
       } else {
         toast.error(result.error ?? "拉取失败");
       }
@@ -385,13 +392,13 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
     } finally {
       setBusy(null);
     }
-  }, [afterMutation, pullRpc, toast]);
+  }, [afterMutation, pullRpc, refresh, toast]);
 
-  const onPush = useCallback(
+  /** Push and report; a refused push opens the integrate dialog instead. */
+  const pushNow = useCallback(
     async (setUpstream: boolean) => {
       const repoPath = repoPathRef.current;
       if (!repoPath) return;
-      setBusy("push");
       try {
         const result = await pushRpc({ repoPath, setUpstream });
         if (result.ok) {
@@ -400,8 +407,52 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
           afterMutation();
         } else if (result.needsUpstream) {
           setPushSetupBranch(status?.currentBranch ?? "");
+        } else if (result.rejected) {
+          setIntegrate({ gap: result.rejected, pushAfter: true });
+          void refresh({ quiet: true }); // the daemon fetched to measure the gap
         } else {
           toast.error(result.error ?? "推送失败");
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [afterMutation, pushRpc, refresh, status, toast],
+  );
+
+  const onPush = useCallback(
+    async (setUpstream: boolean) => {
+      setBusy("push");
+      try {
+        await pushNow(setUpstream);
+      } finally {
+        setBusy(null);
+      }
+    },
+    [pushNow],
+  );
+
+  /** Close the drift with a rebase or a merge, then push if a refused push was waiting for it. */
+  const onIntegrate = useCallback(
+    async (strategy: Integration) => {
+      const pushAfter = integrate?.pushAfter ?? false;
+      setIntegrate(null);
+      const repoPath = repoPathRef.current;
+      if (!repoPath) return;
+      setBusy(pushAfter ? "push" : "pull");
+      try {
+        const pulled = await pullRpc({ repoPath, strategy });
+        if (!pulled.ok) {
+          toast.error(pulled.error ?? "拉取失败");
+        } else if (pulled.conflicts) {
+          // Stopped for the user: the banner / changes tab takes over, and nothing may follow the pull.
+          toast.show(pulled.message ?? "遇到冲突，请解决后继续", { variant: "warning" });
+          afterMutation();
+        } else if (pushAfter) {
+          await pushNow(false);
+        } else {
+          toast.show(pulled.message ?? "拉取完成", { variant: "success" });
+          afterMutation();
         }
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
@@ -409,7 +460,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
         setBusy(null);
       }
     },
-    [afterMutation, pushRpc, status, toast],
+    [afterMutation, integrate, pullRpc, pushNow, toast],
   );
 
   /** Shared toast/refresh plumbing for the write actions (branch/tag/worktree/history). */
@@ -1013,6 +1064,17 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
         mono
         confirmLabel="推送"
         onConfirm={() => void onPush(true)}
+      />
+
+      <IntegrateDialog
+        theme={theme}
+        open={integrate !== null}
+        onOpenChange={(open) => {
+          if (!open) setIntegrate(null);
+        }}
+        gap={integrate?.gap ?? null}
+        pushAfter={integrate?.pushAfter ?? false}
+        onIntegrate={(strategy) => void onIntegrate(strategy)}
       />
 
       <ConfirmDialog

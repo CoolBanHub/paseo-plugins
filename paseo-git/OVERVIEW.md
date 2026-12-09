@@ -43,6 +43,18 @@ merge/rebase/cherry-pick banners.
 - **状态头** — 仓库名、当前分支与上游领先/落后、改动计数（点击切到
   改动 Tab）；fetch（`--prune`）、pull（`--ff-only`）、push、手动刷新；
   每 45 秒静默刷新。拉取/推送只提示一行摘要。
+- **分叉时整合远端** — 领先/落后按上次 fetch 的结果计数，面板不联网；
+  远端被别处（另一台机器、其他 worktree、同事）推了新提交后，推送会被
+  拒绝（`fetch first`），只快进的拉取也无法完成。这两种情况不再弹 git
+  原文：服务端 fetch 后量出两边的差距，面板的领先/落后随即更新，并弹出
+  对话框（远端多 N 个提交、本地有 M 个未推送）选择「变基」
+  （`git pull --rebase`，历史保持线性）或「合并」（`git pull --no-rebase`，
+  生成合并提交）；推送场景下整合完成后接着推送，本地没有未推送提交时
+  直接拉取。未提交的改动由 `--autostash` 自动收起、完成后恢复。遇到冲突
+  停在冲突状态交给横幅处理，不会继续推送（收起的改动在继续或中止后
+  恢复）；整合完成但恢复这些改动时冲突，改动保留在贮藏并提示，同样不
+  推送。默认选中项跟随仓库的 `pull.rebase` / `branch.<name>.rebase` 配置
+  （未配置时为合并）。
 
 ### 改动 Tab（IDEA 提交流程）
 
@@ -88,7 +100,7 @@ merge/rebase/cherry-pick banners.
   拉取/推送时注入 `HTTP(S)_PROXY`/`ALL_PROXY`；`git@` SSH 远端可选经
   `nc` 走代理。
 - 非 Git 工作区显示友好空态（子目录中也没发现仓库时会注明）；git 报错
-  以 toast 展示原文。
+  以 toast 展示原文（推送被拒、拉取分叉除外，见「分叉时整合远端」）。
 
 ## How it works
 
@@ -115,6 +127,17 @@ merge/rebase/cherry-pick banners.
   bookkeeping files (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
   `rebase-merge`/`rebase-apply`). Proxy settings apply as extra
   environment variables on every git invocation.
+- A push the remote refuses (`[rejected] … (fetch first)` /
+  `(non-fast-forward)`) and a fast-forward pull that finds the branches
+  diverged come back as a measured `BranchGap` (`rejected` / `diverged`)
+  instead of git's stderr: the daemon fetches, counts both ways against the
+  upstream and reads `pull.rebase`. The refusal is recognised in git's
+  complete output — a pre-push hook writing to stderr can push the verdict
+  past the four lines a toast keeps. `git.pull` takes a `strategy`;
+  merge/rebase run `pull --rebase` / `--no-rebase` with `--autostash`, and
+  because git still exits 0 when restoring the autostash conflicts, the
+  unmerged paths decide whether the pull really finished. The integrate
+  dialog's wording is `client/integrate.ts` (pure, tested).
 - The commit graph is rendered from a lane model computed client-side
   (`client/graph.ts`, gitgraph.js-style assignment) and drawn with plain
   RN Views: vertical stubs, rotated diagonals whose height equals the
@@ -139,7 +162,9 @@ merge/rebase/cherry-pick banners.
 
 ## Requirements
 
-- `git` (>= 2.16 for pathspec stash) on the daemon's PATH.
+- `git` (>= 2.16 for pathspec stash) on the daemon's PATH. 变基/合并整合
+  远端需要 >= 2.27（`pull --autostash` 依赖 `merge --autostash`）；更旧的
+  git 上这两项报错，其余功能不受影响。
 - Paseo >= 0.18.2.
 
 ## Limits
@@ -153,6 +178,12 @@ merge/rebase/cherry-pick banners.
   作者列标签与筛选候选随之变化；候选最多列出提交数最多的 12 个身份。
 - Push 面板暂未做远端分支选择；推送始终针对当前分支的上游
   （`--force-with-lease` 已在服务端支持，UI 暂未暴露）。
+- 分叉整合只针对已有上游的当前分支：没有上游的分支首次推送被拒
+  （远端已有同名分支）或强推被拒时仍显示 git 原文。远端新增了与本地
+  未跟踪文件同名的文件时，整合会被 git 拒绝并提示文件名，需先移走或
+  提交该文件。
+- 除上述两种分叉外，git 报错仍只取 stderr 的前 4 行：pre-push 等钩子往
+  stderr 输出较多时，toast 里可能只剩钩子输出。
 - 标签仅管理本地引用；没有远端标签的 push/delete。
 - Cherry-pick 一次一个提交（菜单逐个触发）。
 - 多仓库目录一次只展示一个仓库：没有跨仓库的改动汇总，切换列表里也
@@ -172,7 +203,10 @@ diff modes with truncation, author/committer identity parsing with
 same-name grouping, the graph lane + IDEA segment models for both the
 desktop and the phone geometry, status ahead/behind counts (behind stays
 non-negative although git prints it signed), repository discovery under a
-folder of repositories, and the workspace-to-repository path rule).
+folder of repositories, the workspace-to-repository path rule, a push the
+remote refuses because it moved on (and one that fails for any other
+reason), pull with rebase/merge (autostash, conflict pauses, a conflicting
+autostash restore), and the integrate dialog's wording).
 After editing, `paseo plugin reload git-manager` picks up server changes.
 
 ## 参数校验（2026-11 加固）
