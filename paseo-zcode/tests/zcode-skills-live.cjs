@@ -96,9 +96,10 @@ async function until(label, sessionId, target, present, timeoutMs = 30_000) {
     check("目录里有用户级 skill 可用来做项目级开关", target !== undefined);
     if (!target) throw new Error("no user skill to switch off");
 
-    // 1b. A skill that ~/.zcode/skills links to is in the catalog once per
-    // path. The list shows it as one row, and a switch-off under one path
-    // takes every path of it away.
+    // 1b. A skill reachable from two directories, as through a link, is in the
+    // catalog once per path. The list shows it as one row, and a switch-off
+    // under one path takes every path of it away. The latter needs such a
+    // skill on this machine, still switched on: with none there is nothing to try.
     const lister = new ZcodeSkillsRegistry({ home, temporaryRequest: null });
     lister.addRequester(request);
     const rows = await lister.list({ cwd: repo });
@@ -113,8 +114,9 @@ async function until(label, sessionId, target, present, timeoutMs = 30_000) {
       && shown.filter((entry) => base.some((skill) => skill.path === entry)).length === base.length);
     console.log(`    其余 ${shown.length - base.length} 条是已停用、只写在配置里的`);
     const linked = doubled.find((skill) => skill.enabled && skill.duplicates.length === 1);
-    check("有用软链重复加载、且还没停用的 skill 可用来验证", linked !== undefined);
-    if (linked) {
+    if (!linked) {
+      console.log("    本机没有从多个位置加载、且未停用的 skill，跳过「按一条路径停用」的验证");
+    } else {
       fs.writeFileSync(projectConfig, JSON.stringify({ skill: { [linked.duplicates[0].path]: { enable: false } } }));
       const afterLink = await catalog(repo);
       check("按其中一条路径停用后，这个 skill 的所有路径都从目录里消失", !afterLink.some((skill) => skill.name === linked.name));
