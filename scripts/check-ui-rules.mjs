@@ -5,8 +5,9 @@ import { fileURLToPath } from "node:url";
 
 // Rules for the UI of plugins that have taken the kit (client/kit/ exists).
 // They read the source as text: a color written out, a font size written out,
-// a text character standing in for an icon, or an import from the deprecated
-// host entry each undo the kit's "one look per thing" from the inside.
+// a text character standing in for an icon, an import from the deprecated
+// host entry, or state passed in a prop the host never reads each undo the
+// kit's "one look per thing" from the inside.
 //
 // To let one line through, end it with a comment that says why:
 //   backgroundColor: "#fff" // ui-rules-allow: the QR code needs a white field
@@ -23,6 +24,8 @@ const RGBA = /rgba?\(\s*\d/;
 const FONT_SIZE = /\bfontSize\s*:\s*\d+(?:\.\d+)?/g;
 const JSX_TEXT = />([^<>]*)</g;
 const DEPRECATED = "@getpaseo/plugin/client/react-native";
+/** As a JSX attribute or an object key; the host's react-native-web reads `aria-*` instead. */
+const A11Y_STATE = /\baccessibilityState\s*[=:]\s*\{/g;
 const word = /[\p{L}\p{N}_]/u;
 
 const keepLines = (text) => text.replace(/[^\n]/g, " ");
@@ -99,6 +102,9 @@ export function uiRuleViolations(source) {
   for (const match of code.matchAll(JSX_TEXT)) {
     if (standsForIcon(match[1])) add(lineAt(code, match.index), "glyph-icon", match[1].trim());
   }
+  for (const match of code.matchAll(A11Y_STATE)) {
+    add(lineAt(code, match.index), "a11y-state", match[0].replace(/\s+/g, ""));
+  }
   return found.sort((left, right) => left.line - right.line);
 }
 
@@ -116,6 +122,7 @@ const RULES = {
   "font-size": (detail) => `写死字号（${detail}）：字号只从档位取（type.*）`,
   "glyph-icon": (detail) => `用文字字符当图标 "${detail}"：改用宿主图标 Icon`,
   "deprecated-import": (detail) => `从已弃用的 ${detail} 导入：改用 @getpaseo/plugin/client/ui 或 react-native`,
+  "a11y-state": (detail) => `写了 ${detail}：宿主不读它，选中、勾选、忙碌改写 aria-checked / aria-pressed / aria-busy`,
 };
 
 /**

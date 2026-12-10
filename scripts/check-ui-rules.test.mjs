@@ -63,6 +63,17 @@ test("从弃用入口导入被拦", () => {
   assert.deepEqual(lines(source, "deprecated-import"), [1]);
 });
 
+test("accessibilityState 被拦：宿主不读它，注释和字符串里的不算", () => {
+  const source = [
+    '<Pressable accessibilityState={{ checked: picked }} />',
+    "<Pressable aria-checked={picked} />",
+    "const props = { accessibilityState: { disabled } };",
+    "// accessibilityState={{ checked: true }}",
+    'const note = "accessibilityState={{ checked }}";',
+  ].join("\n");
+  assert.deepEqual(lines(source, "a11y-state"), [1, 3]);
+});
+
 function repository(t) {
   const root = mkdtempSync(join(tmpdir(), "paseo-ui-rules-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

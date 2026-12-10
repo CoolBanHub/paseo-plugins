@@ -4,6 +4,12 @@
 //
 // The canonical copy lives in ui-kit/ at the repository root and is copied
 // into each plugin's client/kit/ by scripts/sync-ui-kit.mjs. Edit it there.
+//
+// Two things about the host's react-native-web are easy to get wrong. A
+// Pressable sets its own tabIndex, 0 unless the prop says otherwise, so
+// `focusable={false}` does not take: a wrapper that has to stay out of the Tab
+// order says `tabIndex={-1}`. And it passes state on to assistive technology
+// from the `aria-*` props only; `accessibilityState` never reaches the DOM.
 import {
   createContext,
   useContext,
@@ -110,6 +116,68 @@ function usePressState() {
 }
 
 /**
+ * A pressable that reports its hover and press state to `style`, for rows and
+ * cards that draw their own feedback from the palette's washes. Both read
+ * false while disabled, so a control that turns off under the pointer does
+ * not stay lit.
+ */
+export function Hoverable({
+  accessibilityRole = "button",
+  accessibilityLabel,
+  disabled = false,
+  onPress,
+  style,
+  children,
+  ...aria
+}: {
+  accessibilityRole?: ComponentProps<typeof Pressable>["accessibilityRole"];
+  accessibilityLabel?: string;
+  disabled?: boolean;
+  onPress: () => void;
+  style: (state: { hovered: boolean; pressed: boolean }) => StyleProp<ViewStyle>;
+  children: ReactNode;
+  /** State for assistive technology, e.g. `'aria-checked'` on a checkbox row. */
+  "aria-checked"?: boolean;
+  "aria-pressed"?: boolean;
+  "aria-busy"?: boolean;
+}) {
+  const { hovered, pressed, handlers } = usePressState();
+  return (
+    <Pressable
+      {...aria}
+      accessibilityRole={accessibilityRole}
+      accessibilityLabel={accessibilityLabel}
+      disabled={disabled}
+      onPress={onPress}
+      {...handlers}
+      style={style({ hovered: hovered && !disabled, pressed: pressed && !disabled })}
+    >
+      {children}
+    </Pressable>
+  );
+}
+
+/** The tinted square that leads a title or stands for a thing without a picture. */
+export function IconTile({ name, color, size = 36 }: { name: string; color: string; size?: number }) {
+  const c = useKit();
+  return (
+    <View
+      style={{
+        width: size,
+        height: size,
+        borderRadius: Math.round(size * 0.28),
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+        backgroundColor: alpha(color, c.light ? 0.12 : 0.16),
+      }}
+    >
+      <Icon name={name} size={Math.round(size * 0.5)} color={color} />
+    </View>
+  );
+}
+
+/**
  * react-native-web draws the browser's focus outline around an input unless
  * told otherwise. It reads "none", React Native's types do not list it.
  */
@@ -128,6 +196,17 @@ const inputBase = (c: Palette, focused: boolean, roomy: boolean): TextStyle => (
   ...noOutline,
   ...transition,
 });
+
+/**
+ * The layout slot of a control that hugs its content. In a column the host
+ * stretches children to full width, so the control itself keeps
+ * `alignSelf: "flex-start"`; in a row that same value would pin it to the
+ * top. This outer view is what the parent lays out instead, so a row can line
+ * the control up with taller neighbours and a column still gets no stretching.
+ */
+function Hug({ children }: { children: ReactNode }) {
+  return <View>{children}</View>;
+}
 
 export type ButtonTone = "primary" | "secondary" | "ghost" | "danger";
 
@@ -185,39 +264,40 @@ export function Button({
   };
   const look = looks[tone];
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel ?? label}
-      accessibilityState={{ disabled, busy }}
-      disabled={off}
-      onPress={onPress}
-      {...handlers}
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "center",
-        gap: 6,
-        height: size === "sm" ? height.sm : height.md,
-        minWidth: size === "sm" ? height.sm : height.md,
-        // In a column a pressable stretches to full width by default; a button hugs its label.
-        alignSelf: "flex-start",
-        paddingHorizontal: size === "sm" ? 8 : 12,
-        borderRadius: radius.control,
-        borderWidth: 1,
-        opacity: off ? 0.55 : 1,
-        ...transition,
-        ...look,
-      }}
-    >
-      {busy ? (
-        <ActivityIndicator size="small" color={look.color} />
-      ) : icon ? (
-        <Icon name={icon} size={14} color={look.color} />
-      ) : null}
-      <Text numberOfLines={1} style={{ ...type.small, fontWeight: "600", color: look.color }}>
-        {label}
-      </Text>
-    </Pressable>
+    <Hug>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel ?? label}
+        aria-busy={busy || undefined}
+        disabled={off}
+        onPress={onPress}
+        {...handlers}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 6,
+          height: size === "sm" ? height.sm : height.md,
+          minWidth: size === "sm" ? height.sm : height.md,
+          alignSelf: "flex-start",
+          paddingHorizontal: size === "sm" ? 8 : 12,
+          borderRadius: radius.control,
+          borderWidth: 1,
+          opacity: off ? 0.55 : 1,
+          ...transition,
+          ...look,
+        }}
+      >
+        {busy ? (
+          <ActivityIndicator size="small" color={look.color} />
+        ) : icon ? (
+          <Icon name={icon} size={14} color={look.color} />
+        ) : null}
+        <Text numberOfLines={1} style={{ ...type.small, fontWeight: "600", color: look.color }}>
+          {label}
+        </Text>
+      </Pressable>
+    </Hug>
   );
 }
 
@@ -247,32 +327,33 @@ export function IconButton({
   const { hovered, handlers } = usePressState();
   const lit = (hovered || active) && !disabled;
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityState={{ disabled }}
-      disabled={disabled}
-      onPress={onPress}
-      {...handlers}
-      style={{
-        width: size,
-        height: size,
-        borderRadius: radius.control,
-        alignItems: "center",
-        justifyContent: "center",
-        alignSelf: "flex-start",
-        flexShrink: 0,
-        opacity: disabled ? 0.55 : 1,
-        ...transition,
-        backgroundColor: lit ? c.hover : "transparent",
-      }}
-    >
-      <Icon
-        name={icon}
-        size={iconSize}
-        color={danger && lit ? c.dangerText : lit ? c.text : c.muted}
-      />
-    </Pressable>
+    <Hug>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        disabled={disabled}
+        onPress={onPress}
+        {...handlers}
+        style={{
+          width: size,
+          height: size,
+          borderRadius: radius.control,
+          alignItems: "center",
+          justifyContent: "center",
+          alignSelf: "flex-start",
+          flexShrink: 0,
+          opacity: disabled ? 0.55 : 1,
+          ...transition,
+          backgroundColor: lit ? c.hover : "transparent",
+        }}
+      >
+        <Icon
+          name={icon}
+          size={iconSize}
+          color={danger && lit ? c.dangerText : lit ? c.text : c.muted}
+        />
+      </Pressable>
+    </Hug>
   );
 }
 
@@ -312,45 +393,47 @@ export function ConfirmButton({
   const off = disabled || busy;
   const lit = (armed || hovered) && !off;
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={armed ? confirmLabel : label}
-      accessibilityState={{ disabled }}
-      disabled={off}
-      onPress={() => {
-        if (armed) {
-          setArmed(false);
-          onConfirm();
-        } else {
-          setArmed(true);
-        }
-      }}
-      {...handlers}
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "center",
-        gap: 6,
-        height: size === "sm" ? height.sm : height.md,
-        paddingHorizontal: size === "sm" ? 8 : 12,
-        borderRadius: radius.control,
-        borderWidth: 1,
-        alignSelf: "flex-start",
-        opacity: off ? 0.55 : 1,
-        ...transition,
-        backgroundColor: lit ? alpha(c.danger, 0.1) : "transparent",
-        borderColor: lit ? c.danger : alpha(c.danger, 0.45),
-      }}
-    >
-      {busy ? (
-        <ActivityIndicator size="small" color={c.dangerText} />
-      ) : (
-        <Icon name={armed ? "TriangleAlert" : icon ?? "Trash2"} size={14} color={c.dangerText} />
-      )}
-      <Text numberOfLines={1} style={{ ...type.small, fontWeight: "600", color: c.dangerText }}>
-        {armed ? confirmLabel : label}
-      </Text>
-    </Pressable>
+    <Hug>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={armed ? confirmLabel : label}
+        aria-busy={busy || undefined}
+        disabled={off}
+        onPress={() => {
+          if (armed) {
+            setArmed(false);
+            onConfirm();
+          } else {
+            setArmed(true);
+          }
+        }}
+        {...handlers}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 6,
+          height: size === "sm" ? height.sm : height.md,
+          paddingHorizontal: size === "sm" ? 8 : 12,
+          borderRadius: radius.control,
+          borderWidth: 1,
+          alignSelf: "flex-start",
+          opacity: off ? 0.55 : 1,
+          ...transition,
+          backgroundColor: lit ? alpha(c.danger, 0.1) : "transparent",
+          borderColor: lit ? c.danger : alpha(c.danger, 0.45),
+        }}
+      >
+        {busy ? (
+          <ActivityIndicator size="small" color={c.dangerText} />
+        ) : (
+          <Icon name={armed ? "TriangleAlert" : icon ?? "Trash2"} size={14} color={c.dangerText} />
+        )}
+        <Text numberOfLines={1} style={{ ...type.small, fontWeight: "600", color: c.dangerText }}>
+          {armed ? confirmLabel : label}
+        </Text>
+      </Pressable>
+    </Hug>
   );
 }
 
@@ -360,35 +443,43 @@ export function Tag({
   tone = "neutral",
   color,
   icon,
+  mono: isMono,
 }: {
   label: string;
   tone?: Tone;
   /** A palette hue (c.blue, c.purple…) instead of a status tone. */
   color?: string;
   icon?: string;
+  /** For ids and other text that belongs in the monospace font. */
+  mono?: boolean;
 }) {
   const c = useKit();
   const picked = color ? { fill: color, text: color } : toneColors(c, tone);
   return (
-    <View
-      accessibilityLabel={label}
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 3,
-        height: 20,
-        paddingHorizontal: 6,
-        borderRadius: radius.tag,
-        alignSelf: "flex-start",
-        flexShrink: 0,
-        backgroundColor: picked ? alpha(picked.fill, c.light ? 0.12 : 0.16) : alpha(c.text, 0.06),
-      }}
-    >
-      {icon ? <Icon name={icon} size={11} color={picked?.text ?? c.muted} /> : null}
-      <Text numberOfLines={1} style={{ ...type.label, ...nums, color: picked?.text ?? c.muted }}>
-        {label}
-      </Text>
-    </View>
+    <Hug>
+      <View
+        accessibilityLabel={label}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 3,
+          height: 20,
+          paddingHorizontal: 6,
+          borderRadius: radius.tag,
+          alignSelf: "flex-start",
+          flexShrink: 0,
+          backgroundColor: picked ? alpha(picked.fill, c.light ? 0.12 : 0.16) : alpha(c.text, 0.06),
+        }}
+      >
+        {icon ? <Icon name={icon} size={11} color={picked?.text ?? c.muted} /> : null}
+        <Text
+          numberOfLines={1}
+          style={{ ...type.label, ...nums, ...(isMono ? { fontFamily: MONO_FONT } : null), color: picked?.text ?? c.muted }}
+        >
+          {label}
+        </Text>
+      </View>
+    </Hug>
   );
 }
 
@@ -408,33 +499,35 @@ export function ChoicePill({
   const { hovered, pressed, handlers } = usePressState();
   const lit = hovered && !disabled;
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityState={{ selected: active, disabled }}
-      disabled={disabled}
-      onPress={onPress}
-      {...handlers}
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 5,
-        height: 26,
-        paddingHorizontal: 10,
-        borderRadius: radius.pill,
-        borderWidth: 1,
-        alignSelf: "flex-start",
-        opacity: disabled ? 0.55 : 1,
-        ...transition,
-        borderColor: active ? c.accent : c.line,
-        backgroundColor: active ? c.selectedWash : pressed ? c.press : lit ? c.hover : c.surface,
-      }}
-    >
-      {active ? <Icon name="Check" size={12} color={c.accent} /> : null}
-      <Text numberOfLines={1} style={{ ...type.small, fontWeight: "600", color: active ? c.text : c.muted }}>
-        {label}
-      </Text>
-    </Pressable>
+    <Hug>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        aria-pressed={active}
+        disabled={disabled}
+        onPress={onPress}
+        {...handlers}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          height: 26,
+          paddingHorizontal: 10,
+          borderRadius: radius.pill,
+          borderWidth: 1,
+          alignSelf: "flex-start",
+          opacity: disabled ? 0.55 : 1,
+          ...transition,
+          borderColor: active ? c.accent : c.line,
+          backgroundColor: active ? c.selectedWash : pressed ? c.press : lit ? c.hover : c.surface,
+        }}
+      >
+        {active ? <Icon name="Check" size={12} color={c.accent} /> : null}
+        <Text numberOfLines={1} style={{ ...type.small, fontWeight: "600", color: active ? c.text : c.muted }}>
+          {label}
+        </Text>
+      </Pressable>
+    </Hug>
   );
 }
 
@@ -454,34 +547,38 @@ export function Segmented<T extends string>({
 }) {
   const c = useKit();
   return (
-    <View
-      accessibilityRole="radiogroup"
-      accessibilityLabel={accessibilityLabel}
-      style={{
-        flexDirection: "row",
-        padding: 3,
-        gap: 2,
-        borderRadius: radius.control + 2,
-        borderWidth: 1,
-        borderColor: c.line,
-        backgroundColor: c.raised,
-        alignSelf: "flex-start",
-        opacity: disabled ? 0.55 : 1,
-      }}
-    >
-      {options.map((option) => {
-        const selected = option.value === value;
-        return (
-          <Segment
-            key={option.value}
-            label={option.label}
-            selected={selected}
-            disabled={disabled}
-            onPress={() => onChange(option.value)}
-          />
-        );
-      })}
-    </View>
+    <Hug>
+      <View
+        accessibilityRole="radiogroup"
+        accessibilityLabel={accessibilityLabel}
+        style={{
+          flexDirection: "row",
+          padding: 3,
+          gap: 2,
+          borderRadius: radius.control + 2,
+          borderWidth: 1,
+          borderColor: c.line,
+          backgroundColor: c.raised,
+          alignSelf: "flex-start",
+          // Shrink rather than overflow when the labels are wider than the pane.
+          flexShrink: 1,
+          opacity: disabled ? 0.55 : 1,
+        }}
+      >
+        {options.map((option) => {
+          const selected = option.value === value;
+          return (
+            <Segment
+              key={option.value}
+              label={option.label}
+              selected={selected}
+              disabled={disabled}
+              onPress={() => onChange(option.value)}
+            />
+          );
+        })}
+      </View>
+    </Hug>
   );
 }
 
@@ -502,17 +599,18 @@ function Segment({
   return (
     <Pressable
       accessibilityRole="radio"
-      accessibilityLabel={label}
-      accessibilityState={{ selected, disabled }}
-      disabled={disabled}
-      onPress={onPress}
-      {...handlers}
-      style={{
-        justifyContent: "center",
-        height: 22,
+        accessibilityLabel={label}
+        aria-checked={selected}
+        disabled={disabled}
+        onPress={onPress}
+        {...handlers}
+        style={{
+          justifyContent: "center",
+          height: 22,
         paddingHorizontal: 10,
         borderRadius: radius.control,
         borderWidth: 1,
+        flexShrink: 1,
         ...transition,
         borderColor: selected ? c.line : "transparent",
         backgroundColor: selected ? c.surface : pressed ? c.press : lit ? c.hover : "transparent",
@@ -586,6 +684,37 @@ export function SearchField({
 
 const labelStyle = (c: Palette): TextStyle => ({ ...type.label, color: c.text });
 
+/** The label above a control, as TextField draws it, so every form row lines up. */
+export function FieldLabel({ children }: { children: ReactNode }) {
+  const c = useKit();
+  return <Text style={labelStyle(c)}>{children}</Text>;
+}
+
+/**
+ * A labelled control that is not a text input: a Segmented, a row of
+ * ChoicePills, a switch. The field's name goes above, one line of help below.
+ */
+export function Field({
+  label,
+  hint,
+  children,
+  style,
+}: {
+  label?: string;
+  hint?: string;
+  children: ReactNode;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const c = useKit();
+  return (
+    <View style={[{ gap: 6 }, style]}>
+      {label ? <FieldLabel>{label}</FieldLabel> : null}
+      {children}
+      {hint ? <Text style={{ ...type.small, color: c.muted }}>{hint}</Text> : null}
+    </View>
+  );
+}
+
 /** A labelled input: the field's name above, one line of help or the problem below. */
 export function TextField({
   label,
@@ -593,6 +722,7 @@ export function TextField({
   error,
   mono: isMono,
   style,
+  wrapStyle,
   ...input
 }: Omit<ComponentProps<typeof TextInput>, "style"> & {
   label?: string;
@@ -601,16 +731,20 @@ export function TextField({
   error?: string;
   mono?: boolean;
   style?: StyleProp<TextStyle>;
+  /** For the box around the input, e.g. `{ flex: 1 }` when inputs sit side by side. */
+  wrapStyle?: StyleProp<ViewStyle>;
 }) {
   const c = useKit();
   const [focused, setFocused] = useState(false);
-  const { onFocus, onBlur } = input;
+  const { onFocus, onBlur, accessibilityLabel } = input;
   const multiline = input.multiline === true;
   return (
-    <View style={{ gap: 6 }}>
+    <View style={[{ gap: 6 }, wrapStyle]}>
       {label ? <Text style={labelStyle(c)}>{label}</Text> : null}
       <TextInput
         {...input}
+        // The label above is plain text, so the input itself has to carry the name.
+        accessibilityLabel={accessibilityLabel ?? label}
         placeholderTextColor={c.faint}
         onFocus={(event) => {
           setFocused(true);
@@ -635,6 +769,29 @@ export function TextField({
   );
 }
 
+/** A checkbox's box. Checkbox draws the control around it; a row that toggles whole draws its own. */
+export function CheckMark({ value }: { value: boolean }) {
+  const c = useKit();
+  return (
+    <View
+      style={{
+        width: 16,
+        height: 16,
+        borderRadius: radius.tag,
+        borderWidth: 1,
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+        ...transition,
+        borderColor: value ? c.brand : c.lineStrong,
+        backgroundColor: value ? c.brand : "transparent",
+      }}
+    >
+      {value ? <Icon name="Check" size={12} color={c.brandText} /> : null}
+    </View>
+  );
+}
+
 /** A checkbox with an optional label. */
 export function Checkbox({
   value,
@@ -650,16 +807,13 @@ export function Checkbox({
   accessibilityLabel?: string;
 }) {
   const c = useKit();
-  const { hovered, handlers } = usePressState();
-  const lit = hovered && !disabled;
   return (
     <Pressable
       accessibilityRole="checkbox"
       accessibilityLabel={accessibilityLabel ?? label}
-      accessibilityState={{ checked: value, disabled }}
+      aria-checked={value}
       disabled={disabled}
       onPress={() => onChange(!value)}
-      {...handlers}
       style={{
         flexDirection: "row",
         alignItems: "center",
@@ -668,27 +822,20 @@ export function Checkbox({
         opacity: disabled ? 0.55 : 1,
       }}
     >
-      <View
-        style={{
-          width: 16,
-          height: 16,
-          borderRadius: radius.tag,
-          borderWidth: 1,
-          alignItems: "center",
-          justifyContent: "center",
-          ...transition,
-          borderColor: value ? c.brand : lit ? c.lineStrong : c.line,
-          backgroundColor: value ? c.brand : "transparent",
-        }}
-      >
-        {value ? <Icon name="Check" size={12} color={c.brandText} /> : null}
-      </View>
+      <CheckMark value={value} />
       {label ? <Text style={{ ...type.body, color: c.text }}>{label}</Text> : null}
     </Pressable>
   );
 }
 
-/** A switch in the host's colors: the accent while on, a hairline gray while off. */
+/**
+ * A switch in the host's colors: the accent while on, a hairline gray while off.
+ *
+ * A click on the native control bubbles to whatever pressable row holds it, so
+ * the row would take a toggle as a press on itself. A nested pressable does not
+ * pass the click on, so an inert one stands between the two. It is no control
+ * of its own: out of the Tab order, and nothing for a screen reader to stop on.
+ */
 export function Switch({
   value,
   onValueChange,
@@ -702,14 +849,16 @@ export function Switch({
 }) {
   const c = useKit();
   return (
-    <NativeSwitch
-      accessibilityLabel={accessibilityLabel}
-      value={value}
-      disabled={disabled}
-      onValueChange={onValueChange}
-      trackColor={{ true: c.brand, false: c.lineStrong }}
-      thumbColor="#ffffff"
-    />
+    <Pressable onPress={() => {}} accessible={false} tabIndex={-1}>
+      <NativeSwitch
+        accessibilityLabel={accessibilityLabel}
+        value={value}
+        disabled={disabled}
+        onValueChange={onValueChange}
+        trackColor={{ true: c.brand, false: c.lineStrong }}
+        thumbColor="#ffffff"
+      />
+    </Pressable>
   );
 }
 
@@ -870,7 +1019,8 @@ export function EmptyState({
 
 /**
  * The bar at the top of a pane: an optional leading control, a title with one
- * line under it, status tags, and the pane's actions on the right.
+ * line under it, status tags, and the pane's actions on the right. `stacked`
+ * drops the actions onto a second row for a pane too narrow to hold both.
  */
 export function PaneHeader({
   leading,
@@ -879,6 +1029,7 @@ export function PaneHeader({
   tags,
   actions,
   children,
+  stacked = false,
 }: {
   leading?: ReactNode;
   title: string;
@@ -888,22 +1039,13 @@ export function PaneHeader({
   /** The pane's actions, right-aligned. At most one is primary. */
   actions?: ReactNode;
   children?: ReactNode;
+  /** Puts `children` and `actions` on a second row, right-aligned. */
+  stacked?: boolean;
 }) {
   const c = useKit();
-  return (
-    <View
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 10,
-        minHeight: 52,
-        paddingHorizontal: 16,
-        paddingVertical: 10,
-        borderBottomWidth: 1,
-        borderBottomColor: c.line,
-        backgroundColor: c.surface,
-      }}
-    >
+  const bar = { borderBottomWidth: 1, borderBottomColor: c.line, backgroundColor: c.surface };
+  const heading = (
+    <>
       {leading}
       <View style={{ flexShrink: 1, minWidth: 0, gap: 2 }}>
         <Text numberOfLines={1} style={{ ...type.heading, color: c.text }}>
@@ -916,10 +1058,50 @@ export function PaneHeader({
         ) : null}
       </View>
       {tags}
-      <View style={{ flex: 1 }} />
+    </>
+  );
+  const trailing = children || actions ? (
+    <>
       {children}
-      {actions ? (
-        <View style={{ flexDirection: "row", flexShrink: 0, alignItems: "center", gap: 8 }}>{actions}</View>
+      {actions}
+    </>
+  ) : null;
+  if (stacked) {
+    return (
+      <View style={{ gap: 10, paddingHorizontal: 16, paddingVertical: 10, ...bar }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>{heading}</View>
+        {trailing ? (
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              gap: 8,
+            }}
+          >
+            {trailing}
+          </View>
+        ) : null}
+      </View>
+    );
+  }
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 10,
+        minHeight: 52,
+        paddingHorizontal: 16,
+        paddingVertical: 10,
+        ...bar,
+      }}
+    >
+      {heading}
+      <View style={{ flex: 1 }} />
+      {trailing ? (
+        <View style={{ flexDirection: "row", flexShrink: 0, alignItems: "center", gap: 8 }}>{trailing}</View>
       ) : null}
     </View>
   );

@@ -72,16 +72,19 @@
 | `Tag` | 状态和分类 | 高 20，语义色浅底加同色字 |
 | `ChoicePill` | 小选项集里选一个 | 选中是强调色描边、浅底、带对勾 |
 | `Segmented` | 两到四个选项里选一个 | 作为一组的分段控件 |
-| `SearchField`、`TextField`、`Checkbox`、`Switch`、`SettingRow` | 表单 | 标签在上，说明或错误在下；聚焦时描边变强调色 |
+| `SearchField`、`TextField`、`Checkbox`、`Switch`、`SettingRow` | 表单 | 标签在上（也是输入框给读屏软件的名字），说明或错误在下；聚焦时描边变强调色。`Switch` 放进可点的行里也只切换自己，不会让行以为被点了一下 |
 | `Card` | 一组表单或一组事实 | 圆角 8、细线，标题 14/600 加一行说明 |
 | `Notice` | 一句话的提示、警告、结果 | 左侧 2 像素色条加中性底，最多带一个操作 |
 | `EmptyState` | 没有内容时 | 图标、缺什么、下一步；至多一个主按钮 |
-| `PaneHeader` | 窗格顶栏 | 标题、一行说明、状态标签，操作靠右 |
+| `PaneHeader` | 窗格顶栏 | 标题、一行说明、状态标签，操作靠右；窗格放不下一行时加 `stacked`，操作换到第二行 |
 | `StatusDot`、`Divider` | 状态点、分隔线 | 点必须带 `label` |
+| `Field`、`FieldLabel` | 输入框以外控件的标签 | 分段控件、胶囊组、开关都用它写标签和说明，和输入框对齐 |
+| `Hoverable`、`CheckMark`、`IconTile` | 自己拼的行和卡 | 可点的行用 `Hoverable` 取悬停和按下状态；整行可点时勾选框只画 `CheckMark`；带色的图标块用 `IconTile` |
 
 ## 交互与文案
 
 - 能点的东西都要有悬停反馈；禁用时变淡，不换样子。
+- 给读屏软件的名字和状态不能省。图标按钮必须带 `label`。选中、勾选、忙碌要写 `aria-checked`、`aria-pressed`、`aria-busy` 属性（`Hoverable` 会原样转下去），不要写 `accessibilityState`：宿主用的 react-native-web 不读它。`Pressable` 只当隔层、不该被 Tab 到时写 `tabIndex={-1}`，`focusable={false}` 在它上面不起作用。
 - 按钮文字用动词开头，不加句号，不写整句。
 - 空状态写下一步该做什么，不写「暂无数据」。
 - 首次加载显示加载态，不要先闪一下「0 条」和空状态；局部刷新只在按钮上转圈。
@@ -95,7 +98,8 @@
 - 写死的颜色字面量；
 - 写死的字号数字；
 - 单独出现或领着标签的文字字符（`‹`、`▾`、`✕`、`＋` 这类），它们应当是图标；
-- 从已弃用的 `@getpaseo/plugin/client/react-native` 导入（改用 `@getpaseo/plugin/client/ui` 或 `react-native`）。
+- 从已弃用的 `@getpaseo/plugin/client/react-native` 导入（改用 `@getpaseo/plugin/client/ui` 或 `react-native`）；
+- `accessibilityState`（宿主不读它；选中、勾选、忙碌改写 `aria-checked` / `aria-pressed` / `aria-busy`）。
 
 还没接入的插件不受检查。确有例外，在那一行末尾写注释说明原因：
 
