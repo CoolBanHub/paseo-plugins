@@ -2446,7 +2446,10 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
   ): Promise<IssueRecord | null> {
     const current = await valuesFor(values);
     const record = byRecord.get(recordId);
-    if (!record || record.status !== "待验收") return null;
+    if (!record) return null;
+    // Same authority as accept(): a stale local mapping must not let an old
+    // card send an already-accepted or released item back to 处理中.
+    if ((await readRecordStatus(current, record)) !== "待验收") return null;
     const reason = clip(note ?? "提出人验收未通过", 400);
     await updateRecord(current, record, {
       状态: ["处理中"],

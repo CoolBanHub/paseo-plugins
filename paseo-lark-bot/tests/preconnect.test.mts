@@ -40,6 +40,7 @@ const binding: ChatBinding = {
   issueReactionEmojis: ["OK"],
   issueAcceptRequester: true,
   issueAcceptUsers: [],
+  issueAcceptAllowedUsers: true,
   issueActions: [],
   issueSyncChat: false,
   rewriteIgnoreStyle: false,

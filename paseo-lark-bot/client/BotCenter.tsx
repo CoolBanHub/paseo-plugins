@@ -372,6 +372,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
               issueReactionEmojis: [...DEFAULT_ISSUE_REACTION_EMOJIS],
               issueAcceptRequester: true,
               issueAcceptUsers: [],
+              issueAcceptAllowedUsers: true,
               issueActions: [],
               issueSyncChat: false,
             },
@@ -1620,16 +1621,24 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                         />
                         <ToggleRow
                           label="提出人默认可验收"
-                          hint="关闭后只有下面额外验收人可以点卡片/表情；关闭且列表为空时，只能到 Base 手动改状态"
+                          hint="关闭后由额外验收人和「允许 @ 的成员」验收；都没有时，只能到 Base 手动改状态"
                           value={chat.issueAcceptRequester}
                           onChange={(value) =>
                             patchBinding(chat.chatId, { issueAcceptRequester: value })
                           }
                         />
+                        <ToggleRow
+                          label="允许 @ 的成员也可验收"
+                          hint="「允许 @ 的成员」名单里的人也能点验收通过/还没修好、用表情验收；名单为空时等于群里所有人"
+                          value={chat.issueAcceptAllowedUsers}
+                          onChange={(value) =>
+                            patchBinding(chat.chatId, { issueAcceptAllowedUsers: value })
+                          }
+                        />
                         <FieldLabel text="额外验收人（open_id）" />
                         {chat.issueAcceptUsers.length === 0 ? (
                           <Text style={{ color: colors().foregroundMuted, fontSize: 12 }}>
-                            未配置额外验收人；当前由提出人验收。
+                            未配置额外验收人；{defaultAcceptors(chat)}
                           </Text>
                         ) : (
                           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
@@ -1691,7 +1700,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                           </View>
                         ) : null}
                         <Text style={{ fontSize: 12, color: colors().foregroundMuted }}>
-                          验收人按 open_id 配置，与「允许 @ 的成员」相互独立；提出人由话题根消息发送者识别。
+                          验收人按 open_id 配置，与「允许 @ 的成员」相互独立；打开「允许 @ 的成员也可验收」后，白名单成员同样能点卡片/表情验收。提出人由话题根消息发送者识别。
                           表情验收需要开发者后台开启事件 im.message.reaction.created_v1 并发布版本；不知道 emoji_type
                           时先点一次，插件日志会打印「忽略未配置的验收表情：XXX」，把 XXX 填进上面的列表即可。
                         </Text>
@@ -1744,7 +1753,8 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                           ) : null}
                         </View>
                         <Text style={{ fontSize: 12, color: colors().foregroundMuted }}>
-                          from 含「待验收」的动作会与「验收通过」并列显示在验收卡片上（可以先发布再验收；在该卡片上执行动作后，本轮回复完会重新发出验收卡片），其他状态匹配的动作出现在对应状态的卡片上。点按钮
+                          from 含「待验收」的动作会与「验收通过」并列显示在验收卡片上（可以先发布再验收；在该卡片上执行动作后，本轮回复完会重新发出验收卡片）。验收通过后的卡片不带动作按钮：其他状态匹配的动作，要在话题里发
+                          /issue card 才会以动作卡片出现。点按钮
                           = 以操作人身份把 prompt
                           发进话题、触发一轮 agent；插件不内置发布流程，部署逻辑留在 agent 的 skill
                           里。allowed 留空跟随本会话「允许 @ 的成员」；from
@@ -2134,6 +2144,19 @@ function CronJobRow({ job }: { job: StatusState["cron"][number] }) {
 /** Identifies the endpoint values a 「测试连接」 result was produced for. */
 function localModelSignature(baseUrl: string, apiKey: string, modelId: string): string {
   return JSON.stringify([baseUrl.trim(), apiKey.trim(), modelId.trim()]);
+}
+
+/** Who accepts when the extra acceptor list is empty. */
+function defaultAcceptors(
+  chat: Pick<ChatBinding, "issueAcceptRequester" | "issueAcceptAllowedUsers">,
+): string {
+  const groups = [
+    chat.issueAcceptRequester ? "提出人" : null,
+    chat.issueAcceptAllowedUsers ? "允许 @ 的成员" : null,
+  ].filter((group): group is string => group !== null);
+  return groups.length > 0
+    ? `当前由${groups.join("和")}验收。`
+    : "当前没有可验收的人，只能到 Base 手动改状态。";
 }
 
 /** Trim strings so cosmetic edits do not mark the form dirty. */

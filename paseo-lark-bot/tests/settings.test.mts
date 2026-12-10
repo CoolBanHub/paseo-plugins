@@ -50,6 +50,8 @@ describe("chat binding schema", () => {
     assert.deepEqual(binding.issueReactionEmojis, [...DEFAULT_ISSUE_REACTION_EMOJIS]);
     assert.equal(binding.issueAcceptRequester, true);
     assert.deepEqual(binding.issueAcceptUsers, []);
+    // On by default: a saved binding without the field gains it on the next parse.
+    assert.equal(binding.issueAcceptAllowedUsers, true);
     assert.deepEqual(binding.issueActions, []);
   });
 

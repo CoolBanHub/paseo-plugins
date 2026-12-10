@@ -128,10 +128,11 @@ import {
 import {
   buildIssueActionCard,
   buildIssueCard,
+  buildIssuePendingCard,
   buildIssueResolvedCard,
+  buildIssueStaleCard,
   parseIssueAction,
   type IssueCardPayload,
-  type IssueCardStatusAction,
 } from "./issue-card.ts";
 import {
   classifyIssueType,
@@ -236,6 +237,8 @@ export interface DispatcherOptions {
   }) => Promise<string | null>;
   /** Injectable thread-root lookup for tests; may also learn sender names. */
   readThreadRootDetail?: (cliPath: string, messageId: string) => Promise<MessageDetail | null>;
+  /** Injectable lookup of the message a reaction sits on; defaults to lark.ts. */
+  readMessageDetail?: (cliPath: string, messageId: string) => Promise<MessageDetail | null>;
   /** Injectable media pipeline for tests. */
   readRaw?: (cliPath: string, messageId: string) => Promise<Record<string, unknown> | null>;
   download?: (options: { cliPath: string; messageId: string; fileKey: string; type: "image" | "file"; maxBytes?: number }) => Promise<{ bytes: Buffer; extension: string }>;
@@ -320,6 +323,61 @@ const MAX_TOPIC_HISTORY = 500;
  * can be redelivered. Refuse the same record+action again inside this window.
  */
 const ISSUE_ACTION_COOLDOWN_MS = 5 * 60_000;
+
+/** One 验收通过 / 还没修好 click on an issue card, as far as deduping needs it. */
+interface IssueReviewClick {
+  cardMessageId: string;
+  action: "accept" | "reject";
+  operatorOpenId: string;
+}
+
+function sameIssueClick(left: IssueReviewClick | undefined, right: IssueReviewClick): boolean {
+  return (
+    left !== undefined &&
+    left.cardMessageId === right.cardMessageId &&
+    left.action === right.action &&
+    left.operatorOpenId === right.operatorOpenId
+  );
+}
+
+/**
+ * What to say when 验收通过 / 还没修好 arrives for a record that is no longer
+ * 待验收. Nothing failed, so the reply states the current state instead of
+ * reporting a "repeat"; the note replaces the buttons of the clicked card.
+ */
+function staleIssueReviewNote(
+  action: IssueReviewClick["action"],
+  status: IssueStatus,
+): { reply: string; note: string } {
+  if (action === "accept") {
+    if (status === "已修复") {
+      return {
+        reply: "这个问题已经验收通过了，不用重复验收。",
+        note: "已验收通过，这张卡片不再接受点击。",
+      };
+    }
+    if (status === "已发布" || status === "已关闭") {
+      return {
+        reply: `这个问题已经是「${status}」，不需要再验收。`,
+        note: `已经是「${status}」，这张卡片不再接受点击。`,
+      };
+    }
+    return {
+      reply: `这个问题还在「${status}」，现在不能验收；等机器人在本话题发出验收卡片后再点。`,
+      note: `问题还在「${status}」，这张卡片已失效；处理完成会重新发出验收卡片。`,
+    };
+  }
+  if (status === "处理中") {
+    return {
+      reply: "这个问题已经打回处理中了，不用重复操作。",
+      note: "已打回处理中，这张卡片不再接受点击。",
+    };
+  }
+  return {
+    reply: `这个问题当前是「${status}」，不能再打回。`,
+    note: `当前是「${status}」，这张卡片不再接受点击。`,
+  };
+}
 /** Chinese labels for non-text message types in thread context. */
 const MEDIA_LABELS: Record<string, string> = {
   image: "图片",
@@ -442,6 +500,7 @@ export function createDispatcher(options: DispatcherOptions) {
   const rewriteLocal = options.rewriteReplyLocal || rewriteReplyWithLocalModel;
   const sendCard = options.replyCard || replyCard;
   const readThreadRootDetail = options.readThreadRootDetail || readMessageDetail;
+  const readReactionMessage = options.readMessageDetail || readMessageDetail;
   const readRaw = options.readRaw || readRawContent;
   const download = options.download || downloadMessageResource;
   const findFfmpeg = options.resolveFfmpeg || resolveFfmpeg;
@@ -660,6 +719,27 @@ export function createDispatcher(options: DispatcherOptions) {
   const issueReaskAfterRun = new Map<string, string>();
   /** Last trigger time per record+action, to swallow double/replayed clicks. */
   const issueActionRuns = new Map<string, number>();
+  /**
+   * Cards that still show buttons, per record. A record keeps one live card:
+   * sending another retires the earlier ones, and a card patched to a
+   * button-less state is dropped here. In-memory only, so a card sent before
+   * a reload stays clickable until used; the click handler then falls back to
+   * the Base status.
+   */
+  const issueLiveCards = new Map<string, string[]>();
+  /** The 验收通过 / 还没修好 click being settled per record. */
+  const issueReviewInFlight = new Map<string, IssueReviewClick>();
+  /**
+   * The last click that changed a record: which one, and the card it left
+   * behind. The click is recognised when repeated; the card is put back when
+   * a later click on it is switched to the working state for nothing.
+   */
+  const issueReviewSettled = new Map<
+    string,
+    { click: IssueReviewClick; card: Record<string, unknown> }
+  >();
+  /** Card clicks and reaction acceptance change a record one at a time. */
+  const issueReviewChains = new Map<string, Promise<unknown>>();
   /** Avoid concurrent model reviews for the same record. */
   const issueStatusReviewing = new Set<string>();
   /** In-flight reviews of set-aside topics per topic; turn-end waits for them. */
@@ -1515,6 +1595,54 @@ export function createDispatcher(options: DispatcherOptions) {
     }
   }
 
+  /** Cards of `recordId` that still show buttons. */
+  function liveIssueCards(recordId: string): string[] {
+    const live = issueLiveCards.get(recordId) ?? [];
+    issueLiveCards.set(recordId, live);
+    pruneMap(issueLiveCards, MAX_TOPIC_HISTORY, recordId);
+    return live;
+  }
+
+  /** A card patched to a button-less state can no longer be used. */
+  function forgetIssueCard(recordId: string, messageId: string): void {
+    const live = issueLiveCards.get(recordId)?.filter((id) => id !== messageId) ?? [];
+    if (live.length === 0) issueLiveCards.delete(recordId);
+    else issueLiveCards.set(recordId, live);
+  }
+
+  /** A card that shows buttons again must be retired by the next card. */
+  function keepIssueCardLive(recordId: string, messageId: string): void {
+    const live = liveIssueCards(recordId);
+    if (!live.includes(messageId)) live.push(messageId);
+  }
+
+  /**
+   * `messageId` is now the card to use for the record: every earlier one that
+   * still shows buttons is replaced by a static note, so a topic never keeps
+   * two cards that both offer 验收通过. The new card is already sent, so the
+   * PATCHes run in the background; if one fails the old card keeps its buttons
+   * and the click handler falls back to the Base status.
+   */
+  function supersedeIssueCards(
+    cliPath: string,
+    record: IssueRecord,
+    messageId: string,
+  ): void {
+    const stale = liveIssueCards(record.recordId).filter((id) => id !== messageId);
+    issueLiveCards.set(record.recordId, [messageId]);
+    if (stale.length === 0) return;
+    const card = buildIssueStaleCard({
+      title: record.title,
+      status: record.status,
+      note: "这张卡片已失效；请在话题里最新发出的卡片上操作。",
+    });
+    void (async () => {
+      for (const staleMessageId of stale) {
+        await patchIssueCard(cliPath, staleMessageId, card);
+      }
+    })();
+  }
+
   /**
    * Send the acceptance card back into the topic. The card callback carries
    * the record id and topic key; the click handler re-reads the record, so a
@@ -1567,7 +1695,10 @@ export function createDispatcher(options: DispatcherOptions) {
           .digest("hex")
           .slice(0, 40)}`,
       });
-      if (messageId) return true;
+      if (messageId) {
+        supersedeIssueCards(cliPath, record, messageId);
+        return true;
+      }
     } catch (error) {
       log("发送问题验收卡片失败，改发文本", error instanceof Error ? error.message : String(error));
     }
@@ -1613,6 +1744,7 @@ export function createDispatcher(options: DispatcherOptions) {
           .digest("hex")
           .slice(0, 40)}`,
       });
+      if (messageId) supersedeIssueCards(cliPath, record, messageId);
       return Boolean(messageId);
     } catch (error) {
       log("发送动作卡片失败", error instanceof Error ? error.message : String(error));
@@ -2683,7 +2815,24 @@ export function createDispatcher(options: DispatcherOptions) {
     ) {
       return true;
     }
-    return binding.issueAcceptUsers.some((user) => user.openId === operatorOpenId);
+    if (binding.issueAcceptUsers.some((user) => user.openId === operatorOpenId)) return true;
+    // An empty allowlist means every member of the chat, like a normal turn.
+    return binding.issueAcceptAllowedUsers && isSenderAllowed(binding, operatorOpenId);
+  }
+
+  /**
+   * Run accept/reject work for one record in arrival order. Two clicks (or a
+   * click and a reaction) must not both read 待验收 before either writes.
+   */
+  async function chainIssueReview<T>(recordId: string, task: () => Promise<T>): Promise<T> {
+    const previous = issueReviewChains.get(recordId) ?? Promise.resolve();
+    const next = previous.then(task, task);
+    issueReviewChains.set(recordId, next);
+    try {
+      return await next;
+    } finally {
+      if (issueReviewChains.get(recordId) === next) issueReviewChains.delete(recordId);
+    }
   }
 
   function handleReaction(event: LarkReactionEvent): void {
@@ -2707,7 +2856,7 @@ export function createDispatcher(options: DispatcherOptions) {
     if (!cliPath) return;
     const identity = await ensureBotIdentity(cliPath);
     if (!identity.openId && !identity.appId) return;
-    const detail = await readMessageDetail(cliPath, reaction.messageId);
+    const detail = await readReactionMessage(cliPath, reaction.messageId);
     if (
       !detail?.chatId ||
       (detail.senderOpenId !== identity.openId && detail.senderOpenId !== identity.appId)
@@ -2730,18 +2879,39 @@ export function createDispatcher(options: DispatcherOptions) {
       log("忽略非验收人的表情回执");
       return;
     }
-    const updated = await tracker.accept(record.recordId, reaction.operatorOpenId, values);
-    if (!updated) {
-      log("表情验收未生效：Base 状态不是待验收或读取失败");
-      return;
-    }
-    await send(
-      cliPath,
-      reaction.messageId,
-      "✅ 已收到你的验收表情，状态改为「已修复」。发布后发 `/issue release` 标记「已发布」。",
-      values,
-      "text",
-    );
+    // One at a time with card clicks on the same record: a click that arrives
+    // while this accept is writing must read the Base only after it.
+    await chainIssueReview(record.recordId, async () => {
+      const updated = await tracker.accept(record.recordId, reaction.operatorOpenId, values);
+      if (!updated) {
+        log("表情验收未生效：Base 状态不是待验收或读取失败");
+        return;
+      }
+      // An acceptance card still in the topic would keep offering 验收通过 for
+      // a record that is 已修复; show the accepted state there instead.
+      const live = liveIssueCards(record.recordId);
+      for (const cardMessageId of live) {
+        await patchIssueCard(
+          cliPath,
+          cardMessageId,
+          buildIssueResolvedCard({
+            title: updated.title,
+            status: updated.status,
+            action: "accept",
+            operatorOpenId: reaction.operatorOpenId,
+          }),
+        );
+      }
+      // The accepted card has no buttons left.
+      for (const cardMessageId of live) forgetIssueCard(record.recordId, cardMessageId);
+      await send(
+        cliPath,
+        reaction.messageId,
+        "✅ 已收到你的验收表情，状态改为「已修复」。发布后发 `/issue release` 标记「已发布」。",
+        values,
+        "text",
+      );
+    });
   }
 
   function handleCardAction(event: LarkCardActionEvent): void {
@@ -2929,54 +3099,173 @@ export function createDispatcher(options: DispatcherOptions) {
       await send(cliPath, event.message_id, "只有提出人或获准的成员可以验收这个问题。", values, "text");
       return;
     }
-    if (action.action === "accept") {
-      const updated = await tracker.accept(action.recordId, event.operator_id, values);
-      if (!updated) {
-        await send(cliPath, event.message_id, "当前状态不是「待验收」，不能重复验收。", values, "text");
+    if (action.action === "accept" || action.action === "reject") {
+      await reviewIssueCard({
+        event,
+        action: action.action,
+        topicKey: action.topicKey,
+        record,
+        binding,
+        values,
+        cliPath,
+        tracker,
+      });
+    }
+  }
+
+  /**
+   * 验收通过 / 还没修好. A repeat of a click that is running or has already
+   * settled adds nothing: a double click or a redelivered callback used to
+   * produce a second reply right after the first.
+   */
+  async function reviewIssueCard(input: {
+    event: LarkCardActionEvent;
+    action: IssueReviewClick["action"];
+    topicKey: string;
+    record: IssueRecord;
+    binding: ChatBinding;
+    values: BotValues;
+    cliPath: string;
+    tracker: IssueTracker;
+  }): Promise<void> {
+    const { event, action, record } = input;
+    const recordId = record.recordId;
+    const click: IssueReviewClick = {
+      cardMessageId: event.message_id,
+      action,
+      operatorOpenId: event.operator_id,
+    };
+    if (
+      sameIssueClick(issueReviewInFlight.get(recordId), click) ||
+      sameIssueClick(issueReviewSettled.get(recordId)?.click, click)
+    ) {
+      return;
+    }
+    await chainIssueReview(recordId, () => settleIssueReviewClick({ ...input, click }));
+  }
+
+  /**
+   * One click, already queued behind the others of its record. The card goes
+   * to a button-less "working" state first: the Base round trips take
+   * seconds, and buttons that stay clickable meanwhile invite a second click.
+   */
+  async function settleIssueReviewClick(input: {
+    event: LarkCardActionEvent;
+    action: IssueReviewClick["action"];
+    topicKey: string;
+    record: IssueRecord;
+    binding: ChatBinding;
+    values: BotValues;
+    cliPath: string;
+    tracker: IssueTracker;
+    click: IssueReviewClick;
+  }): Promise<void> {
+    const { event, action, record, values, cliPath, tracker, click } = input;
+    const recordId = record.recordId;
+    const cardMessageId = event.message_id;
+    // Whatever happens below, this card no longer shows its old buttons.
+    forgetIssueCard(recordId, cardMessageId);
+    issueReviewInFlight.set(recordId, click);
+    const working = patchIssueCard(
+      cliPath,
+      cardMessageId,
+      buildIssuePendingCard({ title: record.title, action, operatorOpenId: event.operator_id }),
+    );
+    let updated: IssueRecord | null = null;
+    let failure: string | null = null;
+    try {
+      updated =
+        action === "accept"
+          ? await tracker.accept(recordId, event.operator_id, values)
+          : await tracker.reject(recordId, event.operator_id, null, values);
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+      log("处理问题卡片回调失败", failure);
+    }
+    // The working state must never land after the final one.
+    await working;
+    try {
+      if (failure || !updated) {
+        await explainUnusedIssueCard({ ...input, failure });
         return;
       }
-      const hasActions = binding.issueActions.some((candidate) =>
-        candidate.from.includes(updated.status),
-      );
-      await patchIssueCard(cliPath, event.message_id, {
+      const card = buildIssueResolvedCard({
         title: updated.title,
         status: updated.status,
-        action: "accept",
+        action,
         operatorOpenId: event.operator_id,
-        actions: binding.issueActions,
-        record: updated,
-        topicKey: action.topicKey,
       });
+      issueReviewSettled.set(recordId, { click, card });
+      pruneMap(issueReviewSettled, MAX_TOPIC_HISTORY, recordId);
+      await patchIssueCard(cliPath, cardMessageId, card);
       await send(
         cliPath,
-        event.message_id,
-        "✅ 已验收，状态改为「已修复」。" +
-          (hasActions
-            ? "卡片上可以直接执行已配置的动作。"
-            : "发布上线后发送 `/issue release` 标记为「已发布」。"),
+        cardMessageId,
+        action === "accept"
+          ? "✅ 已验收，状态改为「已修复」。发布上线后发送 `/issue release` 标记为「已发布」。"
+          : "已打回「处理中」。请在本话题补充还没修好的地方，或 @ 机器人继续处理。",
+        values,
+        "text",
+      );
+    } finally {
+      issueReviewInFlight.delete(recordId);
+    }
+  }
+
+  /**
+   * The click changed nothing. If the Base could not be read or written, the
+   * card gets its buttons back so it can be retried. If the record is simply
+   * no longer 待验收, nothing failed: say where it stands, and take the
+   * buttons off the card the click came from.
+   */
+  async function explainUnusedIssueCard(input: {
+    event: LarkCardActionEvent;
+    action: IssueReviewClick["action"];
+    topicKey: string;
+    record: IssueRecord;
+    binding: ChatBinding;
+    values: BotValues;
+    cliPath: string;
+    tracker: IssueTracker;
+    failure: string | null;
+  }): Promise<void> {
+    const { event, action, topicKey, record, binding, values, cliPath, tracker } = input;
+    const recordId = record.recordId;
+    const cardMessageId = event.message_id;
+    const status = input.failure ? null : await tracker.statusFor(recordId, values);
+    if (input.failure || status === null || status === "待验收") {
+      await patchIssueCard(
+        cliPath,
+        cardMessageId,
+        buildIssueCard({ record, topicKey, actions: binding.issueActions }),
+      );
+      keepIssueCardLive(recordId, cardMessageId);
+      await send(
+        cliPath,
+        cardMessageId,
+        status === "待验收"
+          ? "这次操作没有生效，请再点一次。"
+          : "跟踪表读写失败，这次没有生效；请稍后重新点击，按钮没有恢复时在话题里发 `/issue card`。",
         values,
         "text",
       );
       return;
     }
-    const updated = await tracker.reject(action.recordId, event.operator_id, null, values);
-    if (!updated) {
-      await send(cliPath, event.message_id, "当前状态不是「待验收」，不能重复操作。", values, "text");
-      return;
+    // The working PATCH above already replaced this card. A card this
+    // process settled gets its final state back; an older card becomes a
+    // static note.
+    const { reply, note } = staleIssueReviewNote(action, status);
+    const settled = issueReviewSettled.get(recordId);
+    if (settled?.click.cardMessageId === cardMessageId) {
+      await patchIssueCard(cliPath, cardMessageId, settled.card);
+    } else {
+      await patchIssueCard(
+        cliPath,
+        cardMessageId,
+        buildIssueStaleCard({ title: record.title, status, note }),
+      );
     }
-    await patchIssueCard(cliPath, event.message_id, {
-      title: updated.title,
-      status: updated.status,
-      action: "reject",
-      operatorOpenId: event.operator_id,
-    });
-    await send(
-      cliPath,
-      event.message_id,
-      "已打回「处理中」。请在本话题补充还没修好的地方，或 @ 机器人继续处理。",
-      values,
-      "text",
-    );
+    await send(cliPath, cardMessageId, reply, values, "text");
   }
 
   /**
@@ -3113,13 +3402,18 @@ export function createDispatcher(options: DispatcherOptions) {
       summary: `已触发「${configured.label}」`,
       values,
     });
-    await patchIssueCard(cliPath, event.message_id, {
-      title: record.title,
-      status,
-      action: "run",
-      operatorOpenId: event.operator_id,
-      runLabel: configured.label,
-    });
+    await patchIssueCard(
+      cliPath,
+      event.message_id,
+      buildIssueResolvedCard({
+        title: record.title,
+        status,
+        action: "run",
+        operatorOpenId: event.operator_id,
+        runLabel: configured.label,
+      }),
+    );
+    forgetIssueCard(record.recordId, event.message_id);
     await send(
       cliPath,
       event.message_id,
@@ -3144,18 +3438,8 @@ export function createDispatcher(options: DispatcherOptions) {
   async function patchIssueCard(
     cliPath: string,
     messageId: string,
-    options: {
-      title: string;
-      status: IssueStatus;
-      action: IssueCardStatusAction;
-      operatorOpenId: string;
-      actions?: IssueAction[];
-      record?: IssueRecord;
-      topicKey?: string;
-      runLabel?: string;
-    },
+    card: Record<string, unknown>,
   ): Promise<void> {
-    const card = buildIssueResolvedCard(options);
     // TLS timeouts are common on this path; one failed PATCH would otherwise
     // leave a stale card with the old buttons forever.
     for (let attempt = 0; attempt < 3; attempt += 1) {

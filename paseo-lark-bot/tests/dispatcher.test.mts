@@ -69,6 +69,7 @@ function baseValues(overrides: Partial<BotValues> = {}): BotValues {
         issueReactionEmojis: ["OK", "THUMBSUP", "THANKS", "DONE", "YES", "Yes", "CheckMark", "JIAYI"],
         issueAcceptRequester: true,
   issueAcceptUsers: [],
+  issueAcceptAllowedUsers: true,
   issueActions: [],
   issueSyncChat: false,
         rewriteIgnoreStyle: false,
@@ -1861,6 +1862,7 @@ describe("p2p and delivery hygiene", () => {
         issueReactionEmojis: ["OK", "THUMBSUP", "THANKS", "DONE", "YES", "Yes", "CheckMark", "JIAYI"],
         issueAcceptRequester: true,
   issueAcceptUsers: [],
+  issueAcceptAllowedUsers: true,
   issueActions: [],
   issueSyncChat: false,
         rewriteIgnoreStyle: false,
@@ -4266,6 +4268,7 @@ describe("completion mentions", () => {
       issueReactionEmojis: ["OK", "THUMBSUP", "THANKS", "DONE", "YES", "Yes", "CheckMark", "JIAYI"],
       issueAcceptRequester: true,
   issueAcceptUsers: [],
+  issueAcceptAllowedUsers: true,
   issueActions: [],
   issueSyncChat: false,
       rewriteIgnoreStyle: false,
@@ -4712,7 +4715,7 @@ describe("issue action buttons", () => {
     assert.match(h.replies.at(-1)?.text ?? "", /已重发动作卡片/u);
   });
 
-  it("adds the configured buttons to the card after acceptance", async () => {
+  it("does not add the configured buttons to the card after acceptance", async () => {
     const record = issueActionRecord({ status: "待验收" });
     const { tracker } = actionTracker(record);
     (tracker as unknown as { accept: () => Promise<IssueRecord> }).accept = async () => ({
@@ -4734,11 +4737,11 @@ describe("issue action buttons", () => {
     );
     await flush();
 
-    const card = JSON.stringify(h.cardUpdates[0]?.card);
-    assert.match(card, /发布到生产/u);
-    assert.match(card, /"action":"run"/u);
-    assert.match(card, /"actionId":"release"/u);
-    assert.match(h.replies.at(-1)?.text ?? "", /卡片上可以直接执行已配置的动作/u);
+    assert.match(JSON.stringify(h.cardUpdates[0]?.card), /正在验收通过/u, "the card first shows a working state");
+    const card = JSON.stringify(h.cardUpdates.at(-1)?.card);
+    assert.match(card, /已验收通过/u);
+    assert.doesNotMatch(card, /"tag":"button"/u, "an accepted record has nothing to run from this card");
+    assert.match(h.replies.at(-1)?.text ?? "", /✅ 已验收，状态改为「已修复」。发布上线后发送/u);
   });
 
   function releaseBeforeAcceptValues(): BotValues {
@@ -4829,6 +4832,481 @@ describe("issue action buttons", () => {
       h.cards[1]?.idempotencyKey,
       "each card needs its own key, or Feishu drops it as a duplicate",
     );
+  });
+});
+
+describe("issue card review clicks", () => {
+  function reviewRecord(overrides: Partial<IssueRecord> = {}): IssueRecord {
+    return {
+      recordId: "rec_review",
+      chatId: "oc_group",
+      rootMessageId: "om_root",
+      threadId: "omt_review",
+      requesterOpenId: "ou_yuki",
+      title: "接单后无法联系老板和组队了",
+      status: "待验收",
+      baseToken: "bascnTest",
+      tableId: "tblTest",
+      lastActiveAt: 1,
+      messageCount: 1,
+      mediaSynced: [],
+      chatSyncedAt: 0,
+      updatedAt: 1,
+      ...overrides,
+    };
+  }
+
+  function reviewValues(overrides: Partial<ChatBinding> = {}): BotValues {
+    const values = baseValues();
+    values.chats[0] = {
+      ...values.chats[0]!,
+      issueTracking: "auto",
+      issueBaseToken: "bascnTest",
+      issueTableId: "tblTest",
+      ...overrides,
+    };
+    return values;
+  }
+
+  const releaseAction = {
+    id: "release",
+    label: "发布到生产",
+    prompt: "发布到生产",
+    from: ["待验收", "已修复"] as Array<IssueRecord["status"]>,
+    confirm: "",
+    allowed: [],
+    type: "primary" as const,
+  };
+
+  /** Tracker double with one mutable Base status; every call is recorded. */
+  function reviewTracker(record: IssueRecord, status: IssueRecord["status"] = record.status) {
+    let current = status;
+    const calls: string[] = [];
+    const move = (action: "accept" | "reject"): IssueRecord | null => {
+      calls.push(action);
+      if (current !== "待验收") return null;
+      current = action === "accept" ? "已修复" : "处理中";
+      return { ...record, status: current };
+    };
+    const tracker = {
+      observe: () => {},
+      recordFor: () => record,
+      recordForTopic: () => record,
+      accept: async () => move("accept"),
+      reject: async () => move("reject"),
+      statusFor: async () => {
+        calls.push("status");
+        return current;
+      },
+      updateProgress: () => {},
+    } as unknown as IssueTracker;
+    return { tracker, calls };
+  }
+
+  function reviewClick(
+    record: IssueRecord,
+    action: "accept" | "reject",
+    overrides: Partial<LarkCardActionEvent> = {},
+  ): LarkCardActionEvent {
+    return cardAction({
+      message_id: "om_review_card",
+      operator_id: "ou_yuki",
+      action_value: JSON.stringify({
+        kind: "issue",
+        action,
+        recordId: record.recordId,
+        chatId: record.chatId,
+        topicKey: record.threadId,
+      }),
+      ...overrides,
+    });
+  }
+
+  /** More ticks than `flush`: a queued click only starts once the one before it settled. */
+  async function settle(): Promise<void> {
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+
+  const cardText = (card: Record<string, unknown> | undefined): string => JSON.stringify(card);
+
+  it("switches the card to a working state before the Base round trips", async () => {
+    const record = reviewRecord();
+    let updatesWhenRead = -1;
+    let h!: Harness;
+    const tracker = {
+      observe: () => {},
+      recordFor: () => record,
+      recordForTopic: () => record,
+      accept: async () => {
+        updatesWhenRead = h.cardUpdates.length;
+        return { ...record, status: "已修复" as const };
+      },
+      statusFor: async () => "已修复" as const,
+      updateProgress: () => {},
+    } as unknown as IssueTracker;
+    h = makeHarness(reviewValues(), { issueTracker: tracker });
+    h.dispatch.handleCardAction(reviewClick(record, "accept"));
+    await settle();
+
+    assert.equal(updatesWhenRead, 1, "the working card is PATCHed before the Base is read");
+    const working = cardText(h.cardUpdates[0]?.card);
+    assert.match(working, /正在验收通过/u);
+    assert.doesNotMatch(working, /"tag":"button"/u, "the buttons go with the first PATCH");
+    assert.equal(h.cardUpdates.length, 2, "the final state replaces the working one");
+    assert.match(cardText(h.cardUpdates[1]?.card), /已验收通过/u);
+    assert.deepEqual(
+      h.replies.map((reply) => reply.text),
+      ["✅ 已验收，状态改为「已修复」。发布上线后发送 `/issue release` 标记为「已发布」。"],
+    );
+  });
+
+  it("swallows a repeated click while it is running and after it settled", async () => {
+    const record = reviewRecord();
+    let acceptCalls = 0;
+    let release!: () => void;
+    const tracker = {
+      observe: () => {},
+      recordFor: () => record,
+      recordForTopic: () => record,
+      accept: () => {
+        acceptCalls += 1;
+        return new Promise<IssueRecord>((resolve) => {
+          release = () => resolve({ ...record, status: "已修复" });
+        });
+      },
+      statusFor: async () => "已修复" as const,
+      updateProgress: () => {},
+    } as unknown as IssueTracker;
+    const h = makeHarness(reviewValues(), { issueTracker: tracker });
+    h.dispatch.handleCardAction(reviewClick(record, "accept", { event_id: "evt-1" }));
+    await settle();
+    assert.equal(acceptCalls, 1);
+
+    // Seven seconds in, the first click is still writing the Base.
+    h.dispatch.handleCardAction(reviewClick(record, "accept", { event_id: "evt-2" }));
+    await settle();
+    assert.equal(acceptCalls, 1, "a repeat must not start a second accept");
+
+    release();
+    await settle();
+    h.dispatch.handleCardAction(reviewClick(record, "accept", { event_id: "evt-3" }));
+    await settle();
+
+    assert.equal(acceptCalls, 1);
+    assert.deepEqual(
+      h.replies.map((reply) => reply.text),
+      ["✅ 已验收，状态改为「已修复」。发布上线后发送 `/issue release` 标记为「已发布」。"],
+      "one click, one reply: no 不能重复验收 after a successful accept",
+    );
+  });
+
+  it("tells a second person the record is already accepted, and leaves the settled card alone", async () => {
+    const record = reviewRecord();
+    const { tracker, calls } = reviewTracker(record);
+    const h = makeHarness(reviewValues(), { issueTracker: tracker });
+    h.dispatch.handleCardAction(reviewClick(record, "accept", { operator_id: "ou_yuki" }));
+    await settle();
+    h.dispatch.handleCardAction(reviewClick(record, "accept", { operator_id: "ou_dev" }));
+    await settle();
+
+    assert.deepEqual(calls, ["accept", "accept", "status"], "the late click reads the Base again");
+    assert.deepEqual(
+      h.replies.map((reply) => reply.text),
+      [
+        "✅ 已验收，状态改为「已修复」。发布上线后发送 `/issue release` 标记为「已发布」。",
+        "这个问题已经验收通过了，不用重复验收。",
+      ],
+    );
+    assert.equal(
+      cardText(h.cardUpdates.at(-1)?.card).includes("正在验收通过"),
+      false,
+      "the card ends on the accepted state again, not on the working one",
+    );
+    assert.match(cardText(h.cardUpdates.at(-1)?.card), /已验收通过/u);
+    assert.match(cardText(h.cardUpdates.at(-1)?.card), /ou_yuki/u, "the original operator is kept");
+  });
+
+  it("restores a settled card, still without action buttons, when someone else clicks it again", async () => {
+    const record = reviewRecord();
+    const { tracker } = reviewTracker(record);
+    const h = makeHarness(reviewValues({ issueActions: [releaseAction] }), { issueTracker: tracker });
+    h.dispatch.handleCardAction(reviewClick(record, "accept"));
+    await settle();
+    h.dispatch.handleCardAction(reviewClick(record, "accept", { operator_id: "ou_dev" }));
+    await settle();
+
+    const last = cardText(h.cardUpdates.at(-1)?.card);
+    assert.match(last, /已验收通过/u, "the settled card is put back");
+    assert.doesNotMatch(last, /"tag":"button"/u, "even though an action is configured for 已修复");
+    assert.doesNotMatch(last, /正在验收通过/u);
+  });
+
+  it("queues a card click behind a reaction acceptance on the same record", async () => {
+    const record = reviewRecord();
+    const { tracker } = reviewTracker(record);
+    let status: IssueRecord["status"] = "待验收";
+    let acceptCalls = 0;
+    let release!: () => void;
+    Object.assign(tracker, {
+      accept: () => {
+        acceptCalls += 1;
+        // Past the first call the Base already says 已修复.
+        if (acceptCalls > 1) return Promise.resolve(null);
+        return new Promise<IssueRecord | null>((resolve) => {
+          release = () => {
+            status = "已修复";
+            resolve({ ...record, status });
+          };
+        });
+      },
+      statusFor: async () => status,
+    });
+    const h = makeHarness(reviewValues(), {
+      issueTracker: tracker,
+      readMessageDetail: async () => ({
+        text: "已修复，请验收",
+        senderOpenId: BOT,
+        senderName: "测试机器人",
+        chatId: "oc_group",
+        rootId: "om_root",
+        threadId: "omt_review",
+        senderType: "bot",
+      }),
+    });
+    h.dispatch.handleReaction({
+      event: {
+        message_id: "om_bot_reply",
+        reaction_type: { emoji_type: "THUMBSUP" },
+        user_id: { open_id: "ou_yuki" },
+      },
+    });
+    await settle();
+    assert.equal(acceptCalls, 1);
+
+    h.dispatch.handleCardAction(reviewClick(record, "accept", { operator_id: "ou_dev" }));
+    await settle();
+    assert.equal(acceptCalls, 1, "the click waits while the reaction's accept is still writing");
+
+    release();
+    await settle();
+    assert.equal(acceptCalls, 2, "the click then reads the Base for itself");
+    assert.match(h.replies.at(-1)?.text ?? "", /已经验收通过了，不用重复验收/u);
+  });
+
+  it("takes the buttons off an older card clicked after the record moved on", async () => {
+    const record = reviewRecord({ status: "处理中" });
+    const { tracker } = reviewTracker(record, "处理中");
+    const h = makeHarness(reviewValues(), { issueTracker: tracker });
+    h.dispatch.handleCardAction(
+      reviewClick(record, "accept", { message_id: "om_old_card", operator_id: "ou_dev" }),
+    );
+    await settle();
+
+    assert.match(h.replies.at(-1)?.text ?? "", /还在「处理中」，现在不能验收/u);
+    const stale = cardText(
+      h.cardUpdates.filter((entry) => entry.messageId === "om_old_card").at(-1)?.card,
+    );
+    assert.match(stale, /已失效/u);
+    assert.doesNotMatch(stale, /"tag":"button"/u);
+  });
+
+  it("says where the record stands when 还没修好 can no longer apply", async () => {
+    const record = reviewRecord();
+    const { tracker } = reviewTracker(record, "已修复");
+    const h = makeHarness(reviewValues(), { issueTracker: tracker });
+    h.dispatch.handleCardAction(
+      reviewClick(record, "reject", { message_id: "om_stale_card", operator_id: "ou_yuki" }),
+    );
+    await settle();
+
+    assert.match(h.replies.at(-1)?.text ?? "", /当前是「已修复」，不能再打回/u);
+    const stale = cardText(
+      h.cardUpdates.filter((entry) => entry.messageId === "om_stale_card").at(-1)?.card,
+    );
+    assert.match(stale, /状态：已修复/u);
+    assert.doesNotMatch(stale, /"tag":"button"/u);
+  });
+
+  it("gives the card its buttons back when the Base write fails", async () => {
+    const record = reviewRecord();
+    const tracker = {
+      observe: () => {},
+      recordFor: () => record,
+      recordForTopic: () => record,
+      accept: async () => {
+        throw new Error("base 超时");
+      },
+      statusFor: async () => "待验收" as const,
+      updateProgress: () => {},
+    } as unknown as IssueTracker;
+    const h = makeHarness(reviewValues(), { issueTracker: tracker });
+    h.dispatch.handleCardAction(reviewClick(record, "accept"));
+    await settle();
+
+    assert.match(h.replies.at(-1)?.text ?? "", /跟踪表读写失败，这次没有生效/u);
+    assert.equal(cardText(h.cardUpdates[0]?.card).includes("正在验收通过"), true);
+    const restored = cardText(h.cardUpdates.at(-1)?.card);
+    assert.match(restored, /"action":"accept"/u, "the buttons come back so the click can be retried");
+    assert.doesNotMatch(restored, /正在验收通过/u);
+
+    // A retry after the failure is a real click again, not a swallowed repeat.
+    (tracker as unknown as { accept: () => Promise<IssueRecord | null> }).accept = async () => ({
+      ...record,
+      status: "已修复",
+    });
+    h.dispatch.handleCardAction(reviewClick(record, "accept", { event_id: "evt-retry" }));
+    await settle();
+    assert.match(h.replies.at(-1)?.text ?? "", /✅ 已验收/u);
+  });
+
+  it("gives the card its buttons back when the Base status cannot be read", async () => {
+    const record = reviewRecord();
+    const { tracker } = reviewTracker(record);
+    (tracker as unknown as { statusFor: () => Promise<null> }).statusFor = async () => null;
+    (tracker as unknown as { accept: () => Promise<null> }).accept = async () => null;
+    const h = makeHarness(reviewValues(), { issueTracker: tracker });
+    h.dispatch.handleCardAction(reviewClick(record, "accept"));
+    await settle();
+
+    assert.match(h.replies.at(-1)?.text ?? "", /跟踪表读写失败，这次没有生效/u);
+    assert.match(cardText(h.cardUpdates.at(-1)?.card), /"action":"accept"/u);
+  });
+
+  it("retires the earlier card when a new one is sent", async () => {
+    const record = reviewRecord();
+    const { tracker } = reviewTracker(record);
+    const h = makeHarness(reviewValues(), { issueTracker: tracker });
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_cmd_1", content: "@_user_1 /issue card" }),
+    );
+    await settle();
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_cmd_2", content: "@_user_1 /issue card" }),
+    );
+    await settle();
+
+    assert.equal(h.cards.length, 2);
+    const first = cardText(h.cardUpdates.find((entry) => entry.messageId === h.cards[0]?.cardMessageId)?.card);
+    assert.match(first, /这张卡片已失效/u);
+    assert.doesNotMatch(first, /"tag":"button"/u);
+    assert.equal(
+      h.cardUpdates.some((entry) => entry.messageId === h.cards[1]?.cardMessageId),
+      false,
+      "the newest card keeps its buttons",
+    );
+  });
+
+  it("leaves the accepted card alone when /issue card sends an action card", async () => {
+    const record = reviewRecord();
+    const { tracker } = reviewTracker(record);
+    const h = makeHarness(reviewValues({ issueActions: [releaseAction] }), { issueTracker: tracker });
+    h.dispatch.handleCardAction(reviewClick(record, "accept"));
+    await settle();
+    const updatesAfterAccept = h.cardUpdates.length;
+    assert.doesNotMatch(cardText(h.cardUpdates.at(-1)?.card), /发布到生产/u);
+
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_cmd", content: "@_user_1 /issue card" }),
+    );
+    await settle();
+
+    assert.equal(h.cards.length, 1, "已修复 gets an action card on request");
+    assert.match(JSON.stringify(h.cards[0]?.card), /发布到生产/u);
+    assert.equal(h.cardUpdates.length, updatesAfterAccept, "the accepted card has no buttons to retire");
+  });
+
+  describe("who may accept", () => {
+    const allowDev = { allowedUsers: [{ openId: "ou_dev", name: "开发" }] };
+
+    it("lets a member of the @ allowlist accept and reject", async () => {
+      for (const action of ["accept", "reject"] as const) {
+        const record = reviewRecord();
+        const { tracker, calls } = reviewTracker(record);
+        const h = makeHarness(reviewValues(allowDev), { issueTracker: tracker });
+        h.dispatch.handleCardAction(reviewClick(record, action, { operator_id: "ou_dev" }));
+        await settle();
+
+        assert.deepEqual(calls, [action]);
+        assert.match(
+          h.replies.at(-1)?.text ?? "",
+          action === "accept" ? /✅ 已验收/u : /已打回「处理中」/u,
+        );
+      }
+    });
+
+    it("keeps the @ allowlist out of acceptance when the switch is off", async () => {
+      const record = reviewRecord();
+      const { tracker, calls } = reviewTracker(record);
+      const h = makeHarness(
+        reviewValues({ ...allowDev, issueAcceptAllowedUsers: false }),
+        { issueTracker: tracker },
+      );
+      h.dispatch.handleCardAction(reviewClick(record, "accept", { operator_id: "ou_dev" }));
+      await settle();
+
+      assert.deepEqual(calls, []);
+      assert.match(h.replies.at(-1)?.text ?? "", /只有提出人或获准的成员/u);
+    });
+
+    it("still refuses members outside the @ allowlist", async () => {
+      const record = reviewRecord();
+      const { tracker, calls } = reviewTracker(record);
+      const h = makeHarness(reviewValues(allowDev), { issueTracker: tracker });
+      h.dispatch.handleCardAction(reviewClick(record, "accept", { operator_id: "ou_other" }));
+      await settle();
+
+      assert.deepEqual(calls, []);
+      assert.match(h.replies.at(-1)?.text ?? "", /只有提出人或获准的成员/u);
+    });
+
+    it("treats an empty @ allowlist as everyone, only while the switch is on", async () => {
+      for (const issueAcceptAllowedUsers of [true, false]) {
+        const record = reviewRecord();
+        const { tracker, calls } = reviewTracker(record);
+        const h = makeHarness(reviewValues({ issueAcceptAllowedUsers }), { issueTracker: tracker });
+        h.dispatch.handleCardAction(reviewClick(record, "accept", { operator_id: "ou_stranger" }));
+        await settle();
+
+        assert.deepEqual(calls, issueAcceptAllowedUsers ? ["accept"] : []);
+      }
+    });
+
+    it("lets a member of the @ allowlist accept by reaction", async () => {
+      const record = reviewRecord();
+      const { tracker, calls } = reviewTracker(record);
+      const h = makeHarness(reviewValues({ ...allowDev, issueActions: [releaseAction] }), {
+        issueTracker: tracker,
+        readMessageDetail: async () => ({
+          text: "已修复，请验收",
+          senderOpenId: BOT,
+          senderName: "测试机器人",
+          chatId: "oc_group",
+          rootId: "om_root",
+          threadId: "omt_review",
+          senderType: "bot",
+        }),
+      });
+      await h.dispatch.handleMessageEvent(
+        groupEvent({ sender_id: "ou_dev", message_id: "om_cmd", content: "@_user_1 /issue card" }),
+      );
+      await settle();
+      h.dispatch.handleReaction({
+        event: {
+          message_id: "om_bot_reply",
+          reaction_type: { emoji_type: "THUMBSUP" },
+          user_id: { open_id: "ou_dev" },
+        },
+      });
+      await settle();
+
+      assert.deepEqual(calls, ["status", "accept"], "the status read belongs to /issue card");
+      assert.match(h.replies.at(-1)?.text ?? "", /已收到你的验收表情/u);
+      const card = cardText(h.cardUpdates.find((entry) => entry.messageId === h.cards[0]?.cardMessageId)?.card);
+      assert.match(card, /已验收通过/u, "the acceptance card stops offering 验收通过");
+      assert.doesNotMatch(card, /"tag":"button"/u, "and does not take the actions of 已修复");
+    });
   });
 });
 

@@ -38,8 +38,9 @@ export const DEFAULT_ISSUE_REACTION_EMOJIS = [
 
 /** Who may accept a 待验收 record via card or reaction. */
 // Acceptors are configured per binding: the requester (optional) plus an
-// explicit list of users. This is intentionally separate from allowedUsers,
-// which gates who may trigger the bot.
+// explicit list of users, and optionally everyone in allowedUsers. The list
+// of extra acceptors stays separate from allowedUsers, which gates who may
+// trigger the bot.
 
 /**
  * Who to @ after a turn finishes. Mentions are sent as a separate plain-text
@@ -244,7 +245,9 @@ export const issueActionSchema = z.object({
   /**
    * Statuses the button may run from; the Base status is re-read on click.
    * 待验收 puts the button beside 验收通过, so a release can run before the
-   * requester accepts (e.g. to verify in production).
+   * requester accepts (e.g. to verify in production). The card shown after
+   * acceptance never carries buttons: an action of any other status only
+   * reaches the chat through `/issue card`.
    */
   from: z.array(issueStatusSchema).min(1).default(["待验收", "已修复"]),
   /** Optional second-confirmation dialog text. */
@@ -441,14 +444,21 @@ export const chatBindingSchema = z.object({
   issueReactionAccept: z.boolean().default(true),
   /** Emoji ids accepted; empty disables reaction acceptance. */
   issueReactionEmojis: z.array(z.string()).default([...DEFAULT_ISSUE_REACTION_EMOJIS]),
-  /** Requester only (default), or requester plus the binding allowlist. */
   /** Whether the topic root sender may accept. */
   issueAcceptRequester: z.boolean().default(true),
   /** Additional people allowed to accept; names are display-only. */
   issueAcceptUsers: z.array(allowedUserSchema).default([]),
   /**
-   * Extra buttons on the post-acceptance issue card. Each one is just a
-   * trusted prompt injected into the topic; no deploy logic lives here.
+   * Members of `allowedUsers` may accept or reject on the card (and by
+   * reaction) as well. An empty `allowedUsers` means every member of the
+   * chat, same as a normal turn.
+   */
+  issueAcceptAllowedUsers: z.boolean().default(true),
+  /**
+   * Extra buttons on the issue cards: on the acceptance card for the actions
+   * whose `from` covers 待验收, and on the card `/issue card` re-sends for
+   * any other status. Each one is just a trusted prompt injected into the
+   * topic; no deploy logic lives here.
    */
   issueActions: z.array(issueActionSchema).max(5).default([]),
 });

@@ -14,7 +14,12 @@ import {
   issueAiModelChoice,
   issueRecordUrl,
 } from "../server/issues.ts";
-import { buildIssueCard, buildIssueResolvedCard, parseIssueAction } from "../server/issue-card.ts";
+import {
+  buildIssueActionCard,
+  buildIssueCard,
+  buildIssueResolvedCard,
+  parseIssueAction,
+} from "../server/issue-card.ts";
 import { parseIssueClassification } from "../server/issue-classifier.ts";
 import type { LarkMessageEvent } from "../server/lark-events.ts";
 import { DEFAULT_BOT_VALUES, type BotValues, type ChatBinding } from "../shared/settings.ts";
@@ -68,6 +73,7 @@ function binding(overrides: Partial<ChatBinding> = {}): ChatBinding {
     issueReactionEmojis: ["OK", "THUMBSUP", "THANKS", "DONE", "YES", "Yes", "CheckMark", "JIAYI"],
     issueAcceptRequester: true,
     issueAcceptUsers: [],
+    issueAcceptAllowedUsers: true,
     issueActions: [],
     issueSyncChat: false,
     ...overrides,
@@ -941,6 +947,72 @@ describe("issue tracker", () => {
     }
   });
 
+  it("rejects from the Base status, so a stale mapping cannot reopen an accepted record", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
+    try {
+      let remoteStatus = "待验收";
+      const fake = fakeRun((args) => {
+        if (args.includes("+record-list")) {
+          return { ok: true, data: { fields: [], data: [], record_id_list: [] } };
+        }
+        if (args.includes("+record-batch-create")) {
+          return { ok: true, data: { record_id_list: ["rec_1"] } };
+        }
+        if (args.includes("+record-get")) {
+          return { ok: true, data: { fields: ["状态"], data: [[remoteStatus]], record_id_list: ["rec_1"] } };
+        }
+        return { ok: true, data: {} };
+      });
+      const tracker = createIssueTracker({
+        readValues: async () => values(),
+        storePath: join(dir, "records.json"),
+        baseStorePath: join(dir, "base.json"),
+        run: fake.run,
+      });
+      tracker.observe(rootEvent(), binding(), values());
+      await waitFor(() => tracker.recordForTopic(CHAT, THREAD) !== null);
+      tracker.markWorking(rootEvent(), binding(), values());
+      await waitFor(() => tracker.recordForTopic(CHAT, THREAD)?.status === "处理中");
+      const done = await tracker.markDone({
+        chatId: CHAT,
+        topicKey: THREAD,
+        summary: "已修复会话恢复逻辑",
+        values: values(),
+      });
+      assert.equal(done?.status, "待验收");
+
+      const rejected = await tracker.reject("rec_1", USER, null, values());
+      assert.equal(rejected?.status, "处理中");
+      assert.equal(tracker.recordForTopic(CHAT, THREAD)?.status, "处理中");
+      const rejectedFields = updates(fake.calls).at(-1);
+      assert.deepEqual(rejectedFields?.["状态"], ["处理中"]);
+      assert.deepEqual(rejectedFields?.["验收人"], []);
+
+      assert.equal(
+        (
+          await tracker.markDone({
+            chatId: CHAT,
+            topicKey: THREAD,
+            summary: "再次修复",
+            values: values(),
+          })
+        )?.status,
+        "待验收",
+      );
+      // Accepted straight in the Base; the local mapping still says 待验收.
+      remoteStatus = "已修复";
+      const writes = updates(fake.calls).length;
+      assert.equal(await tracker.reject("rec_1", USER, null, values()), null);
+      assert.equal(
+        updates(fake.calls).length,
+        writes,
+        "must not send an accepted record back to 处理中",
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("moves 待处理 → 处理中 → 待验收 → 已修复 → 已发布", async () => {
     const dir = await mkdtemp(join(tmpdir(), "lark-issue-"));
     try {
@@ -1470,6 +1542,7 @@ describe("issue tracker", () => {
             issueReactionEmojis: ["OK", "THUMBSUP", "THANKS", "DONE", "YES", "Yes", "CheckMark", "JIAYI"],
             issueAcceptRequester: true,
     issueAcceptUsers: [],
+    issueAcceptAllowedUsers: true,
           }),
         ],
       });
@@ -1826,33 +1899,32 @@ describe("issue card", () => {
       chatSyncedAt: 0,
       updatedAt: 1,
     };
-    const card = buildIssueResolvedCard({
+    const actions = [
+      {
+        id: "release",
+        label: "发布到生产",
+        prompt: "发布到生产",
+        from: ["已修复" as const],
+        confirm: "确认发布到生产？",
+        allowed: [],
+        type: "primary" as const,
+      },
+      {
+        id: "rollback",
+        label: "回滚",
+        prompt: "回滚",
+        from: ["已发布" as const],
+        confirm: "",
+        allowed: [],
+        type: "danger" as const,
+      },
+    ];
+    const card = buildIssueActionCard({
+      record,
       title: record.title,
       status: "已修复",
-      action: "accept",
-      operatorOpenId: USER,
-      record,
       topicKey: THREAD,
-      actions: [
-        {
-          id: "release",
-          label: "发布到生产",
-          prompt: "发布到生产",
-          from: ["已修复"],
-          confirm: "确认发布到生产？",
-          allowed: [],
-          type: "primary",
-        },
-        {
-          id: "rollback",
-          label: "回滚",
-          prompt: "回滚",
-          from: ["已发布"],
-          confirm: "",
-          allowed: [],
-          type: "danger",
-        },
-      ],
+      actions,
     });
     const body = card.body as { elements: Array<Record<string, unknown>> };
     const buttons = body.elements.filter((element) => element.tag === "button") as Array<{
@@ -1883,42 +1955,28 @@ describe("issue card", () => {
     );
   });
 
-  it("drops action buttons after one has been triggered", () => {
-    const record = {
-      recordId: "rec_1",
-      chatId: CHAT,
-      rootMessageId: ROOT,
-      threadId: THREAD,
-      requesterOpenId: USER,
+  it("never puts action buttons on the card shown after acceptance", () => {
+    const accepted = buildIssueResolvedCard({
       title: "登录后偶发闪退",
-      status: "已修复" as const,
-      baseToken: "bascnTest",
-      tableId: "tblTest",
-      lastActiveAt: 1,
-      messageCount: 1,
-      mediaSynced: [],
-      chatSyncedAt: 0,
-      updatedAt: 1,
-    };
-    const actions = [
-      {
-        id: "release",
-        label: "发布到生产",
-        prompt: "发布到生产",
-        from: ["已修复" as const],
-        confirm: "",
-        allowed: [],
-        type: "primary" as const,
-      },
-    ];
+      status: "已修复",
+      action: "accept",
+      operatorOpenId: USER,
+    });
+    const body = accepted.body as { elements: Array<Record<string, unknown>> };
+    assert.equal(
+      body.elements.some((element) => element.tag === "button"),
+      false,
+      "an accepted record has nothing left to run from this card",
+    );
+    assert.match(JSON.stringify(accepted), /已验收通过/u);
+  });
+
+  it("drops action buttons after one has been triggered", () => {
     const done = buildIssueResolvedCard({
-      title: record.title,
+      title: "登录后偶发闪退",
       status: "已修复",
       action: "run",
       operatorOpenId: USER,
-      record,
-      topicKey: THREAD,
-      actions,
       runLabel: "发布到生产",
     });
     const body = done.body as { elements: Array<Record<string, unknown>> };
