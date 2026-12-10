@@ -996,16 +996,81 @@ export async function gitTagCreate(
 }
 
 export async function gitTagDelete(run: GitRun, cwd: string, name: string): Promise<ActionResult> {
-  const failed = (error: string): ActionResult => ({ ok: false, error, message: null });
-  if (!isValidRefName(name)) return failed("无效的标签名");
+  // One tag is a batch of one; the single-delete contract predates `remaining`.
+  const { ok, error, message } = await gitTagDeleteMany(run, cwd, [name]);
+  return { ok, error, message };
+}
+
+/** Names per `git tag -d`, keeping the command line far below the OS limit however long a selection runs. */
+const TAG_DELETE_BATCH = 200;
+
+/** How many of the tags a deletion left behind its message names before it only counts the rest. */
+const NAMED_REMAINING = 10;
+
+export interface TagDeleteManyResult extends ActionResult {
+  /**
+   * Names of the request that did not get deleted: tags still in the
+   * repository because git refused them, and names that were not tags.
+   */
+  remaining: string[];
+}
+
+/**
+ * Delete local tags in one request. git resolves every name before it deletes
+ * anything, then deletes what it found together: a name that is not a tag
+ * costs the others nothing (git still exits non-zero), but a name listed twice
+ * makes git give up the whole command, hence the dedup. A toast keeps only the
+ * first lines of what git printed, so after a failure the tag lists from
+ * before and after the run say which names were deleted.
+ */
+export async function gitTagDeleteMany(
+  run: GitRun,
+  cwd: string,
+  names: readonly string[],
+): Promise<TagDeleteManyResult> {
+  const failed = (error: string): TagDeleteManyResult => ({ ok: false, error, message: null, remaining: [] });
+  const unique = [...new Set(names)];
+  if (unique.length === 0) return failed("没有要删除的标签");
+  // Every name is checked before any is deleted, so one bad name costs the batch nothing.
+  const invalid = unique.find((name) => !isValidRefName(name));
+  if (invalid !== undefined) return failed(`无效的标签名：${invalid.slice(0, 80)}`);
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
-  try {
-    await runChecked(run, ["tag", "-d", name], rootInfo.root, 15_000);
-    return { ok: true, error: null, message: `已删除标签 ${name}` };
-  } catch (err) {
-    return failed(err instanceof Error ? err.message : String(err));
+  const before = await gitTags(run, rootInfo.root);
+  if (!before.ok) return failed(before.error ?? "读取标签列表失败");
+  // The list knows a tag as its full ref. Its short name would not do: for a tag sharing a
+  // branch's name git disambiguates that to tags/v1, while the request says v1.
+  const refOf = (name: string) => `refs/tags/${name}`;
+  const known = new Set(before.tags.map((tag) => tag.name));
+  let refused: string | null = null;
+  for (let start = 0; start < unique.length; start += TAG_DELETE_BATCH) {
+    try {
+      await runChecked(run, ["tag", "-d", ...unique.slice(start, start + TAG_DELETE_BATCH)], rootInfo.root, 15_000);
+    } catch (err) {
+      refused = err instanceof Error ? err.message : String(err);
+    }
   }
+  if (refused === null) return { ok: true, error: null, message: deletedTags(unique), remaining: [] };
+  const left = await gitTags(run, rootInfo.root);
+  if (!left.ok) return failed(refused);
+  const stillTags = new Set(left.tags.map((tag) => tag.name));
+  // Left undeleted: the tags still there, and the names that were not tags to begin with.
+  const remaining = unique.filter((name) => !known.has(refOf(name)) || stillTags.has(refOf(name)));
+  const deleted = unique.length - remaining.length;
+  if (deleted === 0) return failed(refused);
+  const named = remaining.slice(0, NAMED_REMAINING).join("、");
+  const rest = remaining.length > NAMED_REMAINING ? ` 等 ${remaining.length} 个` : "";
+  return {
+    ok: true,
+    error: null,
+    message: `已删除 ${deleted} 个标签，${remaining.length} 个未删除：${named}${rest}`,
+    remaining,
+  };
+}
+
+/** "已删除标签 v1" for one tag, "已删除 3 个标签" for more. */
+function deletedTags(names: readonly string[]): string {
+  return names.length === 1 ? `已删除标签 ${names[0]}` : `已删除 ${names.length} 个标签`;
 }
 
 export async function gitFetch(run: GitRun, cwd: string): Promise<ActionResult> {

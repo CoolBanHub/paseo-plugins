@@ -252,6 +252,24 @@ export const gitTagDeleteRpc = defineRpc({
   }),
 });
 
+/**
+ * Several tags in one request. The names are checked by the handler rather
+ * than here, so a refusal can say which name is at fault. The single-name
+ * contract above stays for a client still running the previous bundle.
+ */
+export const gitTagDeleteManyRpc = defineRpc({
+  name: "git.tag.delete.many",
+  input: repoInput.extend({
+    /** Tag short names to delete in one go. */
+    names: z.array(z.string().min(1)).min(1).max(5000),
+  }),
+  output: gitError.extend({
+    message: z.string().nullable(),
+    /** Names of the request that were not deleted; everything else was. */
+    remaining: z.array(z.string()),
+  }),
+});
+
 export const gitWorktreesRpc = defineRpc({
   name: "git.worktrees",
   input: repoInput,

@@ -8,7 +8,7 @@ import { DiffView, type DiffRequest } from "./DiffView";
 import { ConfirmDialog } from "./dialogs";
 import { basename, dirname, formatRelativeTime, formatRollbackPrompt } from "./format";
 import { buildDirTree, collectAllPaths, type TreeDir } from "./filetree";
-import { HoverPressable, IconButton, MONO_FONT, type PanelTheme, useCopy, useTouchLayout } from "./parts";
+import { HoverPressable, IconButton, MONO_FONT, type PanelTheme, TriCheckbox, useCopy, useTouchLayout } from "./parts";
 import {
   gitChangesRpc,
   gitCommitCreateRpc,
@@ -791,33 +791,6 @@ function GroupHeader({
       </HoverPressable>
       {action}
     </View>
-  );
-}
-
-function TriCheckbox({ theme, state, onPress }: { theme: PanelTheme; state: "none" | "some" | "all"; onPress: () => void }) {
-  const touch = useTouchLayout();
-  return (
-    <HoverPressable
-      accessibilityRole="button"
-      accessibilityLabel={state === "all" ? "取消全选" : "全选"}
-      onPress={onPress}
-      hitSlop={touch ? 6 : 4}
-      style={() => ({
-        width: touch ? 18 : 13,
-        height: touch ? 18 : 13,
-        borderRadius: 3,
-        borderWidth: 1,
-        borderColor: state === "none" ? theme.colors.border : theme.colors.accent,
-        backgroundColor: state === "all" ? theme.colors.accent : "transparent",
-        alignItems: "center",
-        justifyContent: "center",
-      })}
-    >
-      {state === "all" ? <Icon name="Check" size={touch ? 12 : 9} color={theme.colors.accentForeground} /> : null}
-      {state === "some" ? (
-        <View style={{ width: touch ? 10 : 7, height: touch ? 10 : 7, borderRadius: 2, backgroundColor: theme.colors.accent }} />
-      ) : null}
-    </HoverPressable>
   );
 }
 

@@ -46,7 +46,7 @@ import {
   gitSequenceStateRpc,
   gitStatusRpc,
   gitTagCreateRpc,
-  gitTagDeleteRpc,
+  gitTagDeleteManyRpc,
   gitTagsRpc,
   gitWorktreeAddRpc,
   gitWorktreePruneRpc,
@@ -93,7 +93,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
   const pushRpc = useRpc(gitPushRpc);
   const tagsRpc = useRpc(gitTagsRpc);
   const tagCreateRpc = useRpc(gitTagCreateRpc);
-  const tagDeleteRpc = useRpc(gitTagDeleteRpc);
+  const tagDeleteManyRpc = useRpc(gitTagDeleteManyRpc);
   const branchCreateRpc = useRpc(gitBranchCreateRpc);
   const branchDeleteRpc = useRpc(gitBranchDeleteRpc);
   const branchRenameRpc = useRpc(gitBranchRenameRpc);
@@ -209,6 +209,12 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
         if (nextStatus.ok) {
           const nextLog = await logRpc({ repoPath, ref: scope, limit: PAGE_SIZE, skip: 0, path: pathFilter });
           if (moved()) return;
+          if (!nextLog.ok && scope !== "ALL") {
+            // The scoped branch or tag is gone — deleted in the panel or elsewhere since. Show every
+            // branch again rather than an empty history under a filter that no longer resolves.
+            setScope("ALL"); // the scope effect loads the history that goes with it
+            return;
+          }
           setLog(nextLog);
           setCommitRefreshKey((key) => key + 1);
         }
@@ -523,15 +529,32 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
     [runAction, tagCreateRpc],
   );
 
-  const onDeleteTag = useCallback(
-    (name: string) => {
-      void runAction("tag-delete", "删除标签失败", async () => {
-        const repoPath = repoPathRef.current;
-        if (!repoPath) throw new Error("工作区不可用");
-        return tagDeleteRpc({ repoPath, name });
-      });
+  /**
+   * Deletes one tag or the whole selection and reports whether it went through:
+   * git's refusals leave those tags in place, so the outcome is not a plain success.
+   */
+  const onDeleteTags = useCallback(
+    async (names: string[]): Promise<boolean> => {
+      const repoPath = repoPathRef.current;
+      if (!repoPath || names.length === 0) return false;
+      setBusy("tag-delete");
+      try {
+        const result = await tagDeleteManyRpc({ repoPath, names });
+        if (result.ok) {
+          // The tags git would not delete are still listed; the message names them.
+          toast.show(result.message ?? "已删除标签", { variant: result.remaining.length > 0 ? "warning" : "success" });
+          afterMutation();
+          return true;
+        }
+        toast.error(result.error ?? "删除标签失败");
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusy(null);
+      }
+      return false;
     },
-    [runAction, tagDeleteRpc],
+    [afterMutation, tagDeleteManyRpc, toast],
   );
 
   const onAddWorktree = useCallback(
@@ -782,7 +805,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
       onCreateBranch={onCreateBranch}
       onDeleteBranch={onDeleteBranch}
       onCreateTag={onCreateTag}
-      onDeleteTag={onDeleteTag}
+      onDeleteTags={onDeleteTags}
       onAddWorktree={onAddWorktree}
       onRemoveWorktree={onRemoveWorktree}
       onPruneWorktrees={onPruneWorktrees}

@@ -19,6 +19,9 @@ merge/rebase/cherry-pick banners.
   更新（拉取）与推送（仅当前分支）。
 - **标签管理** — 列出全部标签（附注/轻量标识、指向提交与说明），点击
   按标签过滤历史；支持新建（默认 HEAD，填说明则附注）与删除（仅本地引用）。
+  行首的勾选框可多选，组头的三态框对**筛选结果**全选/取消全选（改筛选
+  条件不会丢掉已勾选的标签），再用组头的垃圾桶批量删除：确认框逐个列出
+  要删的标签（附注标签带标记）；删除后清空勾选，整批被拒绝时保留勾选。
 - **Worktree 管理** — 添加（目录名解析到仓库同级，可选新分支/检出既有）、
   移除（可勾选强制）、一键 `prune`；路径经 realpath 归一化。
 - **提交历史** — IDEA 三段折线图谱（车道着色、merge 同心圆节点、HEAD
@@ -186,6 +189,23 @@ merge/rebase/cherry-pick banners.
 - Safe by construction: ref/hash inputs are regex-validated before being
   passed to git, paths always travel after `--`, and `execCommand` spawns
   without a shell.
+- Deleting tags — one from its row or the whole selection — is one request
+  (`git.tag.delete.many`; `git.tag.delete` stays for a client still on the
+  previous bundle). The daemon checks every name first (a name outside the
+  accepted character set refuses the batch before anything is deleted),
+  lists the tags, then runs `git tag -d` over batches of 200 names. git
+  resolves every name before deleting anything: a tag that is already gone
+  costs the rest nothing (git still exits non-zero), while a repeated name
+  makes git give up the whole command (2.54), so the names are deduplicated.
+  After a non-zero exit the tag lists from before and after the run tell which
+  names were deleted; the ones still there — or never there — come back by
+  name in a warning instead of a clean success, and a run that deleted nothing
+  fails with git's words. The panel deletes by the tag's own name, not by
+  git's disambiguated short form (`tags/v1` for a tag sharing a branch's
+  name), which git refuses.
+- When a refresh cannot load the history of the scoped branch or tag
+  because it no longer exists, the scope falls back to 所有分支 instead of
+  leaving an empty list under a filter that no longer resolves.
 
 ## Requirements
 
@@ -214,7 +234,12 @@ merge/rebase/cherry-pick banners.
   4 行：pre-push 等钩子往 stderr 输出较多时，toast 里可能只剩钩子输出。
 - 拉取后恢复自动贮藏时冲突，留下的 `autostash` 贮藏条目不会自动清除，
   解决冲突后需在「贮藏」子 Tab 手动删除。
-- 标签仅管理本地引用；没有远端标签的 push/delete。
+- 标签仅管理本地引用；没有远端标签的 push/delete。一次最多删除 5000 个
+  标签，确认框只列出前 200 个（其余按总数注明）。标签名只接受字母、
+  数字和 `._/@+-`（与新建、检出一致）：含其他字符（如中文）的标签能列出，
+  但无法在面板里删除，批量里混入它时整批被拒绝并点名。与分支同名的标签
+  在列表里显示为 `tags/名字`（git 短名消歧的结果，对应的分支显示为
+  `heads/名字`），删除不受影响。
 - Cherry-pick 一次一个提交（菜单逐个触发）。
 - 多仓库目录一次只展示一个仓库：没有跨仓库的改动汇总，切换列表里也
   不显示各仓库的分支与改动数；只扫两层、最多列出 50 个；工作区目录
@@ -225,7 +250,10 @@ merge/rebase/cherry-pick banners.
 `npm run typecheck`, `npm test` (real-git fixture repo in a temp dir —
 covers status/porcelain v2, for-each-ref with upstream tracking, log
 pagination, numstat/name-status -z ordering, checkout failures, tag/branch
-management, worktree operations, changes parsing (double status/conflicts/
+management, batch tag deletion (several at once, a tag that is already
+gone, nothing deleted, a refused name, repeated names, batches of 200 and a
+failed batch not stopping the rest, a tag sharing a branch's name), worktree
+operations, changes parsing (double status/conflicts/
 rename -z order), stage/unstage round-trips, checked-files commit via
 `commit --only`, stash push/list/apply/drop (incl. pathspec), merge/rebase/
 cherry-pick conflict flows with continue/abort, reset/revert/rollback,
@@ -248,3 +276,6 @@ After editing, `paseo plugin reload git-manager` picks up server changes.
   均按白名单校验：拒绝会被 git 解释为选项的值（如 `--output=…`），提交
   哈希要求 4-64 位十六进制；非法输入返回中文错误，不影响正常分支与
   缩写哈希。
+- 批量删除标签（`gitTagDeleteMany`）的每个名字都按分支、标签共用的那条
+  规则校验，有一个不合格就整批拒绝并点名（「无效的标签名：…」），校验
+  先于任何删除。

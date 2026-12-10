@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
 import { hashStringColor } from "./colors";
@@ -6,7 +6,7 @@ import { MenuButton } from "./ContextMenu";
 import { BranchCreateDialog, ConfirmDialog, TagCreateDialog, TextInputDialog, WorktreeAddDialog } from "./dialogs";
 import { basename, dirname, formatRelativeTime } from "./format";
 import { buildDirTree, collectAllPaths, type FileTree } from "./filetree";
-import { Chip, HoverPressable, IconButton, MONO_FONT, SectionHeader, type PanelTheme, useInputMetrics, useTouchLayout } from "./parts";
+import { Chip, HoverPressable, IconButton, MONO_FONT, SectionHeader, TriCheckbox, type PanelTheme, useInputMetrics, useTouchLayout } from "./parts";
 import type {
   BranchEntry,
   BranchesResult,
@@ -44,7 +44,7 @@ export function BranchPane({
   onCreateBranch,
   onDeleteBranch,
   onCreateTag,
-  onDeleteTag,
+  onDeleteTags,
   onAddWorktree,
   onRemoveWorktree,
   onPruneWorktrees,
@@ -68,7 +68,8 @@ export function BranchPane({
   onCreateBranch: (name: string, startPoint: string, checkout: boolean) => void;
   onDeleteBranch: (name: string, force: boolean) => void;
   onCreateTag: (name: string, ref: string, message: string) => void;
-  onDeleteTag: (name: string) => void;
+  /** Deletes the tags by short name — one at a time or the whole selection — and reports whether it went through. */
+  onDeleteTags: (names: string[]) => Promise<boolean>;
   onAddWorktree: (path: string, newBranch: string, ref: string) => void;
   onRemoveWorktree: (path: string, force: boolean) => void;
   onPruneWorktrees: () => void;
@@ -93,8 +94,15 @@ export function BranchPane({
   const [showAddWorktree, setShowAddWorktree] = useState(false);
   const [deleteBranchTarget, setDeleteBranchTarget] = useState<LocalBranchEntry | null>(null);
   const [renameTarget, setRenameTarget] = useState<LocalBranchEntry | null>(null);
-  const [deleteTagTarget, setDeleteTagTarget] = useState<TagEntry | null>(null);
+  const [deleteTagTargets, setDeleteTagTargets] = useState<TagEntry[] | null>(null);
   const [removeWorktreeTarget, setRemoveWorktreeTarget] = useState<WorktreeEntry | null>(null);
+  /** Tags ticked for the batch delete, by full ref name. */
+  const [checkedTagNames, setCheckedTagNames] = useState<ReadonlySet<string>>(() => new Set());
+
+  // Another repository: the tags ticked for the previous one mean nothing here.
+  useEffect(() => {
+    setCheckedTagNames(new Set());
+  }, [directory]);
 
   // Phone-width panels get finger-sized controls and roomier rows.
   const touch = useTouchLayout();
@@ -124,6 +132,16 @@ export function BranchPane({
     [worktrees, filter],
   );
 
+  // Ticked tags stay ticked when the filter changes: the batch delete takes them all, visible or not.
+  const checkedTags = useMemo(
+    () => (tags?.tags ?? []).filter((tag) => checkedTagNames.has(tag.name)),
+    [tags, checkedTagNames],
+  );
+  const checkedVisible = filteredTags.filter((tag) => checkedTagNames.has(tag.name)).length;
+  // One tag keeps the single-delete wording; several list what goes.
+  const deleteOne = deleteTagTargets?.length === 1 ? deleteTagTargets[0] : undefined;
+  const deleteMany = deleteTagTargets && deleteTagTargets.length > 1 ? deleteTagTargets : null;
+
   // Group branches into a collapsed directory tree (IDEA's branch tree).
   const localTree = useMemo(
     () => buildDirTree(filteredLocals.filter((b) => !b.isCurrent).map((b) => ({ path: b.shortName, value: b }))),
@@ -142,6 +160,17 @@ export function BranchPane({
       const next = new Set(current);
       if (next.has(path)) next.delete(path);
       else next.add(path);
+      return next;
+    });
+  };
+
+  const setTagsChecked = (names: readonly string[], checked: boolean) => {
+    setCheckedTagNames((current) => {
+      const next = new Set(current);
+      for (const name of names) {
+        if (checked) next.add(name);
+        else next.delete(name);
+      }
       return next;
     });
   };
@@ -286,7 +315,32 @@ export function BranchPane({
         ) : null}
 
         <View style={{ height: 4 }} />
-        <SectionRow theme={theme} title="标签" count={filteredTags.length} expanded={tagsExpanded} onToggle={() => setTagsExpanded((v) => !v)}>
+        <SectionRow
+          theme={theme}
+          title="标签"
+          count={filteredTags.length}
+          expanded={tagsExpanded}
+          onToggle={() => setTagsExpanded((v) => !v)}
+          select={
+            filteredTags.length === 0
+              ? undefined
+              : {
+                  state: checkedVisible === 0 ? "none" : checkedVisible === filteredTags.length ? "all" : "some",
+                  onPress: () => setTagsChecked(filteredTags.map((tag) => tag.name), checkedVisible < filteredTags.length),
+                }
+          }
+        >
+          {checkedTags.length > 0 ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11 : 10, marginRight: 2 }}>已选 {checkedTags.length}</Text>
+          ) : null}
+          <IconButton
+            icon="Trash2"
+            label={checkedTags.length > 0 ? `删除选中的 ${checkedTags.length} 个标签` : "删除选中的标签"}
+            theme={theme}
+            size={13}
+            disabled={busy !== null || checkedTags.length === 0}
+            onPress={() => setDeleteTagTargets(checkedTags)}
+          />
           <IconButton icon="Plus" label="新建标签" theme={theme} size={13} disabled={busy !== null} onPress={() => setShowCreateTag(true)} />
         </SectionRow>
         {tagsExpanded
@@ -297,9 +351,11 @@ export function BranchPane({
                 tag={tag}
                 isScope={scope === tag.name}
                 busy={busy !== null}
+                checked={checkedTagNames.has(tag.name)}
                 onSelect={() => onSelectScope(tag.name)}
+                onToggle={() => setTagsChecked([tag.name], !checkedTagNames.has(tag.name))}
                 onCheckout={() => actions.onCheckout(tag.shortName)}
-                onDelete={() => setDeleteTagTarget(tag)}
+                onDelete={() => setDeleteTagTargets([tag])}
               />
             ))
           : null}
@@ -389,18 +445,27 @@ export function BranchPane({
       />
       <ConfirmDialog
         theme={theme}
-        open={deleteTagTarget !== null}
+        open={deleteTagTargets !== null}
         onOpenChange={(open) => {
-          if (!open) setDeleteTagTarget(null);
+          if (!open) setDeleteTagTargets(null);
         }}
-        title="删除标签"
-        message={`确定删除标签 ${deleteTagTarget?.shortName ?? ""} 吗？仅删除本地引用，不影响提交。`}
-        detail={deleteTagTarget ? (deleteTagTarget.annotated ? "附注标签" : "轻量标签") : undefined}
+        title={deleteMany ? `删除 ${deleteMany.length} 个标签` : "删除标签"}
+        message={
+          deleteMany
+            ? `确定删除这 ${deleteMany.length} 个标签吗？仅删除本地引用，不影响提交。`
+            : `确定删除标签 ${deleteOne?.shortName ?? ""} 吗？仅删除本地引用，不影响提交。`
+        }
+        detail={deleteOne ? (deleteOne.annotated ? "附注标签" : "轻量标签") : undefined}
+        items={deleteMany?.map((tag) => (tag.annotated ? `${tag.shortName}（附注）` : tag.shortName))}
         mono
         confirmLabel="删除"
         danger
         onConfirm={() => {
-          if (deleteTagTarget) onDeleteTag(deleteTagTarget.shortName);
+          if (!deleteTagTargets) return;
+          // A refused deletion keeps its tags ticked: unticking the one at fault is all a retry takes.
+          void onDeleteTags(deleteTagTargets.map(tagName)).then((deleted) => {
+            if (deleted) setCheckedTagNames(new Set());
+          });
         }}
       />
       <ConfirmDialog
@@ -429,6 +494,15 @@ function worktreeLabel(worktree: WorktreeEntry): string {
   return basename(worktree.path);
 }
 
+/**
+ * The name `git tag -d` takes. `shortName` is git's disambiguated short form,
+ * which reads `tags/v1` for a tag sharing a branch's name — a name git refuses
+ * to delete by.
+ */
+function tagName(tag: TagEntry): string {
+  return tag.name.replace(/^refs\/tags\//, "");
+}
+
 /** Section header with trailing action buttons (create / prune). */
 function SectionRow({
   theme,
@@ -436,6 +510,7 @@ function SectionRow({
   count,
   expanded,
   onToggle,
+  select,
   children,
 }: {
   theme: PanelTheme;
@@ -443,12 +518,21 @@ function SectionRow({
   count: number;
   expanded: boolean;
   onToggle: () => void;
+  /** Select-all box of the section's rows, acting on what the filter shows. */
+  select?: { state: "none" | "some" | "all"; onPress: () => void };
   children?: ReactNode;
 }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center" }}>
       <View style={{ flex: 1, minWidth: 0 }}>
-        <SectionHeader theme={theme} title={title} count={count} expanded={expanded} onToggle={onToggle} />
+        <SectionHeader
+          theme={theme}
+          title={title}
+          count={count}
+          expanded={expanded}
+          onToggle={onToggle}
+          leading={select ? <TriCheckbox theme={theme} state={select.state} onPress={select.onPress} /> : undefined}
+        />
       </View>
       {children}
     </View>
@@ -638,7 +722,9 @@ function TagRow({
   tag,
   isScope,
   busy,
+  checked,
   onSelect,
+  onToggle,
   onCheckout,
   onDelete,
 }: {
@@ -646,7 +732,10 @@ function TagRow({
   tag: TagEntry;
   isScope: boolean;
   busy: boolean;
+  /** Ticked for the batch delete. */
+  checked: boolean;
   onSelect: () => void;
+  onToggle: () => void;
   onCheckout: () => void;
   onDelete: () => void;
 }) {
@@ -672,6 +761,12 @@ function TagRow({
             : "transparent",
       })}
     >
+      <TriCheckbox
+        theme={theme}
+        state={checked ? "all" : "none"}
+        label={`${checked ? "取消勾选" : "勾选"}标签 ${tag.shortName}`}
+        onPress={onToggle}
+      />
       <Icon name="Tag" size={touch ? 13 : 11} color={color} />
       <View style={{ flexDirection: "column", flexShrink: 1, minWidth: 0 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1, minWidth: 0 }}>

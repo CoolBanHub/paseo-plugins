@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Text, View } from "react-native";
-import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/react-native";
+import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
 import { mixWithBackground } from "./colors";
 import { dialogWidth } from "./filters";
 import { HoverPressable, MONO_FONT, type PanelTheme, useInputMetrics, useTouchLayout } from "./parts";
@@ -8,6 +8,9 @@ import { describeDrift, integrateAction, type Integration } from "./integrate";
 import type { BranchGap } from "../shared/types";
 
 /** Modal-based create/confirm dialogs shared by the branch pane sections. */
+
+/** Refs a confirm dialog lists before it only counts the rest. */
+const LISTED_ITEMS = 200;
 
 const inputStyle = (theme: PanelTheme, input: { fontSize: number; paddingVertical: number }) => ({
   color: theme.colors.foreground,
@@ -118,6 +121,7 @@ export function ConfirmDialog({
   title,
   message,
   detail,
+  items,
   mono,
   confirmLabel = "确认",
   forceLabel,
@@ -131,6 +135,8 @@ export function ConfirmDialog({
   message: string;
   /** Second muted line, e.g. the branch/path the action targets. */
   detail?: string;
+  /** Ref names the action removes, listed under the message so a batch says exactly what goes; long lists scroll. */
+  items?: string[];
   /** Render the detail in the mono font (paths, refs). */
   mono?: boolean;
   confirmLabel?: string;
@@ -166,6 +172,37 @@ export function ConfirmDialog({
             >
               {detail}
             </Text>
+          ) : null}
+
+          {items && items.length > 0 ? (
+            <>
+              <ScrollView style={{ maxHeight: touch ? 280 : 190 }} nestedScrollEnabled>
+                <View
+                  style={{
+                    gap: touch ? 6 : 3,
+                    padding: touch ? 8 : 6,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                  }}
+                >
+                  {items.slice(0, LISTED_ITEMS).map((item) => (
+                    <Text
+                      key={item}
+                      numberOfLines={1}
+                      style={{ color: theme.colors.foreground, fontSize: touch ? 13 : 11, fontFamily: MONO_FONT }}
+                    >
+                      {item}
+                    </Text>
+                  ))}
+                </View>
+              </ScrollView>
+              {items.length > LISTED_ITEMS ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 12 : 10.5 }}>
+                  只列出前 {LISTED_ITEMS} 个，共 {items.length} 个
+                </Text>
+              ) : null}
+            </>
           ) : null}
 
           {forceLabel ? (

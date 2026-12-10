@@ -20,6 +20,7 @@ import {
   gitCheckout,
   gitTagCreate,
   gitTagDelete,
+  gitTagDeleteMany,
   gitTags,
   gitWorktreeAdd,
   gitWorktreePrune,
@@ -38,7 +39,7 @@ import {
   verdictLines,
 } from "../server/git-ops.ts";
 import type { GitRun } from "../server/git-ops.ts";
-import { createBinaryCommit, git, testRun, withFixtureRepo } from "./fixture.mts";
+import { createBinaryCommit, createTags, git, testRun, withFixtureRepo } from "./fixture.mts";
 
 test("gitStatus 解析分支、领先落后与工作区状态", async () => {
   await withFixtureRepo(async (repo) => {
@@ -395,6 +396,135 @@ test("gitTagCreate 附注/轻量标签与 gitTagDelete", async () => {
 
     const duplicate = await gitTagCreate(testRun, repo.root, "v2.0", "", "");
     assert.equal(duplicate.ok, false, "同名标签被 git 拒绝");
+  });
+});
+
+test("gitTagDeleteMany 一次删除多个标签", async () => {
+  await withFixtureRepo(async (repo) => {
+    await gitTagCreate(testRun, repo.root, "v2.0", repo.hashes.c2, "发布说明");
+    await gitTagCreate(testRun, repo.root, "light", "", "");
+    const result = await gitTagDeleteMany(testRun, repo.root, ["v1", "v2.0", "light"]);
+    assert.deepEqual(result, { ok: true, error: null, message: "已删除 3 个标签", remaining: [] });
+    assert.deepEqual((await gitTags(testRun, repo.root)).tags, [], "附注、轻量标签一并删除");
+  });
+});
+
+test("gitTagDeleteMany 只删一个时沿用单删的说法，也不动同名分支", async () => {
+  await withFixtureRepo(async (repo) => {
+    await git(repo.root, "branch", "v1");
+    const result = await gitTagDeleteMany(testRun, repo.root, ["v1"]);
+    assert.deepEqual(result, { ok: true, error: null, message: "已删除标签 v1", remaining: [] });
+    assert.deepEqual((await gitTags(testRun, repo.root)).tags, []);
+    const branches = await gitBranches(testRun, repo.root);
+    assert.ok(branches.ok && branches.locals.some((branch) => branch.shortName === "v1"), "同名分支还在");
+  });
+});
+
+test("gitTagDeleteMany 与分支同名的标签按自己的名字算，混在部分失败的批次里也对", async () => {
+  await withFixtureRepo(async (repo) => {
+    await git(repo.root, "branch", "v1");
+    // 两者并存时 git 把标签的短名消歧成 tags/v1；面板传来的是标签自己的名字 v1
+    assert.equal((await gitTags(testRun, repo.root)).tags.find((tag) => tag.name === "refs/tags/v1")?.shortName, "tags/v1");
+    const result = await gitTagDeleteMany(testRun, repo.root, ["v1", "gone"]);
+    assert.equal(result.ok, true, result.error ?? "");
+    assert.deepEqual(result.remaining, ["gone"], "删掉的标签不能因为短名不同被算成没删");
+    assert.equal(result.message, "已删除 1 个标签，1 个未删除：gone");
+    assert.deepEqual((await gitTags(testRun, repo.root)).tags, []);
+    const branches = await gitBranches(testRun, repo.root);
+    assert.ok(branches.ok && branches.locals.some((branch) => branch.shortName === "v1"), "同名分支还在");
+  });
+});
+
+test("gitTagDeleteMany 遇到已不存在的标签：其余照删，并点名没删掉的", async () => {
+  await withFixtureRepo(async (repo) => {
+    await gitTagCreate(testRun, repo.root, "v2.0", "", "");
+    await gitTagCreate(testRun, repo.root, "v3.0", "", "");
+    // 面板上次刷新之后，gone 已经在别处被删掉了
+    const result = await gitTagDeleteMany(testRun, repo.root, ["v1", "gone", "v2.0"]);
+    assert.equal(result.ok, true, "删掉一部分也算执行过：面板要刷新，提示要点名剩下的");
+    assert.deepEqual(result.remaining, ["gone"]);
+    assert.equal(result.message, "已删除 2 个标签，1 个未删除：gone");
+
+    // 没删掉的太多时，提示只点名前 10 个
+    const missing = Array.from({ length: 11 }, (_, index) => `x${index}`);
+    const many = await gitTagDeleteMany(testRun, repo.root, ["v3.0", ...missing]);
+    assert.deepEqual(
+      { remaining: many.remaining, message: many.message },
+      { remaining: missing, message: "已删除 1 个标签，11 个未删除：x0、x1、x2、x3、x4、x5、x6、x7、x8、x9 等 11 个" },
+    );
+    assert.deepEqual((await gitTags(testRun, repo.root)).tags, []);
+  });
+});
+
+test("gitTagDeleteMany 一个都没删掉时失败，仓库原样", async () => {
+  await withFixtureRepo(async (repo) => {
+    const result = await gitTagDeleteMany(testRun, repo.root, ["nope", "zzz"]);
+    assert.equal(result.ok, false);
+    assert.match(result.error ?? "", /tag 'nope' not found/);
+    assert.deepEqual(result.remaining, []);
+    assert.equal((await gitTags(testRun, repo.root)).tags.length, 1, "v1 还在");
+  });
+});
+
+test("gitTagDeleteMany 非法标签名整批拒绝，合法的也不动", async () => {
+  await withFixtureRepo(async (repo) => {
+    // 与新建、检出一样，标签名只接受字母、数字和 ._/@+-
+    await git(repo.root, "tag", "中文版");
+    for (const names of [["v1", "-bad"], ["v1", "中文版"]]) {
+      const result = await gitTagDeleteMany(testRun, repo.root, names);
+      assert.equal(result.ok, false, names.join(","));
+      assert.match(result.error ?? "", new RegExp(`无效的标签名：${names[1]}`));
+    }
+    assert.equal((await gitTags(testRun, repo.root)).tags.length, 2, "两个标签都没被删");
+
+    const empty = await gitTagDeleteMany(testRun, repo.root, []);
+    assert.equal(empty.ok, false);
+  });
+});
+
+test("gitTagDeleteMany 同名只算一次（git 遇到重复名字会放弃整批）", async () => {
+  await withFixtureRepo(async (repo) => {
+    await gitTagCreate(testRun, repo.root, "v2.0", "", "");
+    const result = await gitTagDeleteMany(testRun, repo.root, ["v1", "v2.0", "v1"]);
+    assert.equal(result.ok, true, result.error ?? "");
+    assert.equal(result.message, "已删除 2 个标签");
+    assert.deepEqual(result.remaining, []);
+    assert.deepEqual((await gitTags(testRun, repo.root)).tags, []);
+  });
+});
+
+test("gitTagDeleteMany 标签很多时分批删除，一批出错不影响后面的", async () => {
+  await withFixtureRepo(async (repo) => {
+    // 405 个标签：两整批（每条命令最多 200 个）再加 5 个
+    const names = Array.from({ length: 405 }, (_, index) => `build-${index}`);
+    const batches: number[] = [];
+    // runChecked 在参数前加了 -c core.quotepath=false
+    const counting: GitRun = async (args, cwd, timeoutMs) => {
+      if (args[2] === "tag" && args[3] === "-d") batches.push(args.length - 4);
+      return testRun(args, cwd, timeoutMs);
+    };
+
+    await createTags(repo.root, names, repo.hashes.c6);
+    const clean = await gitTagDeleteMany(counting, repo.root, [...names, "v1"]);
+    assert.equal(clean.ok, true, clean.error ?? "");
+    assert.equal(clean.message, `已删除 ${names.length + 1} 个标签`);
+    assert.deepEqual(batches, [200, 200, 6], "每条命令不超过 200 个");
+    assert.deepEqual((await gitTags(testRun, repo.root)).tags, []);
+
+    // gone 排在第一批里：第一批报错之后，后面两批照常执行
+    batches.length = 0;
+    await createTags(repo.root, names, repo.hashes.c6);
+    const partial = await gitTagDeleteMany(counting, repo.root, ["gone", ...names]);
+    assert.deepEqual(
+      { ok: partial.ok, remaining: partial.remaining, message: partial.message, batches: [...batches] },
+      {
+        ok: true,
+        remaining: ["gone"],
+        message: `已删除 ${names.length} 个标签，1 个未删除：gone`,
+        batches: [200, 200, 6],
+      },
+    );
+    assert.deepEqual((await gitTags(testRun, repo.root)).tags, []);
   });
 });
 

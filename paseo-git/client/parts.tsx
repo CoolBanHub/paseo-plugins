@@ -125,6 +125,45 @@ export function IconButton({
   );
 }
 
+/** A selection box: empty, ticked, or half-filled when only some of a group is ticked. */
+export function TriCheckbox({
+  theme,
+  state,
+  onPress,
+  label,
+}: {
+  theme: PanelTheme;
+  state: "none" | "some" | "all";
+  onPress: () => void;
+  /** What the control says about itself; a group's select-all box needs no label. */
+  label?: string;
+}) {
+  const touch = useTouchLayout();
+  return (
+    <HoverPressable
+      accessibilityRole="button"
+      accessibilityLabel={label ?? (state === "all" ? "取消全选" : "全选")}
+      onPress={onPress}
+      hitSlop={touch ? 6 : 4}
+      style={() => ({
+        width: touch ? 18 : 13,
+        height: touch ? 18 : 13,
+        borderRadius: 3,
+        borderWidth: 1,
+        borderColor: state === "none" ? theme.colors.border : theme.colors.accent,
+        backgroundColor: state === "all" ? theme.colors.accent : "transparent",
+        alignItems: "center",
+        justifyContent: "center",
+      })}
+    >
+      {state === "all" ? <Icon name="Check" size={touch ? 12 : 9} color={theme.colors.accentForeground} /> : null}
+      {state === "some" ? (
+        <View style={{ width: touch ? 10 : 7, height: touch ? 10 : 7, borderRadius: 2, backgroundColor: theme.colors.accent }} />
+      ) : null}
+    </HoverPressable>
+  );
+}
+
 export function Chip({
   label,
   color,
@@ -182,12 +221,15 @@ export function SectionHeader({
   theme,
   expanded,
   onToggle,
+  leading,
 }: {
   title: string;
   count?: number;
   theme: PanelTheme;
   expanded: boolean;
   onToggle: () => void;
+  /** Control between the chevron and the title, e.g. the select-all box of a section. */
+  leading?: ReactNode;
 }) {
   const touch = useTouchLayout();
   return (
@@ -206,6 +248,7 @@ export function SectionHeader({
       })}
     >
       <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={12} color={theme.colors.foregroundMuted} />
+      {leading}
       <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}>{title}</Text>
       {typeof count === "number" ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>{count}</Text>

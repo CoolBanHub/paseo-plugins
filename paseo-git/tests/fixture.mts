@@ -160,4 +160,20 @@ export async function createBinaryCommit(root: string): Promise<string> {
   return commit(root, "2026-01-06T10:00:00+08:00", "添加二进制文件");
 }
 
+/** Lightweight tags on one commit, all in a single process. */
+export async function createTags(root: string, names: readonly string[], commit: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const child = execFile("git", ["update-ref", "--stdin"], { cwd: root, env: { ...process.env, ...TEST_GIT_ENV } }, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+    if (!child.stdin) {
+      child.kill();
+      reject(new Error("git update-ref --stdin has no stdin pipe"));
+      return;
+    }
+    child.stdin.end(names.map((name) => `create refs/tags/${name} ${commit}\n`).join(""));
+  });
+}
+
 export { mkdir };
