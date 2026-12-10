@@ -182,6 +182,40 @@ test("env and alias overrides persist and are validated", async () => {
   );
 });
 
+test("a model switched off leaves the menu but keeps serving sessions already on it", async () => {
+  const registry = registryIn();
+  const base = {
+    label: "GLM", baseUrl: "https://open.bigmodel.cn/api/anthropic", protocol: "anthropic" as const,
+    authHeader: "bearer" as const, enabled: true,
+    models: [{ id: "glm-5.3", label: "GLM-5.3" }, { id: "glm-4.6", label: "GLM-4.6", contextWindow: 204_800 }],
+    apiKey: "sk-glm-key-000001",
+  };
+  const saved = await registry.save({ ...base, aliasOverrides: { haiku: "glm-4.6" } });
+  assert.deepEqual(registry.menuModels().map((model) => model.id), ["cm:glm/glm-5.3", "cm:glm/glm-4.6"]);
+
+  const switched = await registry.save({ ...base, id: saved.id, aliasOverrides: { haiku: "glm-4.6" }, models: [{ ...base.models[0]! }, { ...base.models[1]!, enabled: false }] });
+  assert.equal(switched.models[1]!.enabled, false);
+  assert.deepEqual(registry.menuModels().map((model) => model.id), ["cm:glm/glm-5.3"]);
+  // The view says which models are off; the file holds the flag only for those.
+  assert.deepEqual(registry.views()[0]!.models.map((model) => model.enabled ?? true), [true, false]);
+  const stored = JSON.parse(readFileSync(join(registry.root, "providers.json"), "utf8")) as { providers: Array<{ models: Array<Record<string, unknown>> }> };
+  assert.deepEqual(stored.providers[0]!.models.map((model) => model.enabled), [undefined, false]);
+  // Nothing else changes for a switched-off model.
+  assert.equal(registry.providerForModel("cm:glm/glm-4.6")!.id, saved.id);
+  assert.equal(ownsSessionModel(registry, "cm:glm/glm-4.6"), true);
+  assert.deepEqual(registry.list()[0]!.aliasOverrides, { haiku: "glm-4.6" });
+
+  // A file from before the field existed needs no migration: every model is on.
+  writeFileSync(join(registry.root, "providers.json"), JSON.stringify({
+    version: 1,
+    providers: [{ ...switched, models: [{ id: "glm-5.3", label: "GLM-5.3" }, { id: "glm-4.6", label: "GLM-4.6", enabled: "junk" }] }],
+  }), "utf8");
+  assert.deepEqual(registry.menuModels().map((model) => model.id), ["cm:glm/glm-5.3", "cm:glm/glm-4.6"]);
+  // A save that says nothing about the flag leaves the model on.
+  const back = await registry.save({ ...base, id: saved.id, models: base.models });
+  assert.deepEqual(back.models.map((model) => model.enabled), [undefined, undefined]);
+});
+
 test("corrupt providers.json throws on read and refuses to overwrite on save or remove", async () => {
   const registry = registryIn();
   assert.deepEqual(registry.list(), []);

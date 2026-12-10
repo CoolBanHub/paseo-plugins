@@ -22,6 +22,12 @@ export const modelEntrySchema = z.object({
   label: z.string().trim().max(64).default(""),
   description: z.string().trim().max(120).optional(),
   contextWindow: z.number().int().min(4_096).max(10_000_000).optional(),
+  /**
+   * Whether the model is offered in the Claude picker. Absent means yes, so
+   * files written before this field existed need no migration. Switched off,
+   * a model stays configured and keeps serving sessions already on it.
+   */
+  enabled: z.boolean().optional(),
 });
 export type ModelEntry = z.output<typeof modelEntrySchema>;
 

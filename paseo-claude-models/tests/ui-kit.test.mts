@@ -87,6 +87,32 @@ test("status colors are heavier where they are drawn as text on a light theme", 
   assert.equal(dark.dangerText, DARK.statusDanger);
 });
 
+test("secondary text on a tint stays readable on a light theme", () => {
+  const light = makePalette(FALLBACK_COLORS);
+  const dark = makePalette(DARK);
+  // What the three tints come to: a tag's fill and the selected wash over the page, a control's track.
+  const over = (tint: string, base: string) => {
+    const [r, g, b, amount] = (tint.match(/[\d.]+/g) as string[]).map(Number);
+    const [baseR, baseG, baseB] = parseColor(base) as [number, number, number];
+    return `rgb(${Math.round(r * amount + baseR * (1 - amount))}, ${Math.round(g * amount + baseG * (1 - amount))}, ${Math.round(b * amount + baseB * (1 - amount))})`;
+  };
+  const contrast = (a: string, b: string) => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x) as [number, number];
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  // The host's muted color is kept as it is on plain surfaces, and made heavier only where a tint sits under it.
+  assert.equal(light.muted, FALLBACK_COLORS.foregroundMuted);
+  assert.ok(luminance(light.mutedOnTint) < luminance(light.muted));
+  for (const tint of [over(light.selectedWash, light.bg), over(alpha(light.text, 0.06), light.bg), light.raised]) {
+    assert.ok(contrast(light.mutedOnTint, tint) >= 4.5, `${light.mutedOnTint} on ${tint}`);
+  }
+  // On dark the host's muted color clears the same three tints by itself.
+  assert.equal(dark.mutedOnTint, DARK.foregroundMuted);
+  for (const tint of [over(dark.selectedWash, dark.bg), over(alpha(dark.text, 0.06), dark.bg), dark.raised]) {
+    assert.ok(contrast(dark.muted, tint) >= 4.5, `${dark.muted} on ${tint}`);
+  }
+});
+
 test("the palette key changes only when one of the eleven colors changes", () => {
   assert.equal(paletteKey(FALLBACK_COLORS), paletteKey({ ...FALLBACK_COLORS }));
   assert.notEqual(paletteKey(FALLBACK_COLORS), paletteKey({ ...FALLBACK_COLORS, border: "#000000" }));

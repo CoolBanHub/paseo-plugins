@@ -17,6 +17,8 @@ export type StoredModel = {
   label: string;
   description?: string;
   contextWindow?: number;
+  /** Written only when switched off; absent means the model is in the picker. */
+  enabled?: boolean;
 };
 
 export type StoredAliases = { opus?: string; sonnet?: string; haiku?: string };
@@ -179,6 +181,7 @@ function parseProvidersFile(value: unknown): StoredProvider[] {
         id: m.id, label: m.label,
         ...(typeof m.description === "string" ? { description: m.description } : {}),
         ...(typeof m.contextWindow === "number" && Number.isInteger(m.contextWindow) && m.contextWindow > 0 ? { contextWindow: m.contextWindow } : {}),
+        ...(m.enabled === false ? { enabled: false } : {}),
       });
     }
     if (!models.length) continue;
@@ -325,6 +328,7 @@ export function createModelRegistry(options: ModelRegistryOptions = {}) {
         label: (model.label ?? "").trim() || model.id,
         ...(model.description ? { description: model.description } : {}),
         ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+        ...(model.enabled === false ? { enabled: false } : {}),
       }));
       const modelIds = new Set(models.map((model) => model.id));
       for (const [key, value] of Object.entries(input.env ?? {})) {
@@ -377,7 +381,11 @@ export function createModelRegistry(options: ModelRegistryOptions = {}) {
       });
     },
 
-    /** The menu entries contributed to the Claude provider, in menu order. */
+    /**
+     * The menu entries contributed to the Claude provider, in menu order. A
+     * model switched off leaves the menu but nothing else: sessions already
+     * on it keep resolving to their provider, and aliases still name it.
+     */
     menuModels(): MenuModel[] {
       const entries: MenuModel[] = [];
       for (const provider of enabledProviders()) {
@@ -385,6 +393,7 @@ export function createModelRegistry(options: ModelRegistryOptions = {}) {
         // id under another provider gets its own scoped menu entry.
         const seen = new Set<string>();
         for (const model of provider.models) {
+          if (model.enabled === false) continue;
           const id = menuModelId(provider.id, model.id);
           if (seen.has(id)) continue;
           seen.add(id);
