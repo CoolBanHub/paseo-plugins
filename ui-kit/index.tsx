@@ -15,6 +15,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentProps,
   type ReactNode,
@@ -30,7 +31,7 @@ import {
   type TextStyle,
   type ViewStyle,
 } from "react-native";
-import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView as HostScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import {
   FALLBACK_COLORS,
   alpha,
@@ -45,6 +46,8 @@ import { height, nums, radius, space, transition, type } from "./tokens";
 export { alpha, mix } from "./palette";
 export { height, nums, radius, space, transition, type } from "./tokens";
 export type { Palette } from "./palette";
+/** The host's Lucide icon, for the one a page draws itself; the kit's parts draw their own. */
+export { Icon } from "@getpaseo/plugin/client/ui";
 
 // A single family string only matches one platform's lookup, so pick explicitly.
 export const MONO_FONT = Platform.select({
@@ -100,17 +103,61 @@ function toneColors(c: Palette, tone: Tone): { fill: string; text: string } | nu
 function usePressState() {
   const [hovered, setHovered] = useState(false);
   const [pressed, setPressed] = useState(false);
+  const pressIn = () => setPressed(true);
+  const pressOut = () => setPressed(false);
   return {
     hovered,
     pressed,
+    pressIn,
+    pressOut,
     handlers: {
       onHoverIn: () => setHovered(true),
       onHoverOut: () => {
         setHovered(false);
         setPressed(false);
       },
-      onPressIn: () => setPressed(true),
-      onPressOut: () => setPressed(false),
+      onPressIn: pressIn,
+      onPressOut: pressOut,
+    },
+  };
+}
+
+/** The part of a key event this file reads. */
+type Key = { key: string; preventDefault(): void };
+
+/**
+ * Space, for a pressable the host draws as a plain view: every role but
+ * "button". The host's pressable answers Enter for every role and leaves
+ * Space to the browser, and the browser presses only a real `<button>` —
+ * which is what `accessibilityRole="button"` comes out as. A checkbox row
+ * drawn as a view would otherwise miss the one key a checkbox is used with.
+ */
+function useSpaceKey(
+  role: string | undefined,
+  disabled: boolean,
+  pressIn: () => void,
+  pressOut: () => void,
+  onPress: () => void,
+) {
+  const held = useRef(false);
+  if (role === "button") return {};
+  return {
+    onKeyDown: (event: Key) => {
+      // Held down, the key repeats: that is still the one press.
+      if (event.key !== " " || held.current || disabled) return;
+      event.preventDefault();
+      held.current = true;
+      pressIn();
+    },
+    onKeyUp: (event: Key) => {
+      if (event.key !== " " || !held.current) return;
+      held.current = false;
+      pressOut();
+      onPress();
+    },
+    onBlur: () => {
+      held.current = false;
+      pressOut();
     },
   };
 }
@@ -140,8 +187,11 @@ export function Hoverable({
   "aria-checked"?: boolean;
   "aria-pressed"?: boolean;
   "aria-busy"?: boolean;
+  /** For a row that folds a section, whether the section is open. */
+  "aria-expanded"?: boolean;
 }) {
-  const { hovered, pressed, handlers } = usePressState();
+  const { hovered, pressed, pressIn, pressOut, handlers } = usePressState();
+  const space = useSpaceKey(accessibilityRole, disabled, pressIn, pressOut, onPress);
   return (
     <Pressable
       {...aria}
@@ -150,6 +200,7 @@ export function Hoverable({
       disabled={disabled}
       onPress={onPress}
       {...handlers}
+      {...space}
       style={style({ hovered: hovered && !disabled, pressed: pressed && !disabled })}
     >
       {children}
@@ -471,10 +522,10 @@ export function Tag({
           backgroundColor: picked ? alpha(picked.fill, c.light ? 0.12 : 0.16) : alpha(c.text, 0.06),
         }}
       >
-        {icon ? <Icon name={icon} size={11} color={picked?.text ?? c.muted} /> : null}
+        {icon ? <Icon name={icon} size={11} color={picked?.text ?? c.mutedOnTint} /> : null}
         <Text
           numberOfLines={1}
-          style={{ ...type.label, ...nums, ...(isMono ? { fontFamily: MONO_FONT } : null), color: picked?.text ?? c.muted }}
+          style={{ ...type.label, ...nums, ...(isMono ? { fontFamily: MONO_FONT } : null), color: picked?.text ?? c.mutedOnTint }}
         >
           {label}
         </Text>
@@ -594,19 +645,21 @@ function Segment({
   onPress: () => void;
 }) {
   const c = useKit();
-  const { hovered, pressed, handlers } = usePressState();
+  const { hovered, pressed, pressIn, pressOut, handlers } = usePressState();
+  const space = useSpaceKey("radio", disabled, pressIn, pressOut, onPress);
   const lit = (hovered || pressed) && !disabled && !selected;
   return (
     <Pressable
       accessibilityRole="radio"
-        accessibilityLabel={label}
-        aria-checked={selected}
-        disabled={disabled}
-        onPress={onPress}
-        {...handlers}
-        style={{
-          justifyContent: "center",
-          height: 22,
+      accessibilityLabel={label}
+      aria-checked={selected}
+      disabled={disabled}
+      onPress={onPress}
+      {...handlers}
+      {...space}
+      style={{
+        justifyContent: "center",
+        height: 22,
         paddingHorizontal: 10,
         borderRadius: radius.control,
         borderWidth: 1,
@@ -618,7 +671,7 @@ function Segment({
     >
       <Text
         numberOfLines={1}
-        style={{ ...type.small, fontWeight: "600", color: selected ? c.text : c.muted }}
+        style={{ ...type.small, fontWeight: "600", color: selected ? c.text : c.mutedOnTint }}
       >
         {label}
       </Text>
@@ -951,7 +1004,12 @@ export function Notice({
   const c = useKit();
   const bar = tone === "success" ? c.success : tone === "warning" ? c.warning : tone === "danger" ? c.danger : c.accent;
   return (
-    <View style={{ flexDirection: "row", alignItems: "stretch", alignSelf: "stretch" }}>
+    // Announced by screen readers as it appears: a problem at once, anything else when idle.
+    <View
+      accessibilityRole={tone === "danger" ? "alert" : undefined}
+      accessibilityLiveRegion={tone === "danger" ? "assertive" : "polite"}
+      style={{ flexDirection: "row", alignItems: "stretch", alignSelf: "stretch" }}
+    >
       <View style={{ width: 2, borderTopLeftRadius: radius.tag, borderBottomLeftRadius: radius.tag, backgroundColor: bar }} />
       <View
         style={{
@@ -1116,4 +1174,162 @@ export function StatusDot({ color, label }: { color: string; label: string }) {
 export function Divider() {
   const c = useKit();
   return <View style={{ height: 1, backgroundColor: c.line }} />;
+}
+
+/**
+ * A part of a form that is needed rarely, folded away behind its title until
+ * the person opens it. What is folded still saves with the form.
+ */
+export function Disclosure({
+  label,
+  defaultOpen = false,
+  children,
+}: {
+  label: string;
+  defaultOpen?: boolean;
+  children: ReactNode;
+}) {
+  const c = useKit();
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <View style={{ gap: 12 }}>
+      <Hoverable
+        accessibilityLabel={label}
+        aria-expanded={open}
+        onPress={() => setOpen((current) => !current)}
+        style={({ hovered, pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          alignSelf: "flex-start",
+          minHeight: height.sm,
+          paddingHorizontal: 8,
+          marginLeft: -8,
+          borderRadius: radius.control,
+          ...transition,
+          backgroundColor: pressed ? c.press : hovered ? c.hover : "transparent",
+        })}
+      >
+        <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={c.muted} />
+        <Text style={{ ...type.small, fontWeight: "600", color: c.text }}>{label}</Text>
+      </Hoverable>
+      {open ? children : null}
+    </View>
+  );
+}
+
+/** What a dialog that holds unsaved edits does when the person tries to close it. */
+export type DiscardGuard = {
+  /** Whether the form holds edits that are not saved yet. */
+  dirty: boolean;
+  /** Throws the edits away and closes; called only once the person agreed. */
+  onDiscard(): void;
+};
+
+/**
+ * A dialog on the host's modal. The host draws the title bar with its close
+ * button and, on a phone, turns the whole thing into a sheet; the body and
+ * the row of actions at the bottom come from here.
+ *
+ * A form hugs its content. A list takes `fill`: the dialog grows to its full
+ * height, the body scrolls and the actions stay where they are.
+ *
+ * `onOpenChange(false)` means the person asked to close, by the close button,
+ * Esc or the backdrop. The dialog stays open until its owner sets `open` to
+ * false, so one that holds unsaved edits can ask first: with a `guard` the
+ * first request only swaps the footer for the question.
+ */
+export function Dialog({
+  open,
+  onOpenChange,
+  title,
+  icon,
+  footer,
+  guard,
+  fill = false,
+  children,
+}: {
+  open: boolean;
+  onOpenChange(open: boolean): void;
+  title: string;
+  /** A Lucide icon before the title. */
+  icon?: string;
+  children: ReactNode;
+  /** The actions at the bottom. It receives the close action, which 「取消」 uses so it asks before discarding. */
+  footer: (close: () => void) => ReactNode;
+  guard?: DiscardGuard;
+  /** Whether to fill the dialog's height with a scrolling body, for a list. */
+  fill?: boolean;
+}) {
+  const c = useKit();
+  const [asking, setAsking] = useState(false);
+  useEffect(() => {
+    if (!open) setAsking(false);
+  }, [open]);
+  const requestClose = () => {
+    if (guard?.dirty) setAsking(true);
+    else onOpenChange(false);
+  };
+  return (
+    <Modal
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) requestClose();
+      }}
+      title={title}
+      icon={icon ? <Icon name={icon} size={16} color={c.accent} /> : undefined}
+    >
+      <Modal.Content scrollable={!fill}>
+        {fill ? (
+          <HostScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ flexGrow: 1 }}>
+            {children}
+          </HostScrollView>
+        ) : (
+          children
+        )}
+        {asking ? (
+          <DialogFooter
+            leading={
+              <Text style={{ ...type.small, color: c.dangerText }}>
+                有未保存的修改
+              </Text>
+            }
+          >
+            <Button tone="ghost" label="继续编辑" onPress={() => setAsking(false)} />
+            {guard ? <Button tone="danger" label="放弃修改" onPress={guard.onDiscard} /> : null}
+          </DialogFooter>
+        ) : (
+          footer(requestClose)
+        )}
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+/**
+ * The row of actions at the bottom of a dialog: what takes something away on
+ * the left, the way forward on the right, with 「取消」 just left of it.
+ */
+export function DialogFooter({ leading, children }: { leading?: ReactNode; children: ReactNode }) {
+  const c = useKit();
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        flexWrap: "wrap",
+        alignItems: "center",
+        justifyContent: "flex-end",
+        gap: 8,
+        marginTop: 4,
+        paddingTop: 12,
+        borderTopWidth: 1,
+        borderTopColor: c.line,
+      }}
+    >
+      <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}>
+        {leading}
+      </View>
+      {children}
+    </View>
+  );
 }

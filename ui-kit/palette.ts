@@ -91,6 +91,8 @@ export interface Palette {
   text: string;
   muted: string;
   faint: string;
+  /** Secondary text set on a tint: a selected row, a neutral tag, a control's track. */
+  mutedOnTint: string;
   /** Filled buttons and switches, and the text on them. */
   brand: string;
   brandText: string;
@@ -134,6 +136,8 @@ export function makePalette(colors: ThemeColors): Palette {
     text: colors.foreground,
     muted: colors.foregroundMuted,
     faint: mix(colors.foregroundMuted, colors.surface0, 0.38),
+    // A tint under secondary text costs some of its contrast, so on a light theme it is weighted toward ink.
+    mutedOnTint: light ? mix(colors.foregroundMuted, ink, 0.2) : colors.foregroundMuted,
     brand: colors.accent,
     brandText: colors.accentForeground,
     accent: light ? colors.accent : mix(colors.accent, "#ffffff", 0.25),
