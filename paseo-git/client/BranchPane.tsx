@@ -68,8 +68,12 @@ export function BranchPane({
   onCreateBranch: (name: string, startPoint: string, checkout: boolean) => void;
   onDeleteBranch: (name: string, force: boolean) => void;
   onCreateTag: (name: string, ref: string, message: string) => void;
-  /** Deletes the tags by short name — one at a time or the whole selection — and reports whether it went through. */
-  onDeleteTags: (names: string[]) => Promise<boolean>;
+  /**
+   * Deletes the tags by short name — one at a time or the whole selection, on
+   * the remote too when asked — and reports which of them are still in the
+   * repository; null when the request failed outright.
+   */
+  onDeleteTags: (names: string[], remote: boolean) => Promise<string[] | null>;
   onAddWorktree: (path: string, newBranch: string, ref: string) => void;
   onRemoveWorktree: (path: string, force: boolean) => void;
   onPruneWorktrees: () => void;
@@ -141,6 +145,8 @@ export function BranchPane({
   // One tag keeps the single-delete wording; several list what goes.
   const deleteOne = deleteTagTargets?.length === 1 ? deleteTagTargets[0] : undefined;
   const deleteMany = deleteTagTargets && deleteTagTargets.length > 1 ? deleteTagTargets : null;
+  // With a remote to delete from, the confirm offers to clean it too.
+  const tagRemote = tags?.remote ?? null;
 
   // Group branches into a collapsed directory tree (IDEA's branch tree).
   const localTree = useMemo(
@@ -183,7 +189,7 @@ export function BranchPane({
     { key: "rebase", label: `将当前分支变基到 ${branch.shortName}`, icon: "CornerRightUp", disabled: branch.isCurrent, onPress: () => actions.onRebaseOnto(branch.shortName) },
     { key: "-", label: "", onPress: () => undefined },
     { key: "rename", label: "重命名…", icon: "PenLine", disabled: branch.isCurrent, onPress: () => setRenameTarget(branch) },
-    { key: "delete", label: `删除 ${branch.shortName}`, icon: "Trash2", danger: true, disabled: branch.isCurrent, onPress: () => setDeleteBranchTarget(branch) },
+    { key: "delete", label: `删除 ${branchName(branch)}`, icon: "Trash2", danger: true, disabled: branch.isCurrent, onPress: () => setDeleteBranchTarget(branch) },
     { key: "-", label: "", onPress: () => undefined },
     { key: "pull", label: "更新（拉取）", icon: "Download", disabled: !branch.isCurrent, onPress: onPull },
     { key: "push", label: "推送…", icon: "Upload", disabled: !branch.isCurrent, onPress: () => onPush(false) },
@@ -411,8 +417,8 @@ export function BranchPane({
         title="重命名分支"
         icon="PenLine"
         label="新分支名"
-        initial={renameTarget?.shortName ?? ""}
-        hint={`当前名：${renameTarget?.shortName ?? ""}`}
+        initial={renameTarget ? branchName(renameTarget) : ""}
+        hint={`当前名：${renameTarget ? branchName(renameTarget) : ""}`}
         confirmLabel="重命名"
         onConfirm={(value) => {
           if (renameTarget) actions.onRenameBranch(renameTarget.shortName, value);
@@ -433,7 +439,7 @@ export function BranchPane({
           if (!open) setDeleteBranchTarget(null);
         }}
         title="删除分支"
-        message={`确定删除分支 ${deleteBranchTarget?.shortName ?? ""} 吗？`}
+        message={`确定删除分支 ${deleteBranchTarget ? branchName(deleteBranchTarget) : ""} 吗？`}
         detail={deleteBranchTarget?.upstream ? `上游：${deleteBranchTarget.upstream}` : undefined}
         mono
         confirmLabel="删除"
@@ -452,19 +458,30 @@ export function BranchPane({
         title={deleteMany ? `删除 ${deleteMany.length} 个标签` : "删除标签"}
         message={
           deleteMany
-            ? `确定删除这 ${deleteMany.length} 个标签吗？仅删除本地引用，不影响提交。`
-            : `确定删除标签 ${deleteOne?.shortName ?? ""} 吗？仅删除本地引用，不影响提交。`
+            ? `确定删除这 ${deleteMany.length} 个标签吗？${tagRemote ? "" : "仅删除本地引用，"}不影响提交。`
+            : `确定删除标签 ${deleteOne?.shortName ?? ""} 吗？${tagRemote ? "" : "仅删除本地引用，"}不影响提交。`
         }
         detail={deleteOne ? (deleteOne.annotated ? "附注标签" : "轻量标签") : undefined}
         items={deleteMany?.map((tag) => (tag.annotated ? `${tag.shortName}（附注）` : tag.shortName))}
         mono
         confirmLabel="删除"
         danger
-        onConfirm={() => {
+        // A tag deleted only locally comes back with the next fetch while the remote still has it.
+        also={
+          tagRemote
+            ? {
+                label: `同时删除远端 ${tagRemote} 上的标签`,
+                hint: "不删的话，远端上还在的标签会在下次获取远端更新时被取回来",
+                checked: true,
+              }
+            : undefined
+        }
+        onConfirm={(_force, alsoRemote) => {
           if (!deleteTagTargets) return;
-          // A refused deletion keeps its tags ticked: unticking the one at fault is all a retry takes.
-          void onDeleteTags(deleteTagTargets.map(tagName)).then((deleted) => {
-            if (deleted) setCheckedTagNames(new Set());
+          const names = deleteTagTargets.map(tagName);
+          void onDeleteTags(names, alsoRemote && tagRemote !== null).then((left) => {
+            // What git refused stays ticked, so a retry is one press; the rest is unticked.
+            setCheckedTagNames(new Set((left ?? names).map((name) => `refs/tags/${name}`)));
           });
         }}
       />
@@ -501,6 +518,15 @@ function worktreeLabel(worktree: WorktreeEntry): string {
  */
 function tagName(tag: TagEntry): string {
   return tag.name.replace(/^refs\/tags\//, "");
+}
+
+/**
+ * The branch's own name wherever one is shown in a menu or a dialog. `shortName`
+ * is git's disambiguated short form, which reads `heads/v1` for a branch sharing
+ * a tag's name: the server takes it for a checkout, but it is not the branch's name.
+ */
+function branchName(branch: LocalBranchEntry): string {
+  return branch.name.replace(/^refs\/heads\//, "");
 }
 
 /** Section header with trailing action buttons (create / prune). */

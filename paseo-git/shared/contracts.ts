@@ -62,6 +62,17 @@ const worktreeEntry = z.object({
 // The optional flavour admits "" so callers can leave a start point unset.
 const refName = z.string().regex(/^(?!-)[A-Za-z0-9][A-Za-z0-9._/@+-]*$/);
 const optionalRefName = z.string().regex(/^(?!-)(?:[A-Za-z0-9][A-Za-z0-9._/@+-]*)?$/);
+// A name that has to be a ref the repository already lists (to delete or rename
+// it). Any characters: the handler resolves it against what git lists there and
+// hands git the listed spelling behind `--`.
+const existingRefName = z.string().min(1);
+// A ref an operation names as it stands: a row the panel listed (中文版, say) or
+// a start point typed in. Any characters, bounded. The handler keeps the
+// character rule for typed names and lets the rest through only when git lists
+// that very spelling, never a name starting with a dash — so a refusal reads in
+// the panel's words rather than as a failed request.
+const refChoice = z.string().regex(/^[^\0]{1,300}$/);
+const optionalRefChoice = z.string().regex(/^[^\0]{0,300}$/);
 
 const commitSummary = z.object({
   hash: z.string(),
@@ -187,7 +198,7 @@ export const gitPathsRpc = defineRpc({
 export const gitCheckoutRpc = defineRpc({
   name: "git.checkout",
   input: repoInput.extend({
-    ref: refName,
+    ref: refChoice,
   }),
   output: gitError.extend({
     message: z.string().nullable(),
@@ -199,7 +210,7 @@ export const gitBranchCreateRpc = defineRpc({
   input: repoInput.extend({
     name: refName,
     /** Commit/branch to start from; empty means current HEAD. */
-    startPoint: optionalRefName.default("HEAD"),
+    startPoint: optionalRefChoice.default("HEAD"),
     /** Also check the new branch out. */
     checkout: z.boolean().default(false),
   }),
@@ -211,7 +222,8 @@ export const gitBranchCreateRpc = defineRpc({
 export const gitBranchDeleteRpc = defineRpc({
   name: "git.branch.delete",
   input: repoInput.extend({
-    name: refName,
+    /** The branch's own name, or the short name the panel lists it under. */
+    name: existingRefName,
     /** -D instead of -d: drop unmerged commits after confirm. */
     force: z.boolean().default(false),
   }),
@@ -225,6 +237,8 @@ export const gitTagsRpc = defineRpc({
   input: repoInput,
   output: gitError.extend({
     tags: z.array(tagEntry),
+    /** The remote a tag deletion deletes from as well; null when there is none to choose. */
+    remote: z.string().nullable().optional(),
   }),
 });
 
@@ -233,7 +247,7 @@ export const gitTagCreateRpc = defineRpc({
   input: repoInput.extend({
     name: refName,
     /** Commit/branch to tag; empty means current HEAD. */
-    ref: optionalRefName.default("HEAD"),
+    ref: optionalRefChoice.default("HEAD"),
     /** Non-empty creates an annotated tag with this message. */
     message: z.string().max(2000).default(""),
   }),
@@ -245,7 +259,7 @@ export const gitTagCreateRpc = defineRpc({
 export const gitTagDeleteRpc = defineRpc({
   name: "git.tag.delete",
   input: repoInput.extend({
-    name: refName,
+    name: existingRefName,
   }),
   output: gitError.extend({
     message: z.string().nullable(),
@@ -253,20 +267,36 @@ export const gitTagDeleteRpc = defineRpc({
 });
 
 /**
- * Several tags in one request. The names are checked by the handler rather
- * than here, so a refusal can say which name is at fault. The single-name
- * contract above stays for a client still running the previous bundle.
+ * Several tags in one request, and when asked the remote's copies too — a
+ * tag deleted only locally comes back with the next fetch. The names are
+ * checked by the handler rather than here: what reaches git is what the
+ * repository lists, whatever its characters. The single-name contract above
+ * stays for a client still running the previous bundle.
  */
 export const gitTagDeleteManyRpc = defineRpc({
   name: "git.tag.delete.many",
   input: repoInput.extend({
     /** Tag short names to delete in one go. */
     names: z.array(z.string().min(1)).min(1).max(5000),
+    /** Delete the tags on the remote as well. */
+    remote: z.boolean().optional(),
   }),
   output: gitError.extend({
     message: z.string().nullable(),
-    /** Names of the request that were not deleted; everything else was. */
+    /** Names of the request still in the repository, and names that were not tags; everything else is gone locally. */
     remaining: z.array(z.string()),
+    /** How the remote took the deletion; null unless it was asked for and there is a remote to delete from. */
+    remote: z
+      .object({
+        name: z.string(),
+        found: z.number().int(),
+        deleted: z.number().int(),
+        /** What the remote still has: it refused those, or the push did not get through. */
+        remaining: z.array(z.string()),
+        /** Why they stayed; null when none did. */
+        error: z.string().nullable(),
+      })
+      .nullable(),
   }),
 });
 
@@ -286,7 +316,7 @@ export const gitWorktreeAddRpc = defineRpc({
     /** Create this new branch inside the worktree (-b). */
     newBranch: optionalRefName.default(""),
     /** Existing ref to check out; with newBranch it is the branch point. */
-    ref: optionalRefName.default(""),
+    ref: optionalRefChoice.default(""),
   }),
   output: gitError.extend({
     message: z.string().nullable(),
@@ -534,7 +564,7 @@ export const gitSequenceStateRpc = defineRpc({
 export const gitMergeRpc = defineRpc({
   name: "git.merge",
   input: repoInput.extend({
-    ref: refName,
+    ref: refChoice,
     /** --no-ff: always create a merge commit. */
     noFf: z.boolean().default(false),
   }),
@@ -549,7 +579,7 @@ export const gitRebaseRpc = defineRpc({
   name: "git.rebase",
   input: repoInput.extend({
     /** Rebase the current branch onto this ref. */
-    ref: refName,
+    ref: refChoice,
   }),
   output: gitError.extend({
     message: z.string().nullable(),
@@ -621,7 +651,8 @@ export const gitRevertRpc = defineRpc({
 export const gitBranchRenameRpc = defineRpc({
   name: "git.branch.rename",
   input: repoInput.extend({
-    name: refName,
+    /** The branch's own name, or the short name the panel lists it under. */
+    name: existingRefName,
     newName: refName,
   }),
   output: gitError.extend({

@@ -12,6 +12,12 @@ import type { BranchGap } from "../shared/types";
 /** Refs a confirm dialog lists before it only counts the rest. */
 const LISTED_ITEMS = 200;
 
+/**
+ * How much of the surface a tinted background keeps. The rest is the colour,
+ * which stays readable as the text or tick drawn on it.
+ */
+const TINT_BACKGROUND = 0.86;
+
 const inputStyle = (theme: PanelTheme, input: { fontSize: number; paddingVertical: number }) => ({
   color: theme.colors.foreground,
   fontSize: input.fontSize,
@@ -83,7 +89,7 @@ function DialogButton({
           kind === "ghost"
             ? "transparent"
             : kind === "danger"
-              ? mixWithBackground(tint, theme.colors.surface0, 0.2)
+              ? mixWithBackground(tint, theme.colors.surface0, TINT_BACKGROUND)
               : theme.colors.accent,
         borderWidth: kind === "ghost" ? 1 : 0,
         borderColor: theme.colors.border,
@@ -110,6 +116,62 @@ function DialogFooter({ theme, children }: { theme: PanelTheme; children: ReactN
   );
 }
 
+/** A tick box with its label — the "force" and "also the remote" toggles of a confirm. */
+function CheckRow({
+  theme,
+  label,
+  hint,
+  checked,
+  onChange,
+}: {
+  theme: PanelTheme;
+  label: string;
+  /** A muted line under the label, saying what the toggle means. */
+  hint?: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  const touch = useTouchLayout();
+  const tint = theme.colors.statusDanger;
+  return (
+    <HoverPressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={() => onChange(!checked)}
+      style={({ hovered }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        paddingHorizontal: 8,
+        paddingVertical: touch ? 9 : 5,
+        borderRadius: 6,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: hovered ? theme.colors.surface1 : "transparent",
+      })}
+    >
+      <View
+        style={{
+          width: touch ? 18 : 13,
+          height: touch ? 18 : 13,
+          borderRadius: 3,
+          borderWidth: 1,
+          borderColor: checked ? tint : theme.colors.border,
+          backgroundColor: checked ? mixWithBackground(tint, theme.colors.surface0, TINT_BACKGROUND) : "transparent",
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        {checked ? <Icon name="Check" size={touch ? 12 : 9} color={tint} /> : null}
+      </View>
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: touch ? 12 : 10.5 }}>{label}</Text>
+        {hint ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11 : 9.5 }}>{hint}</Text> : null}
+      </View>
+    </HoverPressable>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // confirm
 // ---------------------------------------------------------------------------
@@ -125,6 +187,7 @@ export function ConfirmDialog({
   mono,
   confirmLabel = "确认",
   forceLabel,
+  also,
   danger = false,
   onConfirm,
 }: {
@@ -142,14 +205,20 @@ export function ConfirmDialog({
   confirmLabel?: string;
   /** When provided, show a "force" toggle and pass its state to onConfirm. */
   forceLabel?: string;
+  /** A second toggle under it, for a deletion that can also reach further; its state is onConfirm's second argument. */
+  also?: { label: string; hint?: string; checked?: boolean };
   danger?: boolean;
-  onConfirm: (force: boolean) => void;
+  onConfirm: (force: boolean, also: boolean) => void;
 }) {
   const [force, setForce] = useState(false);
+  const [alsoOn, setAlsoOn] = useState(false);
   const touch = useTouchLayout();
   useEffect(() => {
-    if (open) setForce(false);
-  }, [open]);
+    if (open) {
+      setForce(false);
+      setAlsoOn(also?.checked ?? false);
+    }
+  }, [open, also?.checked]);
 
   return (
     <Modal
@@ -205,41 +274,9 @@ export function ConfirmDialog({
             </>
           ) : null}
 
-          {forceLabel ? (
-            <HoverPressable
-              accessibilityRole="button"
-              accessibilityLabel={forceLabel}
-              onPress={() => setForce((value) => !value)}
-              style={({ hovered }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-                paddingHorizontal: 8,
-                paddingVertical: touch ? 9 : 5,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: hovered ? theme.colors.surface1 : "transparent",
-              })}
-            >
-              <View
-                style={{
-                  width: touch ? 18 : 13,
-                  height: touch ? 18 : 13,
-                  borderRadius: 3,
-                  borderWidth: 1,
-                  borderColor: force ? theme.colors.statusDanger : theme.colors.border,
-                  backgroundColor: force
-                    ? mixWithBackground(theme.colors.statusDanger, theme.colors.surface0, 0.25)
-                    : "transparent",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                {force ? <Icon name="Check" size={touch ? 12 : 9} color={theme.colors.statusDanger} /> : null}
-              </View>
-              <Text style={{ color: theme.colors.foreground, fontSize: touch ? 12 : 10.5 }}>{forceLabel}</Text>
-            </HoverPressable>
+          {forceLabel ? <CheckRow theme={theme} label={forceLabel} checked={force} onChange={setForce} /> : null}
+          {also ? (
+            <CheckRow theme={theme} label={also.label} hint={also.hint} checked={alsoOn} onChange={setAlsoOn} />
           ) : null}
 
           <DialogFooter theme={theme}>
@@ -250,7 +287,7 @@ export function ConfirmDialog({
               kind={danger ? "danger" : "primary"}
               onPress={() => {
                 onOpenChange(false);
-                onConfirm(force);
+                onConfirm(force, alsoOn);
               }}
             />
           </DialogFooter>

@@ -122,6 +122,33 @@ export function isValidCommitHash(hash: string): boolean {
   return /^[0-9a-fA-F]{4,64}$/.test(hash);
 }
 
+/** Every ref the repository lists, as rows of [full name, git's short name]. */
+async function listedRefs(run: GitRun, cwd: string, pattern?: string): Promise<string[][]> {
+  const args = ["for-each-ref", "--format=%(refname)%00%(refname:short)"];
+  if (pattern !== undefined) args.push(pattern);
+  const body = await runChecked(run, args, cwd);
+  return body.split("\n").map((line) => line.split("\0"));
+}
+
+/**
+ * Whether an operation may name an existing ref by what came in. Names made in
+ * the panel follow the character rule; refs made elsewhere (中文版, say) fail it
+ * although the panel lists them like any other, so those pass when git lists
+ * that very spelling, full or short. Nothing unlisted reaches the command line,
+ * and no name starting with a dash does either: git lists those like any other
+ * (`-x`), which does not make them safe as an argument.
+ */
+async function knownRef(run: GitRun, cwd: string, ref: string): Promise<boolean> {
+  if (isValidRefName(ref)) return true;
+  if (ref.startsWith("-")) return false;
+  try {
+    const rows = await listedRefs(run, cwd);
+    return rows.some(([full, short]) => full === ref || short === ref);
+  } catch {
+    return false;
+  }
+}
+
 export function describeError(err: unknown): string {
   const stderr = (err as { stderr?: unknown }).stderr;
   if (typeof stderr === "string" && stderr.trim().length > 0) {
@@ -422,7 +449,7 @@ export async function gitLog(
   path = "",
 ): Promise<LogResult> {
   const failed = (error: string): LogResult => ({ ok: false, error, commits: [], hasMore: false });
-  if (ref !== "ALL" && !isValidRefName(ref)) {
+  if (ref !== "ALL" && !(await knownRef(run, cwd, ref))) {
     return failed("无效的分支名");
   }
   const pathFilter = path.trim().slice(0, 512);
@@ -842,7 +869,7 @@ export async function gitWorktreeAdd(
 ): Promise<ActionResult> {
   const failed = (error: string): ActionResult => ({ ok: false, error, message: null });
   if (newBranch.length > 0 && !isValidRefName(newBranch)) return failed("无效的分支名");
-  if (ref.length > 0 && !isValidRefName(ref)) return failed("无效的起点");
+  if (ref.length > 0 && !(await knownRef(run, cwd, ref))) return failed("无效的起点");
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
   const resolved = resolveWorktreePath(rootInfo.root, path);
@@ -904,12 +931,16 @@ export async function gitWorktreePrune(run: GitRun, cwd: string): Promise<Action
 // ---------------------------------------------------------------------------
 
 export async function gitCheckout(run: GitRun, cwd: string, ref: string): Promise<ActionResult> {
-  if (!isValidRevision(ref)) {
+  if (!isValidRevision(ref) && !(await knownRef(run, cwd, ref))) {
     return { ok: false, error: `无效的检出目标：${ref.slice(0, 80)}`, message: null };
   }
   try {
     const root = (await runChecked(run, ["rev-parse", "--show-toplevel"], cwd)).trim();
-    await runChecked(run, ["checkout", ref], root, 30_000);
+    // git switches to a branch only by its own name — `heads/v1`, how the panel
+    // lists a branch sharing a tag's name, leaves HEAD detached — so a local
+    // branch goes in by that, anything else as it came.
+    const branch = await localBranchNamed(run, root, ref);
+    await runChecked(run, ["checkout", branch ?? ref], root, 30_000);
     // git's switch notes go to stderr, so detect the outcome state directly:
     // symbolic-ref exits non-zero when HEAD is detached (tag/commit checkout).
     let detached = false;
@@ -934,7 +965,7 @@ export async function gitBranchCreate(
 ): Promise<ActionResult> {
   const failed = (error: string): ActionResult => ({ ok: false, error, message: null });
   if (!isValidRefName(name)) return failed("无效的分支名");
-  if (startPoint.length > 0 && !isValidRefName(startPoint)) return failed("无效的起点");
+  if (startPoint.length > 0 && !(await knownRef(run, cwd, startPoint))) return failed("无效的起点");
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
   try {
@@ -958,16 +989,35 @@ export async function gitBranchDelete(
   force: boolean,
 ): Promise<ActionResult> {
   const failed = (error: string): ActionResult => ({ ok: false, error, message: null });
-  if (!isValidRefName(name)) return failed("无效的分支名");
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
   try {
+    const branch = await localBranchNamed(run, rootInfo.root, name);
+    if (branch === null) return failed(`分支 ${name.slice(0, 80)} 不存在`);
     // -d keeps unmerged commits safe; -D only after the UI confirms.
-    await runChecked(run, ["branch", force ? "-D" : "-d", name], rootInfo.root, 15_000);
-    return { ok: true, error: null, message: `已删除分支 ${name}` };
+    await runChecked(run, ["branch", force ? "-D" : "-d", "--", branch], rootInfo.root, 15_000);
+    return { ok: true, error: null, message: `已删除分支 ${branch}` };
   } catch (err) {
     return failed(err instanceof Error ? err.message : String(err));
   }
+}
+
+/**
+ * The local branch a request names, by the name git knows it by. The panel
+ * lists a branch under its full ref and under git's disambiguated short name,
+ * which reads `heads/v1` for a branch sharing a tag's name — a spelling git
+ * refuses to delete or rename by, and one it detaches HEAD at instead of
+ * switching. Whatever came in, what goes back is a name the repository lists,
+ * so it is the branch's own whatever its characters. Null when no local branch
+ * goes by any of these spellings.
+ */
+async function localBranchNamed(run: GitRun, root: string, name: string): Promise<string | null> {
+  const rows = await listedRefs(run, root, "refs/heads");
+  for (const [refname] of rows) {
+    if (refname === name || refname === `refs/heads/${name}`) return refname.slice("refs/heads/".length);
+  }
+  const byShort = rows.find(([, short]) => short === name);
+  return byShort?.[0]?.slice("refs/heads/".length) ?? null;
 }
 
 export async function gitTagCreate(
@@ -979,7 +1029,7 @@ export async function gitTagCreate(
 ): Promise<ActionResult> {
   const failed = (error: string): ActionResult => ({ ok: false, error, message: null });
   if (!isValidRefName(name)) return failed("无效的标签名");
-  if (ref.length > 0 && !isValidRefName(ref)) return failed("无效的目标");
+  if (ref.length > 0 && !(await knownRef(run, cwd, ref))) return failed("无效的目标");
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
   try {
@@ -1001,11 +1051,28 @@ export async function gitTagDelete(run: GitRun, cwd: string, name: string): Prom
   return { ok, error, message };
 }
 
-/** Names per `git tag -d`, keeping the command line far below the OS limit however long a selection runs. */
+/**
+ * Names per `git tag -d`, and per `git push` that deletes them on the remote:
+ * far below the OS limit however long a selection runs.
+ */
 const TAG_DELETE_BATCH = 200;
 
-/** How many of the tags a deletion left behind its message names before it only counts the rest. */
+/** How many names a message lists before it only counts the rest. */
 const NAMED_REMAINING = 10;
+
+/** What became of the tags on the remote, when the deletion was asked to clean it too. */
+export interface RemoteTagDeletion {
+  /** The remote, as `tagRemoteOf` chose it. */
+  name: string;
+  /** How many of the names the remote had. */
+  found: number;
+  /** How many of them it no longer has. */
+  deleted: number;
+  /** The ones it still has: it refused them, or the push did not get through. */
+  remaining: string[];
+  /** Why they stayed — the remote's reasons, or that it could not be reached; null when none stayed. */
+  error: string | null;
+}
 
 export interface TagDeleteManyResult extends ActionResult {
   /**
@@ -1013,27 +1080,33 @@ export interface TagDeleteManyResult extends ActionResult {
    * repository because git refused them, and names that were not tags.
    */
   remaining: string[];
+  /** The remote's side of the deletion; null unless it was asked for and the repository has a remote to delete from. */
+  remote: RemoteTagDeletion | null;
 }
 
 /**
- * Delete local tags in one request. git resolves every name before it deletes
- * anything, then deletes what it found together: a name that is not a tag
- * costs the others nothing (git still exits non-zero), but a name listed twice
- * makes git give up the whole command, hence the dedup. A toast keeps only the
- * first lines of what git printed, so after a failure the tag lists from
- * before and after the run say which names were deleted.
+ * Delete tags, and when asked the remote's copies as well. git resolves every
+ * name before it deletes anything, then deletes what it found together: a
+ * name that is not a tag costs the others nothing (git still exits
+ * non-zero), while a name listed twice makes git give up the whole command
+ * (2.54), hence the dedup. A toast keeps only the first lines of what git
+ * printed, so after a failure the tag lists from before and after the run
+ * say which names were deleted.
+ *
+ * The remote goes first. A tag deleted only locally comes back with the next
+ * fetch while the remote still has it, so a deletion that cleans the remote
+ * ends with the remote clean, and a fetch landing in the middle finds
+ * nothing to bring back.
  */
 export async function gitTagDeleteMany(
   run: GitRun,
   cwd: string,
   names: readonly string[],
+  options: { remote?: boolean } = {},
 ): Promise<TagDeleteManyResult> {
-  const failed = (error: string): TagDeleteManyResult => ({ ok: false, error, message: null, remaining: [] });
+  const failed = (error: string): TagDeleteManyResult => ({ ok: false, error, message: null, remaining: [], remote: null });
   const unique = [...new Set(names)];
   if (unique.length === 0) return failed("没有要删除的标签");
-  // Every name is checked before any is deleted, so one bad name costs the batch nothing.
-  const invalid = unique.find((name) => !isValidRefName(name));
-  if (invalid !== undefined) return failed(`无效的标签名：${invalid.slice(0, 80)}`);
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
   const before = await gitTags(run, rootInfo.root);
@@ -1041,36 +1114,190 @@ export async function gitTagDeleteMany(
   // The list knows a tag as its full ref. Its short name would not do: for a tag sharing a
   // branch's name git disambiguates that to tags/v1, while the request says v1.
   const refOf = (name: string) => `refs/tags/${name}`;
+  // Only the names the repository lists as tags reach git, each behind `--`: a listed name is
+  // the tag's own spelling whatever its characters, and nothing else gets to pose as an
+  // option or as a path into another namespace.
   const known = new Set(before.tags.map((tag) => tag.name));
+  const neverTags = new Set(unique.filter((name) => !known.has(refOf(name))));
+  const tags = unique.filter((name) => !neverTags.has(name));
+  const remote = options.remote === true ? await deleteRemoteTags(run, rootInfo.root, unique) : null;
   let refused: string | null = null;
-  for (let start = 0; start < unique.length; start += TAG_DELETE_BATCH) {
+  for (let start = 0; start < tags.length; start += TAG_DELETE_BATCH) {
     try {
-      await runChecked(run, ["tag", "-d", ...unique.slice(start, start + TAG_DELETE_BATCH)], rootInfo.root, 15_000);
+      await runChecked(run, ["tag", "-d", "--", ...tags.slice(start, start + TAG_DELETE_BATCH)], rootInfo.root, 15_000);
     } catch (err) {
       refused = err instanceof Error ? err.message : String(err);
     }
   }
-  if (refused === null) return { ok: true, error: null, message: deletedTags(unique), remaining: [] };
-  const left = await gitTags(run, rootInfo.root);
-  if (!left.ok) return failed(refused);
-  const stillTags = new Set(left.tags.map((tag) => tag.name));
+  let stillTags: ReadonlySet<string> = new Set();
+  if (refused !== null) {
+    const left = await gitTags(run, rootInfo.root);
+    if (!left.ok) return failed(left.error ?? refused);
+    stillTags = new Set(left.tags.map((tag) => tag.name));
+  }
   // Left undeleted: the tags still there, and the names that were not tags to begin with.
-  const remaining = unique.filter((name) => !known.has(refOf(name)) || stillTags.has(refOf(name)));
-  const deleted = unique.length - remaining.length;
-  if (deleted === 0) return failed(refused);
-  const named = remaining.slice(0, NAMED_REMAINING).join("、");
-  const rest = remaining.length > NAMED_REMAINING ? ` 等 ${remaining.length} 个` : "";
+  const remaining = unique.filter((name) => neverTags.has(name) || stillTags.has(refOf(name)));
+  const deleted = tags.length - (remaining.length - neverTags.size);
+  const one = unique.length === 1 ? unique[0] : undefined;
+  if (deleted === 0 && (remote === null || remote.deleted === 0)) {
+    const local = tags.length === 0 ? `标签不存在：${namedList([...neverTags])}` : refused ?? "标签没有删除";
+    return failed(remote === null ? local : `${local}；${remoteOutcome(remote, one, false)}`);
+  }
+  // What became of the local tags; nothing when the request held none.
+  const stayed = remaining.filter((name) => !neverTags.has(name));
+  const local =
+    deleted > 0 && remaining.length === 0
+      ? deletedTags(unique)
+      : deleted > 0
+        ? `已删除 ${deleted} 个标签，${remaining.length} 个未删除：${namedList(remaining)}`
+        : stayed.length > 0
+          ? `本地 ${stayed.length} 个标签没有删除：${namedList(stayed)}`
+          : "";
+  const onRemote = remote === null ? "" : remoteOutcome(remote, one, local.length === 0);
   return {
     ok: true,
     error: null,
-    message: `已删除 ${deleted} 个标签，${remaining.length} 个未删除：${named}${rest}`,
+    message: local.length > 0 && onRemote.length > 0 ? `${local}，${onRemote}` : local || onRemote,
     remaining,
+    remote,
   };
 }
 
 /** "已删除标签 v1" for one tag, "已删除 3 个标签" for more. */
 function deletedTags(names: readonly string[]): string {
   return names.length === 1 ? `已删除标签 ${names[0]}` : `已删除 ${names.length} 个标签`;
+}
+
+/** Up to ten names, then the count: "x0、x1 等 11 个". */
+function namedList(names: readonly string[]): string {
+  const named = names.slice(0, NAMED_REMAINING).join("、");
+  return names.length > NAMED_REMAINING ? `${named} 等 ${names.length} 个` : named;
+}
+
+/**
+ * The remote's half of the message. A tag the remote keeps comes back with
+ * the next fetch, so what stayed is named with the remote's reason.
+ */
+function remoteOutcome(remote: RemoteTagDeletion, one: string | undefined, onlyRemote: boolean): string {
+  if (remote.found === 0) {
+    return remote.error !== null
+      ? `无法访问 ${remote.name}（${remote.error}），远端上的标签没有删除，下次获取远端更新时会被取回来`
+      : `${remote.name} 上没有${one ? "这个" : "这些"}标签`;
+  }
+  if (remote.remaining.length > 0) {
+    const kept = `${remote.name} 上还有 ${remote.remaining.length} 个没删掉：${namedList(remote.remaining)}${remote.error === null ? "" : `（${remote.error}）`}`;
+    return onlyRemote ? `${kept}（本地没有这些标签）` : `${kept}，下次获取远端更新时会被取回来`;
+  }
+  if (onlyRemote) {
+    return one
+      ? `已删除 ${remote.name} 上的标签 ${one}（本地没有这个标签）`
+      : `已删除 ${remote.name} 上的 ${remote.deleted} 个标签（本地没有这些标签）`;
+  }
+  return one ? `并删除了 ${remote.name} 上的同名标签` : `并删除了 ${remote.name} 上的 ${remote.deleted} 个`;
+}
+
+/**
+ * Delete from the remote the tags the request names: read what it has among
+ * them, push the deletions in batches, then read it again — a push the
+ * remote refuses in part exits non-zero having deleted the rest. Null when
+ * the repository has no remote to choose.
+ */
+async function deleteRemoteTags(run: GitRun, root: string, names: readonly string[]): Promise<RemoteTagDeletion | null> {
+  const name = await tagRemoteOf(run, root);
+  if (name === null) return null;
+  let found: string[];
+  try {
+    const listed = await remoteTags(run, root, name);
+    found = names.filter((tag) => listed.has(tag));
+  } catch (err) {
+    // Not reached, so nothing changed there.
+    return { name, found: 0, deleted: 0, remaining: [], error: firstLine(err) };
+  }
+  if (found.length === 0) return { name, found: 0, deleted: 0, remaining: [], error: null };
+  let refused: string | null = null;
+  for (let start = 0; start < found.length; start += TAG_DELETE_BATCH) {
+    try {
+      // Refspecs rather than --delete: behind a colon a name of any spelling cannot be taken for an option.
+      const refspecs = found.slice(start, start + TAG_DELETE_BATCH).map((tag) => `:refs/tags/${tag}`);
+      await runChecked(run, ["push", name, ...refspecs], root, 120_000);
+    } catch (err) {
+      refused = pushRefusal(err) ?? firstLine(err);
+    }
+  }
+  let after: Set<string>;
+  try {
+    after = await remoteTags(run, root, name);
+  } catch (err) {
+    // It took the pushes but will not say what it kept; count everything as still there.
+    return { name, found: found.length, deleted: 0, remaining: found, error: firstLine(err) };
+  }
+  const remaining = found.filter((tag) => after.has(tag));
+  return { name, found: found.length, deleted: found.length - remaining.length, remaining, error: remaining.length > 0 ? refused : null };
+}
+
+/** The tags a remote has, by name. */
+async function remoteTags(run: GitRun, root: string, remote: string): Promise<Set<string>> {
+  const body = await runChecked(run, ["ls-remote", "--refs", "--tags", remote], root, 30_000);
+  return new Set(
+    body.split("\n").flatMap((line) => {
+      const ref = line.split("\t")[1];
+      return ref?.startsWith("refs/tags/") ? [ref.slice("refs/tags/".length)] : [];
+    }),
+  );
+}
+
+/** The reasons in a failed push's `! [remote rejected] tag (reason)` lines; null when git printed none. */
+function pushRefusal(err: unknown): string | null {
+  const reasons = (fullStderr(err) ?? "").split("\n").flatMap((line) => {
+    const match = /^ ?! \[[^\]]+\] \S+ \((.+)\)\s*$/.exec(line);
+    return match?.[1] ? [match[1]] : [];
+  });
+  return reasons.length === 0 ? null : [...new Set(reasons)].join("、");
+}
+
+function firstLine(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).split("\n")[0] ?? "";
+}
+
+/**
+ * The remote a tag deletion deletes from as well: the current branch's
+ * upstream remote, else `origin`, else the only remote. Null without a
+ * remote, or with several and nothing to choose between them.
+ */
+async function tagRemoteOf(run: GitRun, root: string): Promise<string | null> {
+  let remotes: string[];
+  try {
+    remotes = (await runChecked(run, ["remote"], root)).split("\n").map((name) => name.trim()).filter((name) => name.length > 0);
+  } catch {
+    return null;
+  }
+  if (remotes.length === 0) return null;
+  const branch = await branchOf(run, root);
+  if (branch !== null) {
+    try {
+      const upstream = (await runChecked(run, ["config", "--get", `branch.${branch}.remote`], root)).trim();
+      // Upstream remotes are checked against the list rather than trusted: the configured one may have been removed.
+      if (remotes.includes(upstream)) return upstream;
+    } catch {
+      // no upstream on this branch
+    }
+  }
+  if (remotes.includes("origin")) return "origin";
+  return remotes.length === 1 ? (remotes[0] ?? null) : null;
+}
+
+/** The remote `gitTagRemote` would delete from; null when there is none to choose. */
+export async function gitTagRemote(run: GitRun, cwd: string): Promise<string | null> {
+  const rootInfo = await gitRoot(run, cwd);
+  if ("error" in rootInfo) return null;
+  return tagRemoteOf(run, rootInfo.root);
+}
+
+/** The tag list as the panel reads it: with the remote a deletion deletes from as well. */
+export async function gitTagList(run: GitRun, cwd: string): Promise<TagsResult> {
+  const tags = await gitTags(run, cwd);
+  if (!tags.ok) return tags;
+  return { ...tags, remote: await gitTagRemote(run, cwd) };
 }
 
 export async function gitFetch(run: GitRun, cwd: string): Promise<ActionResult> {
@@ -2054,7 +2281,7 @@ export async function gitMerge(
   noFf: boolean,
 ): Promise<MergeActionResult> {
   const failed = (error: string): MergeActionResult => ({ ok: false, error, message: null, conflicts: false });
-  if (!isValidRefName(ref)) return failed("无效的分支名");
+  if (!(await knownRef(run, cwd, ref))) return failed("无效的分支名");
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
   const args = ["merge", ...(noFf ? ["--no-ff"] : []), ref];
@@ -2063,7 +2290,7 @@ export async function gitMerge(
 
 export async function gitRebase(run: GitRun, cwd: string, ref: string): Promise<MergeActionResult> {
   const failed = (error: string): MergeActionResult => ({ ok: false, error, message: null, conflicts: false });
-  if (!isValidRefName(ref)) return failed("无效的分支名");
+  if (!(await knownRef(run, cwd, ref))) return failed("无效的分支名");
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
   return runSequencer(
@@ -2252,12 +2479,15 @@ export async function gitBranchRename(
   newName: string,
 ): Promise<ActionResult> {
   const failed = (error: string): ActionResult => ({ ok: false, error, message: null });
-  if (!isValidRefName(name) || !isValidRefName(newName)) return failed("无效的分支名");
+  // The new name is typed, so it keeps to the accepted character set; the old one only has to be a branch.
+  if (!isValidRefName(newName)) return failed("无效的分支名");
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
   try {
-    await runChecked(run, ["branch", "-m", name, newName], rootInfo.root, 15_000);
-    return { ok: true, error: null, message: `已重命名 ${name} → ${newName}` };
+    const branch = await localBranchNamed(run, rootInfo.root, name);
+    if (branch === null) return failed(`分支 ${name.slice(0, 80)} 不存在`);
+    await runChecked(run, ["branch", "-m", "--", branch, newName], rootInfo.root, 15_000);
+    return { ok: true, error: null, message: `已重命名 ${branch} → ${newName}` };
   } catch (err) {
     return failed(err instanceof Error ? err.message : String(err));
   }

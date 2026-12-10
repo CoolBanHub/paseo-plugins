@@ -34,7 +34,7 @@ import {
   gitTagCreate,
   gitTagDelete,
   gitTagDeleteMany,
-  gitTags,
+  gitTagList,
   gitUnstage,
   gitWorktreeAdd,
   gitWorktreePrune,
@@ -118,12 +118,14 @@ export default function contribute(server: PluginServerContext) {
   server.handle(gitBranchDeleteRpc, ({ repoPath, name, force }) =>
     gitBranchDelete(run, repoPath, name, force),
   );
-  server.handle(gitTagsRpc, ({ repoPath }) => gitTags(run, repoPath));
+  server.handle(gitTagsRpc, ({ repoPath }) => gitTagList(run, repoPath));
   server.handle(gitTagCreateRpc, ({ repoPath, name, ref, message }) =>
     gitTagCreate(run, repoPath, name, ref, message),
   );
   server.handle(gitTagDeleteRpc, ({ repoPath, name }) => gitTagDelete(run, repoPath, name));
-  server.handle(gitTagDeleteManyRpc, ({ repoPath, names }) => gitTagDeleteMany(run, repoPath, names));
+  server.handle(gitTagDeleteManyRpc, ({ repoPath, names, remote }) =>
+    gitTagDeleteMany(run, repoPath, names, { remote }),
+  );
   server.handle(gitWorktreesRpc, ({ repoPath }) => gitWorktrees(run, repoPath));
   server.handle(gitWorktreeAddRpc, ({ repoPath, path, newBranch, ref }) =>
     gitWorktreeAdd(run, repoPath, path, newBranch, ref),

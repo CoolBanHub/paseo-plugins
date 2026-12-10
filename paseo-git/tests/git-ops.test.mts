@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { test } from "node:test";
@@ -9,18 +9,22 @@ import {
   fullStderr,
   gitBranchCreate,
   gitBranchDelete,
+  gitBranchRename,
   gitBranches,
   gitCommit,
   gitLog,
+  gitMerge,
   gitPaths,
   gitPull,
   gitPush,
+  gitRebase,
   gitSequenceState,
   gitStatus,
   gitCheckout,
   gitTagCreate,
   gitTagDelete,
   gitTagDeleteMany,
+  gitTagList,
   gitTags,
   gitWorktreeAdd,
   gitWorktreePrune,
@@ -39,6 +43,15 @@ import {
   verdictLines,
 } from "../server/git-ops.ts";
 import type { GitRun } from "../server/git-ops.ts";
+import {
+  gitBranchCreateRpc,
+  gitCheckoutRpc,
+  gitMergeRpc,
+  gitRebaseRpc,
+  gitTagCreateRpc,
+  gitTagDeleteRpc,
+  gitWorktreeAddRpc,
+} from "../shared/contracts.ts";
 import { createBinaryCommit, createTags, git, testRun, withFixtureRepo } from "./fixture.mts";
 
 test("gitStatus 解析分支、领先落后与工作区状态", async () => {
@@ -404,7 +417,7 @@ test("gitTagDeleteMany 一次删除多个标签", async () => {
     await gitTagCreate(testRun, repo.root, "v2.0", repo.hashes.c2, "发布说明");
     await gitTagCreate(testRun, repo.root, "light", "", "");
     const result = await gitTagDeleteMany(testRun, repo.root, ["v1", "v2.0", "light"]);
-    assert.deepEqual(result, { ok: true, error: null, message: "已删除 3 个标签", remaining: [] });
+    assert.deepEqual(result, { ok: true, error: null, message: "已删除 3 个标签", remaining: [], remote: null });
     assert.deepEqual((await gitTags(testRun, repo.root)).tags, [], "附注、轻量标签一并删除");
   });
 });
@@ -413,7 +426,7 @@ test("gitTagDeleteMany 只删一个时沿用单删的说法，也不动同名分
   await withFixtureRepo(async (repo) => {
     await git(repo.root, "branch", "v1");
     const result = await gitTagDeleteMany(testRun, repo.root, ["v1"]);
-    assert.deepEqual(result, { ok: true, error: null, message: "已删除标签 v1", remaining: [] });
+    assert.deepEqual(result, { ok: true, error: null, message: "已删除标签 v1", remaining: [], remote: null });
     assert.deepEqual((await gitTags(testRun, repo.root)).tags, []);
     const branches = await gitBranches(testRun, repo.root);
     assert.ok(branches.ok && branches.locals.some((branch) => branch.shortName === "v1"), "同名分支还在");
@@ -459,23 +472,36 @@ test("gitTagDeleteMany 遇到已不存在的标签：其余照删，并点名没
 test("gitTagDeleteMany 一个都没删掉时失败，仓库原样", async () => {
   await withFixtureRepo(async (repo) => {
     const result = await gitTagDeleteMany(testRun, repo.root, ["nope", "zzz"]);
-    assert.equal(result.ok, false);
-    assert.match(result.error ?? "", /tag 'nope' not found/);
-    assert.deepEqual(result.remaining, []);
+    assert.deepEqual(result, { ok: false, error: "标签不存在：nope、zzz", message: null, remaining: [], remote: null });
     assert.equal((await gitTags(testRun, repo.root)).tags.length, 1, "v1 还在");
   });
 });
 
-test("gitTagDeleteMany 非法标签名整批拒绝，合法的也不动", async () => {
+test("gitTagDeleteMany 以仓库里的标签为准：中文名、横线开头的都照删，别的名字不交给 git", async () => {
   await withFixtureRepo(async (repo) => {
-    // 与新建、检出一样，标签名只接受字母、数字和 ._/@+-
+    // 新建时只接受字母、数字和 ._/@+-，但别处打出来的标签什么名字都可能有
     await git(repo.root, "tag", "中文版");
-    for (const names of [["v1", "-bad"], ["v1", "中文版"]]) {
-      const result = await gitTagDeleteMany(testRun, repo.root, names);
-      assert.equal(result.ok, false, names.join(","));
-      assert.match(result.error ?? "", new RegExp(`无效的标签名：${names[1]}`));
-    }
-    assert.equal((await gitTags(testRun, repo.root)).tags.length, 2, "两个标签都没被删");
+    await git(repo.root, "update-ref", "refs/tags/-x", repo.hashes.c1);
+    const seen: string[][] = [];
+    const recording: GitRun = async (args, cwd, timeoutMs) => {
+      seen.push([...args]);
+      return testRun(args, cwd, timeoutMs);
+    };
+    const result = await gitTagDeleteMany(recording, repo.root, ["中文版", "-x", "v1"]);
+    assert.equal(result.ok, true, result.error ?? "");
+    assert.deepEqual({ message: result.message, remaining: result.remaining }, { message: "已删除 3 个标签", remaining: [] });
+    assert.deepEqual((await gitTags(testRun, repo.root)).tags, []);
+    // 名字排在 -- 之后：横线开头的名字不会被 git 当成选项
+    const deletion = seen.find((args) => args[3] === "-d");
+    assert.deepEqual(deletion?.slice(2, 5), ["tag", "-d", "--"]);
+
+    // 不是标签的名字到不了 git：既不会被当成选项，也钻不进别的命名空间
+    seen.length = 0;
+    const escaped = await gitTagDeleteMany(recording, repo.root, ["../heads/side", "-bad"]);
+    assert.deepEqual(escaped, { ok: false, error: "标签不存在：../heads/side、-bad", message: null, remaining: [], remote: null });
+    assert.ok(!seen.some((args) => args.includes("-d")), "这两个名字没有交给 git");
+    const branches = await gitBranches(testRun, repo.root);
+    assert.ok(branches.ok && branches.locals.some((branch) => branch.shortName === "side"), "side 分支没被当成标签删掉");
 
     const empty = await gitTagDeleteMany(testRun, repo.root, []);
     assert.equal(empty.ok, false);
@@ -498,9 +524,9 @@ test("gitTagDeleteMany 标签很多时分批删除，一批出错不影响后面
     // 405 个标签：两整批（每条命令最多 200 个）再加 5 个
     const names = Array.from({ length: 405 }, (_, index) => `build-${index}`);
     const batches: number[] = [];
-    // runChecked 在参数前加了 -c core.quotepath=false
+    // runChecked 在参数前加了 -c core.quotepath=false，名字排在 -- 之后
     const counting: GitRun = async (args, cwd, timeoutMs) => {
-      if (args[2] === "tag" && args[3] === "-d") batches.push(args.length - 4);
+      if (args[2] === "tag" && args[3] === "-d") batches.push(args.length - 5);
       return testRun(args, cwd, timeoutMs);
     };
 
@@ -511,21 +537,293 @@ test("gitTagDeleteMany 标签很多时分批删除，一批出错不影响后面
     assert.deepEqual(batches, [200, 200, 6], "每条命令不超过 200 个");
     assert.deepEqual((await gitTags(testRun, repo.root)).tags, []);
 
-    // gone 排在第一批里：第一批报错之后，后面两批照常执行
+    // 第一批里有一个标签被残留的锁文件挡住：git 放弃这一整批，后面两批照常执行
     batches.length = 0;
     await createTags(repo.root, names, repo.hashes.c6);
-    const partial = await gitTagDeleteMany(counting, repo.root, ["gone", ...names]);
-    assert.deepEqual(
-      { ok: partial.ok, remaining: partial.remaining, message: partial.message, batches: [...batches] },
-      {
-        ok: true,
-        remaining: ["gone"],
-        message: `已删除 ${names.length} 个标签，1 个未删除：gone`,
-        batches: [200, 200, 6],
-      },
-    );
-    assert.deepEqual((await gitTags(testRun, repo.root)).tags, []);
+    const lock = join(repo.root, ".git", "refs", "tags", "build-0.lock");
+    await writeFile(lock, "");
+    try {
+      const partial = await gitTagDeleteMany(counting, repo.root, names);
+      assert.deepEqual(
+        { ok: partial.ok, remaining: partial.remaining, message: partial.message, batches: [...batches] },
+        {
+          ok: true,
+          remaining: names.slice(0, 200),
+          message: `已删除 ${names.length - 200} 个标签，200 个未删除：${names.slice(0, 10).join("、")} 等 200 个`,
+          batches: [200, 200, 5],
+        },
+      );
+      assert.deepEqual(
+        (await gitTags(testRun, repo.root)).tags.map((tag) => tag.name).sort(),
+        names.slice(0, 200).map((name) => `refs/tags/${name}`).sort(),
+        "没删掉的正是第一批",
+      );
+    } finally {
+      await rm(lock);
+    }
   });
+});
+
+/**
+ * A repository with a real remote, the way a clone looks: `clone` tracks
+ * `origin/main`, and what it pushes lands in the bare `origin`.
+ */
+async function cloneOfBareOrigin(base: string): Promise<{ origin: string; clone: string }> {
+  const seed = join(base, "seed");
+  await initRepo(seed);
+  await writeFile(join(seed, "a.txt"), "one\n", "utf8");
+  await commitAll(seed, "c1");
+  const origin = join(base, "origin");
+  await git(base, "clone", "-q", "--bare", seed, origin);
+  const clone = join(base, "clone");
+  await git(base, "clone", "-q", origin, clone);
+  return { origin, clone };
+}
+
+/** Tag names a repository has — or a remote, when given its name for `ls-remote` — sorted. */
+async function tagNames(dir: string, remote?: string): Promise<string[]> {
+  const refs = remote
+    ? (await git(dir, "ls-remote", "--refs", "--tags", remote)).split("\n").filter(Boolean).map((line) => line.split("\t")[1] ?? "")
+    : (await gitTags(testRun, dir)).tags.map((tag) => tag.name);
+  return refs.map((ref) => ref.slice("refs/tags/".length)).sort();
+}
+
+test("gitTagDeleteMany 只删本地时 fetch 会把远端上的标签取回来；连远端一起删，fetch 之后也不会回来", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-tag-remote-"));
+  try {
+    const { clone } = await cloneOfBareOrigin(base);
+    await git(clone, "tag", "v1");
+    await git(clone, "tag", "-a", "v2.0", "-m", "发布");
+    await git(clone, "push", "-q", "origin", "--tags");
+
+    // 面板原先只删本地：远端上还在的标签，下一次 fetch 就回来了
+    const local = await gitTagDeleteMany(testRun, clone, ["v1", "v2.0"]);
+    assert.deepEqual(local, { ok: true, error: null, message: "已删除 2 个标签", remaining: [], remote: null });
+    assert.deepEqual(await tagNames(clone), []);
+    await git(clone, "fetch", "-q", "origin", "--prune");
+    assert.deepEqual(await tagNames(clone), ["v1", "v2.0"], "远端没删，fetch 把标签取了回来");
+
+    const both = await gitTagDeleteMany(testRun, clone, ["v1", "v2.0"], { remote: true });
+    assert.deepEqual(both, {
+      ok: true,
+      error: null,
+      message: "已删除 2 个标签，并删除了 origin 上的 2 个",
+      remaining: [],
+      remote: { name: "origin", found: 2, deleted: 2, remaining: [], error: null },
+    });
+    await git(clone, "fetch", "-q", "origin", "--prune");
+    assert.deepEqual(await tagNames(clone), [], "fetch 之后没有回来");
+    assert.deepEqual(await tagNames(clone, "origin"), [], "远端上也没有了");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitTagDeleteMany 连远端一起删：单个的说法、远端上没有的、只在远端的、中文名和横线开头的", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-tag-remote-cases-"));
+  try {
+    const { clone } = await cloneOfBareOrigin(base);
+    await git(clone, "tag", "v1");
+    await git(clone, "push", "-q", "origin", "v1");
+    const single = await gitTagDeleteMany(testRun, clone, ["v1"], { remote: true });
+    assert.equal(single.message, "已删除标签 v1，并删除了 origin 上的同名标签");
+    assert.deepEqual(single.remote, { name: "origin", found: 1, deleted: 1, remaining: [], error: null });
+
+    // 只在本地打的标签：远端上没有，如实说明
+    await git(clone, "tag", "local-only");
+    const localOnly = await gitTagDeleteMany(testRun, clone, ["local-only"], { remote: true });
+    assert.equal(localOnly.message, "已删除标签 local-only，origin 上没有这个标签");
+    assert.deepEqual(localOnly.remote, { name: "origin", found: 0, deleted: 0, remaining: [], error: null });
+
+    // 本地已经删掉、远端上还在的：只删远端
+    await git(clone, "tag", "stale-1");
+    await git(clone, "tag", "stale-2");
+    await git(clone, "push", "-q", "origin", "--tags");
+    await git(clone, "tag", "-d", "stale-1", "stale-2");
+    const remoteOnly = await gitTagDeleteMany(testRun, clone, ["stale-1", "stale-2"], { remote: true });
+    assert.deepEqual(
+      { ok: remoteOnly.ok, remaining: remoteOnly.remaining, remote: remoteOnly.remote },
+      { ok: true, remaining: ["stale-1", "stale-2"], remote: { name: "origin", found: 2, deleted: 2, remaining: [], error: null } },
+    );
+    assert.equal(remoteOnly.message, "已删除 origin 上的 2 个标签（本地没有这些标签）");
+    await git(clone, "fetch", "-q", "origin", "--prune");
+    assert.deepEqual(await tagNames(clone), [], "之后 fetch 也不会把它们取回来");
+
+    // 新建时只接受字母、数字和 ._/@+-，但远端上什么名字都可能有
+    await git(clone, "update-ref", "refs/tags/中文版", (await git(clone, "rev-parse", "HEAD")).trim());
+    await git(clone, "push", "-q", "origin", "refs/tags/中文版");
+    const chinese = await gitTagDeleteMany(testRun, clone, ["中文版"], { remote: true });
+    assert.deepEqual(
+      { ok: chinese.ok, message: chinese.message },
+      { ok: true, message: "已删除标签 中文版，并删除了 origin 上的同名标签" },
+    );
+    assert.deepEqual(await tagNames(clone, "origin"), []);
+
+    // 横线开头的名字在远端上也不能被当成选项：推过去的是引用规格
+    const head = (await git(clone, "rev-parse", "HEAD")).trim();
+    await git(clone, "update-ref", "refs/tags/-x", head);
+    await git(clone, "push", "-q", "origin", "refs/tags/-x");
+    const dashed = await gitTagDeleteMany(testRun, clone, ["-x"], { remote: true });
+    assert.deepEqual(dashed.remote, { name: "origin", found: 1, deleted: 1, remaining: [], error: null });
+    assert.deepEqual(await tagNames(clone, "origin"), []);
+
+    // 本地和远端都没有的
+    const nowhere = await gitTagDeleteMany(testRun, clone, ["nope", "zzz"], { remote: true });
+    assert.deepEqual(nowhere, { ok: false, error: "标签不存在：nope、zzz；origin 上没有这些标签", message: null, remaining: [], remote: null });
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitTagDeleteMany 远端拒绝删除时点名留下的标签和原因，fetch 之后它们会回来", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-tag-remote-refused-"));
+  try {
+    const { origin, clone } = await cloneOfBareOrigin(base);
+    for (const name of ["keep-1", "keep-2", "drop"]) await git(clone, "tag", name);
+    await git(clone, "push", "-q", "origin", "--tags");
+
+    // 远端的 update 钩子逐个拒绝：keep-* 是受保护的标签，drop 照删
+    const update = join(origin, "hooks", "update");
+    await writeFile(update, '#!/bin/sh\ncase "$1" in refs/tags/keep-*) echo "protected tag: $1" >&2; exit 1;; esac\nexit 0\n');
+    await chmod(update, 0o755);
+    const partial = await gitTagDeleteMany(testRun, clone, ["keep-1", "keep-2", "drop"], { remote: true });
+    assert.deepEqual(
+      { ok: partial.ok, remaining: partial.remaining, remote: partial.remote },
+      { ok: true, remaining: [], remote: { name: "origin", found: 3, deleted: 1, remaining: ["keep-1", "keep-2"], error: "hook declined" } },
+    );
+    assert.equal(partial.message, "已删除 3 个标签，origin 上还有 2 个没删掉：keep-1、keep-2（hook declined），下次获取远端更新时会被取回来");
+    assert.deepEqual(await tagNames(clone), []);
+    await git(clone, "fetch", "-q", "origin", "--prune");
+    assert.deepEqual(await tagNames(clone), ["keep-1", "keep-2"], "远端留下的标签被 fetch 取回来了");
+
+    // 远端的 pre-receive 钩子拒绝整次推送：一个都删不掉
+    await rm(update);
+    const preReceive = join(origin, "hooks", "pre-receive");
+    await writeFile(
+      preReceive,
+      '#!/bin/sh\nwhile read old new ref; do\n  if [ "$new" = "0000000000000000000000000000000000000000" ]; then echo "no deletions" >&2; exit 1; fi\ndone\nexit 0\n',
+    );
+    await chmod(preReceive, 0o755);
+    const refused = await gitTagDeleteMany(testRun, clone, ["keep-1", "keep-2"], { remote: true });
+    assert.deepEqual(refused.remote, { name: "origin", found: 2, deleted: 0, remaining: ["keep-1", "keep-2"], error: "pre-receive hook declined" });
+    assert.equal(
+      refused.message,
+      "已删除 2 个标签，origin 上还有 2 个没删掉：keep-1、keep-2（pre-receive hook declined），下次获取远端更新时会被取回来",
+    );
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitTagDeleteMany 远端访问不了时本地照删，提示远端上的没有删", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-tag-remote-unreachable-"));
+  try {
+    const { clone } = await cloneOfBareOrigin(base);
+    await git(clone, "tag", "v1");
+    await git(clone, "push", "-q", "origin", "v1");
+    await git(clone, "remote", "set-url", "origin", join(base, "nowhere.git"));
+    const result = await gitTagDeleteMany(testRun, clone, ["v1"], { remote: true });
+    assert.equal(result.ok, true, result.error ?? "");
+    assert.deepEqual(result.remaining, []);
+    assert.match(result.remote?.error ?? "", /does not appear to be a git repository/);
+    assert.equal((result.remote?.error ?? "").includes("\n"), false, "只带 git 的第一句");
+    assert.equal(
+      result.message,
+      `已删除标签 v1，无法访问 origin（${result.remote?.error}），远端上的标签没有删除，下次获取远端更新时会被取回来`,
+    );
+    assert.deepEqual(await tagNames(clone), [], "本地照删");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitTagList 带上删除时要清理的远端：上游所在的优先，其次 origin，再次唯一的那个", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-tag-remote-pick-"));
+  try {
+    const { origin, clone } = await cloneOfBareOrigin(base);
+    assert.equal((await gitTagList(testRun, clone)).remote, "origin", "克隆的仓库：上游 origin/main 所在的远端");
+
+    // 多了一个远端：上游还在 origin 上，仍是 origin
+    await git(clone, "remote", "add", "team", origin);
+    assert.equal((await gitTagList(testRun, clone)).remote, "origin");
+
+    // 上游改到 team 上：跟着上游走，删除时的结果也报这个远端
+    await git(clone, "push", "-q", "team", "main");
+    await git(clone, "branch", "--set-upstream-to=team/main", "main");
+    assert.equal((await gitTagList(testRun, clone)).remote, "team");
+    await git(clone, "tag", "v1");
+    const onTeam = await gitTagDeleteMany(testRun, clone, ["v1"], { remote: true });
+    assert.deepEqual(onTeam.remote, { name: "team", found: 0, deleted: 0, remaining: [], error: null });
+    assert.equal(onTeam.message, "已删除标签 v1，team 上没有这个标签");
+
+    // 没有 origin 也没有上游：唯一的远端就是它；有好几个又分不出主次时不猜
+    await git(clone, "branch", "--unset-upstream");
+    await git(clone, "remote", "remove", "origin");
+    assert.equal((await gitTagList(testRun, clone)).remote, "team");
+    await git(clone, "remote", "add", "mirror", origin);
+    assert.equal((await gitTagList(testRun, clone)).remote, null, "两个远端、没有上游，无法确定删哪一个");
+    await git(clone, "tag", "v1");
+    const undecided = await gitTagDeleteMany(testRun, clone, ["v1"], { remote: true });
+    assert.deepEqual(undecided, { ok: true, error: null, message: "已删除标签 v1", remaining: [], remote: null });
+
+    // 没有远端的仓库
+    const alone = join(base, "alone");
+    await initRepo(alone);
+    await writeFile(join(alone, "a.txt"), "one\n", "utf8");
+    await commitAll(alone, "c1");
+    await git(alone, "tag", "v1");
+    assert.equal((await gitTagList(testRun, alone)).remote, null);
+    assert.deepEqual(await gitTagDeleteMany(testRun, alone, ["v1"], { remote: true }), {
+      ok: true,
+      error: null,
+      message: "已删除标签 v1",
+      remaining: [],
+      remote: null,
+    });
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("gitTagDeleteMany 远端也分批删，而且先清远端再删本地", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-tag-remote-batches-"));
+  try {
+    const { clone } = await cloneOfBareOrigin(base);
+    // 405 个标签：两整批（每条命令最多 200 个）再加 5 个
+    const names = Array.from({ length: 405 }, (_, index) => `ci-${index}`);
+    await createTags(clone, names, (await git(clone, "rev-parse", "HEAD")).trim());
+    await git(clone, "push", "-q", "origin", "--tags");
+
+    const pushes: number[] = [];
+    const deletes: number[] = [];
+    const order: string[] = [];
+    const wellFormed: boolean[] = [];
+    const recording: GitRun = async (args, cwd, timeoutMs) => {
+      // runChecked 在参数前加了 -c core.quotepath=false
+      if (args[2] === "push") {
+        pushes.push(args.length - 4);
+        wellFormed.push(args.slice(4).every((arg) => arg.startsWith(":refs/tags/")));
+        order.push("push");
+      }
+      if (args[2] === "tag" && args[3] === "-d") {
+        deletes.push(args.length - 5);
+        order.push("tag");
+      }
+      return testRun(args, cwd, timeoutMs);
+    };
+    const result = await gitTagDeleteMany(recording, clone, names, { remote: true });
+    assert.equal(result.ok, true, result.error ?? "");
+    assert.deepEqual(pushes, [200, 200, 5], "每条 push 最多删 200 个");
+    assert.deepEqual(deletes, [200, 200, 5], "每条 tag -d 最多删 200 个");
+    assert.ok(wellFormed.every(Boolean), "推送的是 :refs/tags/名字 这样的引用规格");
+    assert.deepEqual([...new Set(order)], ["push", "tag"], "远端先清干净，本地再删：中途的 fetch 没有东西可取回");
+    assert.deepEqual(result.remote, { name: "origin", found: 405, deleted: 405, remaining: [], error: null });
+    assert.equal(result.message, "已删除 405 个标签，并删除了 origin 上的 405 个");
+    assert.deepEqual(await tagNames(clone), []);
+    assert.deepEqual(await tagNames(clone, "origin"), []);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
 });
 
 test("gitCheckout 标签进入分离头指针并给出友好提示", async () => {
@@ -549,6 +847,45 @@ test("gitCheckout 标签进入分离头指针并给出友好提示", async () =>
 // ---------------------------------------------------------------------------
 // branch create / delete
 // ---------------------------------------------------------------------------
+
+test("gitCheckout 切到与标签同名的分支上，而不是停在分离头指针", async () => {
+  await withFixtureRepo(async (repo) => {
+    // 清掉 fixture 制造的未提交改动，避免检出被拒；标签 v1 已有，再建一个同名分支
+    await git(repo.root, "checkout", "-q", repo.hashes.c6);
+    await git(repo.root, "reset", "--hard", "-q");
+    await git(repo.root, "clean", "-fdq");
+    await git(repo.root, "branch", "v1", repo.hashes.c5);
+    const calls: (readonly string[])[] = [];
+    const recording: GitRun = async (args, cwd, timeoutMs) => {
+      calls.push(args);
+      return testRun(args, cwd, timeoutMs);
+    };
+    // 直接把 heads/v1 或完整引用交给 git，会停在分离头指针
+    await git(repo.root, "checkout", "-q", "heads/v1");
+    assert.equal((await gitStatus(testRun, repo.root)).detached, true);
+
+    // 面板列出的短名、分支自己的名字、完整引用，都切到分支上
+    for (const [spelling, given] of [
+      ["heads/v1", "v1"],
+      ["v1", "v1"],
+      ["refs/heads/v1", "v1"],
+    ] as const) {
+      await gitCheckout(testRun, repo.root, "main");
+      assert.deepEqual(await gitCheckout(recording, repo.root, spelling), { ok: true, error: null, message: `已切换到 ${spelling}` });
+      assert.equal((await gitStatus(testRun, repo.root)).detached, false, spelling);
+      assert.equal((await gitBranches(testRun, repo.root)).locals.find((branch) => branch.name === "refs/heads/v1")?.isCurrent, true, spelling);
+      assert.deepEqual(calls.filter((args) => args.includes("checkout")), [["-c", "core.quotepath=false", "checkout", given]], spelling);
+      calls.length = 0;
+    }
+
+    // 同名的标签照旧进分离头指针；普通分支的拼法不变
+    await gitCheckout(testRun, repo.root, "main");
+    assert.deepEqual(await gitCheckout(testRun, repo.root, "tags/v1"), { ok: true, error: null, message: "已检出 tags/v1（分离头指针）" });
+    assert.equal((await gitStatus(testRun, repo.root)).detached, true);
+    assert.deepEqual(await gitCheckout(recording, repo.root, "side"), { ok: true, error: null, message: "已切换到 side" });
+    assert.ok(calls.some((args) => args.includes("checkout") && args.includes("side")));
+  });
+});
 
 test("gitBranchCreate 建分支并可选检出", async () => {
   await withFixtureRepo(async (repo) => {
@@ -600,6 +937,230 @@ test("gitBranchDelete 安全删除与强制删除", async () => {
     const merged = await gitBranchDelete(testRun, repo.root, "feature", false);
     assert.equal(merged.ok, true, "已合并的 feature 可安全删除");
   });
+});
+
+test("gitBranchDelete / gitBranchRename 认得与标签同名的分支和含中文的分支", async () => {
+  await withFixtureRepo(async (repo) => {
+    // 标签 v1 已有；再建一个同名的分支，git 把分支的短名消歧成 heads/v1
+    await git(repo.root, "branch", "v1");
+    assert.equal((await gitBranches(testRun, repo.root)).locals.find((branch) => branch.name === "refs/heads/v1")?.shortName, "heads/v1");
+    const renamed = await gitBranchRename(testRun, repo.root, "heads/v1", "v1-branch");
+    assert.deepEqual(renamed, { ok: true, error: null, message: "已重命名 v1 → v1-branch" });
+    await git(repo.root, "branch", "-D", "v1-branch");
+
+    // 面板传 git 的短名（heads/v1）或分支自己的名字（v1）都行；同名的标签不受影响
+    for (const spelling of ["heads/v1", "v1"]) {
+      await git(repo.root, "branch", "v1");
+      assert.deepEqual(await gitBranchDelete(testRun, repo.root, spelling, true), { ok: true, error: null, message: "已删除分支 v1" });
+      assert.equal((await gitTags(testRun, repo.root)).tags.length, 1, "标签 v1 还在");
+    }
+
+    // 新建时只接受字母、数字和 ._/@+-，但别处建出来的分支什么名字都可能有
+    await git(repo.root, "update-ref", "refs/heads/功能/开发", repo.hashes.c1);
+    assert.deepEqual(await gitBranchRename(testRun, repo.root, "功能/开发", "dev"), {
+      ok: true,
+      error: null,
+      message: "已重命名 功能/开发 → dev",
+    });
+    // 新名字是用户输入的，仍按那条规则校验
+    assert.deepEqual(await gitBranchRename(testRun, repo.root, "dev", "新版"), { ok: false, error: "无效的分支名", message: null });
+    await git(repo.root, "update-ref", "refs/heads/-x", repo.hashes.c1);
+    for (const name of ["dev", "-x"]) {
+      assert.deepEqual(await gitBranchDelete(testRun, repo.root, name, true), { ok: true, error: null, message: `已删除分支 ${name}` }, name);
+    }
+
+    // 不是本地分支的名字：点名说不存在；HEAD 这样的拼法不会被当成某个分支
+    assert.deepEqual(await gitBranchDelete(testRun, repo.root, "nope", false), { ok: false, error: "分支 nope 不存在", message: null });
+    assert.deepEqual(await gitBranchRename(testRun, repo.root, "nope", "x"), { ok: false, error: "分支 nope 不存在", message: null });
+    assert.deepEqual(await gitBranchDelete(testRun, repo.root, "HEAD", true), { ok: false, error: "分支 HEAD 不存在", message: null });
+    assert.ok((await gitBranches(testRun, repo.root)).locals.some((branch) => branch.shortName === "main"), "main 还在");
+  });
+});
+
+test("别处建的引用按 git 列出的名字用：中文名的能筛选历史、检出、合并、变基，也能当起点", async () => {
+  await withFixtureRepo(async (repo) => {
+    // 清掉 fixture 制造的未提交改动，避免检出被拒
+    await git(repo.root, "checkout", "-q", repo.hashes.c6);
+    await git(repo.root, "reset", "--hard", "-q");
+    await git(repo.root, "clean", "-fdq");
+    await git(repo.root, "update-ref", "refs/heads/功能/开发", repo.hashes.c5);
+    await git(repo.root, "update-ref", "refs/remotes/origin/远端分支", repo.hashes.c2);
+    await git(repo.root, "tag", "中文版", repo.hashes.c1);
+    await git(repo.root, "update-ref", "refs/tags/-x", repo.hashes.c1);
+    const tag = (await gitTags(testRun, repo.root)).tags.find((entry) => entry.name === "refs/tags/中文版");
+    const branch = (await gitBranches(testRun, repo.root)).locals.find((entry) => entry.name === "refs/heads/功能/开发");
+    assert.equal(tag?.shortName, "中文版");
+    assert.equal(branch?.shortName, "功能/开发");
+    const parent = await mkdtemp(join(tmpdir(), "paseo-git-cn-"));
+    const calls: (readonly string[])[] = [];
+    const recording: GitRun = async (args, cwd, timeoutMs) => {
+      calls.push(args);
+      return testRun(args, cwd, timeoutMs);
+    };
+
+    try {
+      // 筛选历史：面板传完整引用，结果与按哈希筛的一样
+      for (const [ref, hash] of [
+        ["refs/tags/中文版", repo.hashes.c1],
+        ["refs/heads/功能/开发", repo.hashes.c5],
+      ] as const) {
+        const scoped = await gitLog(recording, repo.root, ref, 10, 0);
+        assert.equal(scoped.ok, true, `${ref}: ${scoped.error ?? ""}`);
+        assert.deepEqual(scoped.commits, (await gitLog(testRun, repo.root, hash, 10, 0)).commits);
+      }
+
+      // 检出：标签和远端分支进分离头指针，本地分支切过去
+      assert.deepEqual(await gitCheckout(recording, repo.root, tag.shortName), {
+        ok: true,
+        error: null,
+        message: `已检出 ${tag.shortName}（分离头指针）`,
+      });
+      assert.equal((await gitStatus(testRun, repo.root)).detached, true);
+      assert.deepEqual(await gitCheckout(recording, repo.root, branch.shortName), {
+        ok: true,
+        error: null,
+        message: `已切换到 ${branch.shortName}`,
+      });
+      assert.equal((await gitStatus(testRun, repo.root)).currentBranch, "功能/开发");
+      assert.deepEqual(await gitCheckout(recording, repo.root, "origin/远端分支"), {
+        ok: true,
+        error: null,
+        message: "已检出 origin/远端分支（分离头指针）",
+      });
+      assert.equal((await gitStatus(testRun, repo.root)).detached, true);
+
+      // 合并：main 收下 功能/开发
+      await gitCheckout(testRun, repo.root, "main");
+      assert.deepEqual(await gitMerge(recording, repo.root, branch.shortName, false), {
+        ok: true,
+        error: null,
+        message: `已合并 ${branch.shortName}`,
+        conflicts: false,
+      });
+      assert.equal((await git(repo.root, "rev-parse", "HEAD^2")).trim(), repo.hashes.c5, "合并提交的第二个父提交就是它");
+
+      // 变基：topic 上的一个提交挪到 功能/开发 上
+      await git(repo.root, "checkout", "-q", "-b", "topic", repo.hashes.c2);
+      await git(repo.root, "commit", "-q", "--allow-empty", "-m", "topic 提交");
+      assert.deepEqual(await gitRebase(recording, repo.root, branch.shortName), {
+        ok: true,
+        error: null,
+        message: `已将当前分支变基到 ${branch.shortName}`,
+        conflicts: false,
+      });
+      assert.equal((await git(repo.root, "rev-parse", "HEAD~1")).trim(), repo.hashes.c5, "topic 的提交挪到了它上面");
+
+      // 当起点：新建分支、打标签、加工作树。面板传完整引用，用户也可能照着面板输入短名
+      for (const [spelling, name] of [
+        [branch.name, "from-full"],
+        [branch.shortName, "from-short"],
+      ] as const) {
+        assert.deepEqual(await gitBranchCreate(recording, repo.root, name, spelling, false), {
+          ok: true,
+          error: null,
+          message: `已创建分支 ${name}`,
+        });
+      }
+      assert.deepEqual(await gitTagCreate(recording, repo.root, "on-branch", branch.name, ""), {
+        ok: true,
+        error: null,
+        message: "已创建标签 on-branch",
+      });
+      assert.equal((await git(repo.root, "rev-parse", "on-branch^{commit}")).trim(), repo.hashes.c5);
+      // 加工作树：短名把分支带过去，与英文名的分支一样
+      const added = await gitWorktreeAdd(recording, repo.root, join(parent, "wt-cn"), "", branch.shortName);
+      assert.equal(added.ok, true, added.error ?? "");
+      const realWt = await realpath(join(parent, "wt-cn"));
+      assert.equal(
+        (await gitWorktrees(testRun, repo.root)).worktrees.find((worktree) => worktree.path === realWt)?.branch,
+        branch.name,
+      );
+      // 每个入口都把它原样交给了 git
+      const ran = (...parts: string[]) => calls.some((args) => parts.every((part) => args.includes(part)));
+      assert.ok(ran("log", tag.name) && ran("log", branch.name));
+      assert.ok(ran("checkout", tag.shortName) && ran("checkout", branch.shortName));
+      assert.ok(ran("merge", branch.shortName) && ran("rebase", branch.shortName));
+      assert.ok(ran("branch", "from-full", branch.name) && ran("branch", "from-short", branch.shortName));
+      assert.ok(ran("tag", "on-branch", branch.name) && ran("worktree", branch.shortName));
+
+      // 没列出来的名字、横线开头的短名、git 认得但不是它列出的那种拼法，照旧不交给 git
+      calls.length = 0;
+      for (const bad of ["功能/没这个", "refs/heads/功能/没这个", "-x", "../heads/side", "--output=/tmp/evil", "remotes/origin/远端分支"]) {
+        assert.deepEqual(await gitCheckout(recording, repo.root, bad), { ok: false, error: `无效的检出目标：${bad}`, message: null }, bad);
+        assert.deepEqual(await gitMerge(recording, repo.root, bad, false), { ok: false, error: "无效的分支名", message: null, conflicts: false }, bad);
+        assert.deepEqual(await gitRebase(recording, repo.root, bad), { ok: false, error: "无效的分支名", message: null, conflicts: false }, bad);
+        assert.deepEqual(await gitLog(recording, repo.root, bad, 10, 0), { ok: false, error: "无效的分支名", commits: [], hasMore: false }, bad);
+        assert.deepEqual(await gitBranchCreate(recording, repo.root, "ok-name", bad, false), { ok: false, error: "无效的起点", message: null }, bad);
+        assert.deepEqual(await gitTagCreate(recording, repo.root, "ok-tag", bad, ""), { ok: false, error: "无效的目标", message: null }, bad);
+        assert.deepEqual(await gitWorktreeAdd(recording, repo.root, join(parent, "never"), "", bad), { ok: false, error: "无效的起点", message: null }, bad);
+        assert.ok(!calls.some((args) => args.includes(bad)), `${bad} 没有到 git 手里`);
+      }
+      // 字符规则认的拼法不必对全表，照旧直接给 git
+      calls.length = 0;
+      assert.deepEqual(await gitCheckout(recording, repo.root, "tags/v1"), { ok: true, error: null, message: "已检出 tags/v1（分离头指针）" });
+      assert.deepEqual(calls, [
+        ["-c", "core.quotepath=false", "rev-parse", "--show-toplevel"],
+        ["-c", "core.quotepath=false", "for-each-ref", "--format=%(refname)%00%(refname:short)", "refs/heads"],
+        ["-c", "core.quotepath=false", "checkout", "tags/v1"],
+        ["-c", "core.quotepath=false", "symbolic-ref", "-q", "HEAD"],
+      ]);
+
+      // 引用表读不出来时按不认识处理，不把名字直接交给 git
+      const blinded: GitRun = async (args, cwd, timeoutMs) => {
+        if (args.includes("for-each-ref")) throw new Error("fatal: 引用表读不了");
+        return testRun(args, cwd, timeoutMs);
+      };
+      assert.deepEqual(await gitCheckout(blinded, repo.root, branch.shortName), { ok: false, error: `无效的检出目标：${branch.shortName}`, message: null });
+      assert.deepEqual(await gitMerge(blinded, repo.root, branch.shortName, false), { ok: false, error: "无效的分支名", message: null, conflicts: false });
+      assert.deepEqual(await gitRebase(blinded, repo.root, branch.shortName), { ok: false, error: "无效的分支名", message: null, conflicts: false });
+      assert.deepEqual(await gitLog(blinded, repo.root, branch.name, 10, 0), { ok: false, error: "无效的分支名", commits: [], hasMore: false });
+      assert.deepEqual(await gitBranchCreate(blinded, repo.root, "ok-name", branch.shortName, false), { ok: false, error: "无效的起点", message: null });
+      assert.deepEqual(await gitTagCreate(blinded, repo.root, "ok-tag", branch.shortName, ""), { ok: false, error: "无效的目标", message: null });
+      assert.deepEqual(await gitWorktreeAdd(blinded, repo.root, join(parent, "blind"), "", branch.shortName), { ok: false, error: "无效的起点", message: null });
+
+      // 新建的名字是用户输入的，仍只收字母数字和 ._/@+-
+      assert.deepEqual(await gitBranchCreate(testRun, repo.root, "新分支", "main", false), { ok: false, error: "无效的分支名", message: null });
+      assert.deepEqual(await gitTagCreate(testRun, repo.root, "新标签", "main", ""), { ok: false, error: "无效的标签名", message: null });
+      assert.deepEqual(await gitWorktreeAdd(testRun, repo.root, join(parent, "never-branch"), "新分支", "main"), { ok: false, error: "无效的分支名", message: null });
+    } finally {
+      await rm(parent, { recursive: true, force: true });
+    }
+  });
+});
+
+test("契约放行列出来的引用名和横线开头的拼法，只拦超长和带 NUL 的", () => {
+  const repoPath = "/tmp/repo";
+  const accepts = (schema: { safeParse(value: unknown): { success: boolean } }, input: unknown) =>
+    schema.safeParse(input).success;
+  for (const ref of ["tags/中文版", "功能/开发", "origin/远端分支", "v1.0", "abc123", "HEAD"]) {
+    assert.equal(accepts(gitCheckoutRpc.input, { repoPath, ref }), true, ref);
+    assert.equal(accepts(gitMergeRpc.input, { repoPath, ref }), true, ref);
+    assert.equal(accepts(gitRebaseRpc.input, { repoPath, ref }), true, ref);
+    assert.equal(accepts(gitBranchCreateRpc.input, { repoPath, name: "topic", startPoint: ref }), true, ref);
+    assert.equal(accepts(gitTagCreateRpc.input, { repoPath, name: "v9", ref }), true, ref);
+    assert.equal(accepts(gitWorktreeAddRpc.input, { repoPath, path: "wt", ref }), true, ref);
+    assert.equal(accepts(gitTagDeleteRpc.input, { repoPath, name: ref }), true, ref);
+  }
+  for (const bad of ["a".repeat(301), "a\0b"]) {
+    assert.equal(accepts(gitCheckoutRpc.input, { repoPath, ref: bad }), false, bad);
+    assert.equal(accepts(gitMergeRpc.input, { repoPath, ref: bad }), false, bad);
+    assert.equal(accepts(gitRebaseRpc.input, { repoPath, ref: bad }), false, bad);
+    assert.equal(accepts(gitBranchCreateRpc.input, { repoPath, name: "topic", startPoint: bad }), false, bad);
+    assert.equal(accepts(gitTagCreateRpc.input, { repoPath, name: "v9", ref: bad }), false, bad);
+    assert.equal(accepts(gitWorktreeAddRpc.input, { repoPath, path: "wt", ref: bad }), false, bad);
+  }
+  // 横线开头的拼法契约不拦：处理函数按「不是列出来的名字」拒绝，上一个用例已覆盖
+  for (const ref of ["-x", "--output=/tmp/evil"]) {
+    assert.equal(accepts(gitCheckoutRpc.input, { repoPath, ref }), true, ref);
+    assert.equal(accepts(gitMergeRpc.input, { repoPath, ref }), true, ref);
+    assert.equal(accepts(gitBranchCreateRpc.input, { repoPath, name: "topic", startPoint: ref }), true, ref);
+  }
+  // 新名字仍走那条字符规则；空的起点照旧表示不传
+  assert.equal(accepts(gitBranchCreateRpc.input, { repoPath, name: "新分支" }), false);
+  assert.equal(accepts(gitTagCreateRpc.input, { repoPath, name: "新标签" }), false);
+  assert.equal(accepts(gitWorktreeAddRpc.input, { repoPath, path: "wt", newBranch: "新分支" }), false);
+  assert.deepEqual(gitBranchCreateRpc.input.parse({ repoPath, name: "topic" }), { repoPath, name: "topic", startPoint: "HEAD", checkout: false });
+  assert.deepEqual(gitWorktreeAddRpc.input.parse({ repoPath, path: "wt" }), { repoPath, path: "wt", newBranch: "", ref: "" });
 });
 
 // ---------------------------------------------------------------------------

@@ -120,6 +120,12 @@ export interface TagEntry {
 
 export interface TagsResult extends RawError {
   tags: TagEntry[];
+  /**
+   * The remote a tag deletion deletes from as well, read with the list the
+   * panel shows (`gitTagList`); null when there is none to choose. The bare
+   * tag list leaves it out.
+   */
+  remote?: string | null;
 }
 
 export interface WorktreeEntry {

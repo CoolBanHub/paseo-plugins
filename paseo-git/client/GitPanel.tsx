@@ -530,21 +530,27 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
   );
 
   /**
-   * Deletes one tag or the whole selection and reports whether it went through:
-   * git's refusals leave those tags in place, so the outcome is not a plain success.
+   * Deletes one tag or the whole selection, on the remote too when asked, and
+   * reports which of them are still in the repository: git's refusals leave
+   * those in place, so the outcome is not a plain success. Null when the
+   * request failed outright.
    */
   const onDeleteTags = useCallback(
-    async (names: string[]): Promise<boolean> => {
+    async (names: string[], remote: boolean): Promise<string[] | null> => {
       const repoPath = repoPathRef.current;
-      if (!repoPath || names.length === 0) return false;
+      if (!repoPath || names.length === 0) return null;
       setBusy("tag-delete");
       try {
-        const result = await tagDeleteManyRpc({ repoPath, names });
+        const result = await tagDeleteManyRpc({ repoPath, names, remote });
         if (result.ok) {
-          // The tags git would not delete are still listed; the message names them.
-          toast.show(result.message ?? "已删除标签", { variant: result.remaining.length > 0 ? "warning" : "success" });
+          // The tags git would not delete are still listed; the message names them. What the
+          // remote kept is a warning too: those come back with the next fetch.
+          const stranded = result.remote !== null && (result.remote.remaining.length > 0 || result.remote.error !== null);
+          toast.show(result.message ?? "已删除标签", {
+            variant: result.remaining.length > 0 || stranded ? "warning" : "success",
+          });
           afterMutation();
-          return true;
+          return result.remaining;
         }
         toast.error(result.error ?? "删除标签失败");
       } catch (err) {
@@ -552,7 +558,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
       } finally {
         setBusy(null);
       }
-      return false;
+      return null;
     },
     [afterMutation, tagDeleteManyRpc, toast],
   );
