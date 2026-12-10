@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
-import { ScrollView, Switch, Text, TextInput, View } from "react-native";
+import { Fragment, useCallback, useEffect, useState } from "react";
+import { Text, View, useWindowDimensions } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
-import { useToast } from "@getpaseo/plugin/client/react-native";
+import { ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import {
   deleteProviderRpc,
   fetchModelsRpc,
@@ -12,20 +12,36 @@ import {
 } from "../shared/contracts";
 import { modelIdPattern } from "../shared/model-id";
 import { PROVIDER_PRESETS, type AuthHeader, type ProviderProtocol } from "../shared/presets";
+import { formatWindow } from "./format";
 import {
+  Button,
   Card,
-  CardTitle,
+  CheckMark,
   ChoicePill,
-  FieldLabel,
-  HoverPressable,
+  ConfirmButton,
+  Divider,
+  EmptyState,
+  Field,
+  Hoverable,
+  IconTile,
+  IconButton,
   MONO_FONT,
-  Pill,
-  PrimaryButton,
+  Notice,
+  PaneHeader,
+  SearchField,
+  Segmented,
+  SettingRow,
+  Switch,
+  Tag,
   TextField,
-  colors,
-  formatWindow,
-  inputStyle,
-} from "./widgets";
+  mono,
+  nums,
+  radius,
+  transition,
+  type,
+  useKit,
+} from "./kit";
+import { LIST_WIDTH, stacksHeader } from "./layout";
 
 /**
  * The right-hand pane of the models screen: provider edit form, the new-provider
@@ -50,6 +66,28 @@ type FormState = {
   env: EnvDraft[];
   aliases: AliasDraft;
 };
+
+const PROTOCOL_OPTIONS: readonly { value: ProviderProtocol; label: string }[] = [
+  { value: "anthropic", label: "Anthropic Messages" },
+  { value: "chat", label: "OpenAI Chat Completions" },
+];
+
+const AUTH_OPTIONS: readonly { value: AuthHeader; label: string }[] = [
+  { value: "bearer", label: "Authorization: Bearer" },
+  { value: "x-api-key", label: "x-api-key" },
+];
+
+/** An icon and a category hue per preset, so the picker's cards tell each other apart at a glance. */
+const PRESET_LOOK: Record<string, { icon: string; hue: "blue" | "purple" | "pink" | "teal" | "gold" }> = {
+  deepseek: { icon: "Waves", hue: "blue" },
+  glm: { icon: "Sparkles", hue: "purple" },
+  kimi: { icon: "Moon", hue: "pink" },
+  qwen: { icon: "Cloud", hue: "teal" },
+  custom: { icon: "Settings2", hue: "gold" },
+};
+
+/** No auto-capitalizing or correcting: these forms hold names, endpoints, ids and keys. */
+const plain = { autoCapitalize: "none", autoCorrect: false } as const;
 
 const presetForm = (presetId: string): FormState => {
   const preset = PROVIDER_PRESETS.find((entry) => entry.id === presetId);
@@ -111,40 +149,72 @@ const normalizeDraft = (form: FormState): FormState => ({
 });
 
 /** Full-size cards for the new-provider flow: one tap seeds the whole form. */
-export function PresetPicker({ onPick }: { onPick(presetId: string): void }) {
+export function PresetPicker({ onPick, onBack }: { onPick(presetId: string): void; onBack?(): void }) {
+  const c = useKit();
   return (
-    <ScrollView contentContainerStyle={{ padding: 16, gap: 12 }}>
-      <CardTitle text="新建 Provider" hint="选一个预设开始——端点、鉴权与常用模型已预填，全部可改" />
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-        {PROVIDER_PRESETS.map((preset) => (
-          <HoverPressable
-            key={preset.id}
-            accessibilityRole="button"
-            accessibilityLabel={`用 ${preset.label} 预设新建`}
-            onPress={() => onPick(preset.id)}
-            style={({ hovered, pressed }) => ({
-              backgroundColor: pressed || hovered ? colors().surface2 : colors().surface1,
-              borderColor: hovered ? colors().accent : colors().border,
-              borderWidth: 1,
-              borderRadius: 12,
-              padding: 14,
-              gap: 6,
-              flexGrow: 1,
-              flexBasis: 260,
-            })}
-          >
-            <Text style={{ color: colors().foreground, fontSize: 15, fontWeight: "700" }}>{preset.label}</Text>
-            <Text style={{ color: colors().foregroundMuted, fontSize: 12 }}>{preset.description}</Text>
-            {preset.baseUrl ? (
-              <Text numberOfLines={1} style={{ color: colors().foregroundMuted, fontSize: 11, fontFamily: MONO_FONT }}>
-                {preset.baseUrl}
-              </Text>
-            ) : null}
-            <Text style={{ color: colors().foregroundMuted, fontSize: 11 }}>{preset.keyHint}</Text>
-          </HoverPressable>
-        ))}
-      </View>
-    </ScrollView>
+    <View style={{ flex: 1 }}>
+      <PaneHeader
+        leading={onBack ? <IconButton icon="ChevronLeft" label="返回列表" onPress={onBack} /> : undefined}
+        title="新建 Provider"
+        subtitle="选一个预设开始：端点、鉴权与常用模型已预填，全部可改"
+      />
+      <ScrollView
+        contentContainerStyle={{ maxWidth: 1120, width: "100%", alignSelf: "center", padding: 16, gap: 12 }}
+      >
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
+          {PROVIDER_PRESETS.map((preset) => {
+            const look = PRESET_LOOK[preset.id] ?? PRESET_LOOK.custom;
+            return (
+              <Hoverable
+                key={preset.id}
+                accessibilityRole="button"
+                accessibilityLabel={`用 ${preset.label} 预设新建`}
+                onPress={() => onPick(preset.id)}
+                style={({ hovered, pressed }) => ({
+                  flexGrow: 1,
+                  flexBasis: 300,
+                  minWidth: 260,
+                  gap: 10,
+                  padding: 16,
+                  borderRadius: radius.card,
+                  borderWidth: 1,
+                  ...transition,
+                  borderColor: hovered || pressed ? c.accent : c.line,
+                  backgroundColor: pressed ? c.press : hovered ? c.selectedWash : c.surface,
+                })}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+                  <IconTile name={look.icon} color={c[look.hue]} />
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <Text numberOfLines={1} style={{ ...type.body, fontWeight: "600", color: c.text }}>
+                      {preset.label}
+                    </Text>
+                    <Text numberOfLines={2} style={{ ...type.small, color: c.muted }}>
+                      {preset.description}
+                    </Text>
+                  </View>
+                </View>
+                {preset.baseUrl ? (
+                  <>
+                    <Divider />
+                    <Text
+                      numberOfLines={1}
+                      ellipsizeMode="middle"
+                      style={{ ...type.label, ...mono, color: c.text }}
+                    >
+                      {preset.baseUrl}
+                    </Text>
+                  </>
+                ) : null}
+                <Text numberOfLines={1} style={{ ...type.small, color: c.muted }}>
+                  {preset.keyHint}
+                </Text>
+              </Hoverable>
+            );
+          })}
+        </View>
+      </ScrollView>
+    </View>
   );
 }
 
@@ -161,6 +231,7 @@ export function ProviderEditor({
   onSaved(providers: ProviderView[]): void;
   onDeleted(providers: ProviderView[]): void;
 }) {
+  const c = useKit();
   const toast = useToast();
   const saveRpc = useRpc(saveProviderRpc);
   const deleteRpc = useRpc(deleteProviderRpc);
@@ -181,6 +252,10 @@ export function ProviderEditor({
   useEffect(() => {
     onDirtyChange(dirty);
   }, [dirty, onDirtyChange]);
+
+  /** This pane's own width, and whether its header has to fold onto two rows. */
+  const paneWidth = useWindowDimensions().width - (wide ? LIST_WIDTH : 0);
+  const stackedHeader = stacksHeader(paneWidth);
 
   const patch = useCallback((changes: Partial<FormState>) => {
     setForm((current) => ({ ...current, ...changes }));
@@ -372,6 +447,7 @@ export function ProviderEditor({
         onToggle={togglePick}
         onConfirm={() => addPicked(selectedModels)}
         onCancel={() => setPicking(null)}
+        stackedHeader={stackedHeader}
       />
     );
   }
@@ -382,6 +458,7 @@ export function ProviderEditor({
         key={editingModel === "new" ? "new" : `edit-${editingModel}`}
         initial={editingModel === "new" ? null : form.models[editingModel] ?? null}
         wide={wide}
+        stackedHeader={stackedHeader}
         connection={{
           baseUrl: form.baseUrl,
           protocol: form.protocol,
@@ -404,114 +481,72 @@ export function ProviderEditor({
 
   return (
     <View style={{ flex: 1 }}>
-      {/* Action bar */}
-      <View style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 8,
-        paddingHorizontal: 16,
-        paddingVertical: 10,
-        borderBottomWidth: 1,
-        borderBottomColor: colors().border,
-        backgroundColor: colors().surface1,
-      }}>
-        {showBack ? (
-          <HoverPressable
-            accessibilityRole="button"
-            accessibilityLabel="返回列表"
-            onPress={onBack}
-            style={({ hovered }) => ({
-              paddingHorizontal: 8,
-              paddingVertical: 4,
-              borderRadius: 6,
-              backgroundColor: hovered ? colors().surface2 : "transparent",
-            })}
-          >
-            <Text style={{ color: colors().foreground, fontSize: 16 }}>‹</Text>
-          </HoverPressable>
-        ) : null}
-        <View style={{ flexShrink: 1, gap: 1 }}>
-          <Text numberOfLines={1} style={{ color: colors().foreground, fontSize: 14, fontWeight: "700" }}>
-            {initial ? `编辑 ${initial.label}` : `新建${preset && preset.id !== "custom" ? ` · ${preset.label}` : " Provider"}`}
-          </Text>
-          <Text numberOfLines={1} style={{ color: colors().foregroundMuted, fontSize: 11, fontFamily: MONO_FONT }}>
-            {initial?.keyHint ? `Key 已保存 ${initial.keyHint}` : "保存后模型立即进入 Claude 的模型选择器"}
-          </Text>
-        </View>
-        {dirty ? <Pill text="未保存" tone="warning" /> : null}
-        <View style={{ flex: 1 }} />
-        {dirty ? (
-          <PrimaryButton label="放弃" subtle onPress={discard} disabled={saving} />
-        ) : null}
-        {initial ? (
-          <PrimaryButton label={deleting ? "删除中…" : "删除"} danger onPress={() => { void remove(); }} disabled={saving || deleting} />
-        ) : null}
-        <PrimaryButton label={saving ? "保存中…" : "保存"} onPress={() => { void save(); }} disabled={saving} />
-      </View>
+      <PaneHeader
+        stacked={stackedHeader}
+        leading={showBack ? <IconButton icon="ChevronLeft" label="返回列表" onPress={() => onBack?.()} /> : undefined}
+        title={initial ? `编辑 ${initial.label}` : `新建${preset && preset.id !== "custom" ? ` · ${preset.label}` : " Provider"}`}
+        subtitle={initial?.keyHint ? `Key 已保存 ${initial.keyHint}` : "保存后模型立即进入 Claude 的模型选择器"}
+        tags={dirty ? <Tag label="未保存" tone="warning" /> : null}
+        actions={
+          <>
+            {dirty ? <Button tone="ghost" label="放弃" onPress={discard} disabled={saving} /> : null}
+            {initial ? (
+              <ConfirmButton
+                label="删除"
+                confirmLabel="确认删除"
+                onConfirm={() => { void remove(); }}
+                disabled={saving}
+                busy={deleting}
+              />
+            ) : null}
+            <Button tone="primary" label="保存" onPress={() => { void save(); }} busy={saving} />
+          </>
+        }
+      />
 
       <ScrollView contentContainerStyle={{ padding: 16, gap: 12 }}>
         <View style={wide ? { flexDirection: "row", flexWrap: "wrap", gap: 12 } : { gap: 12 }}>
-          <Card style={sectionStyle}>
-            <CardTitle text="基本信息" hint="Anthropic 兼容端点填根地址；OpenAI 兼容端点填到 /v1 之前" />
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-              <View style={{ flex: 1 }}>
-                <Text style={{ fontSize: 13, color: colors().foreground }}>启用这个 Provider</Text>
-                <Text style={{ fontSize: 12, color: colors().foregroundMuted, marginTop: 1 }}>
-                  停用后其模型立即从选择器移除，配置保留
-                </Text>
-              </View>
+          <Card title="基本信息" hint="Anthropic 兼容端点填根地址；OpenAI 兼容端点填到 /v1 之前" style={sectionStyle}>
+            <SettingRow label="启用这个 Provider" hint="停用后其模型立即从选择器移除，配置保留">
               <Switch
                 accessibilityLabel="启停 Provider"
                 value={form.enabled}
                 onValueChange={(value) => patch({ enabled: value })}
-                trackColor={{ true: colors().accent, false: colors().surface2 }}
-                thumbColor={colors().foreground}
               />
-            </View>
+            </SettingRow>
             <TextField
+              {...plain}
               label="名称"
               placeholder="DeepSeek"
               value={form.label}
               onChangeText={(text) => patch({ label: text })}
             />
             <TextField
+              {...plain}
               label="API 地址"
               placeholder="https://api.deepseek.com/anthropic"
               value={form.baseUrl}
               onChangeText={(text) => patch({ baseUrl: text })}
               mono
             />
-            <View style={{ gap: 4 }}>
-              <FieldLabel text="协议" />
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                <ChoicePill
-                  label="Anthropic Messages"
-                  active={form.protocol === "anthropic"}
-                  onPress={() => patch({ protocol: "anthropic" })}
-                />
-                <ChoicePill
-                  label="OpenAI Chat Completions"
-                  active={form.protocol === "chat"}
-                  onPress={() => patch({ protocol: "chat" })}
-                />
-              </View>
-            </View>
-            <View style={{ gap: 4 }}>
-              <FieldLabel text="鉴权头" />
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                <ChoicePill
-                  label="Authorization: Bearer"
-                  active={form.authHeader === "bearer"}
-                  onPress={() => patch({ authHeader: "bearer" })}
-                />
-                <ChoicePill
-                  label="x-api-key"
-                  active={form.authHeader === "x-api-key"}
-                  onPress={() => patch({ authHeader: "x-api-key" })}
-                />
-              </View>
-            </View>
+            <Field label="协议">
+              <Segmented
+                accessibilityLabel="协议"
+                value={form.protocol}
+                options={PROTOCOL_OPTIONS}
+                onChange={(protocol) => patch({ protocol })}
+              />
+            </Field>
+            <Field label="鉴权头">
+              <Segmented
+                accessibilityLabel="鉴权头"
+                value={form.authHeader}
+                options={AUTH_OPTIONS}
+                onChange={(authHeader) => patch({ authHeader })}
+              />
+            </Field>
             <TextField
+              {...plain}
               label="API Key"
               placeholder={
                 initial?.keyHint
@@ -525,45 +560,50 @@ export function ProviderEditor({
             />
           </Card>
 
-          <Card style={sectionStyle}>
-            <CardTitle
-              text={`模型列表（${form.models.length}）`}
-              hint="点条目编辑；[1m] 结尾为 1M 窗口标识，转发时自动剥掉"
-            />
+          <Card
+            title={`模型列表（${form.models.length}）`}
+            hint="点条目编辑；[1m] 结尾为 1M 窗口标识，转发时自动剥掉"
+            style={sectionStyle}
+          >
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-              <PrimaryButton
-                label={fetching ? "获取中…" : "从端点获取"}
-                subtle
+              <Button
+                icon="RefreshCw"
+                label="从端点获取"
+                busy={fetching}
                 onPress={() => { void discover(); }}
-                disabled={fetching}
               />
-              <PrimaryButton label="＋ 手动添加" subtle onPress={() => setEditingModel("new")} />
+              <Button icon="Plus" label="手动添加" onPress={() => setEditingModel("new")} />
             </View>
-            <View style={{ gap: 8 }}>
-              {form.models.map((model, index) => (
-                <ModelRow
-                  key={`${index}-${model.id}`}
-                  model={model}
-                  onEdit={() => setEditingModel(index)}
-                  onDelete={() => deleteModel(index)}
-                />
-              ))}
-              {form.models.length === 0 ? (
-                <Text style={{ color: colors().foregroundMuted, fontSize: 12 }}>
-                  还没有模型：从端点获取，或手动添加（ID 必须与厂商一致）
-                </Text>
-              ) : null}
-            </View>
+            {form.models.length > 0 ? (
+              <View>
+                {form.models.map((model, index) => (
+                  <Fragment key={`${index}-${model.id}`}>
+                    {index > 0 ? <Divider /> : null}
+                    <ModelRow
+                      model={model}
+                      onEdit={() => setEditingModel(index)}
+                      onDelete={() => deleteModel(index)}
+                    />
+                  </Fragment>
+                ))}
+              </View>
+            ) : (
+              <Text style={{ ...type.small, color: c.muted }}>
+                还没有模型：从端点获取，或手动添加（ID 必须与厂商一致）
+              </Text>
+            )}
           </Card>
 
-          <Card style={sectionStyle}>
-            <CardTitle
-              text="别名映射（可选）"
-              hint="Claude Code 内部的 Opus / Sonnet / Haiku 用哪个模型；留「自动」时：Opus / Sonnet 跟随会话所选模型（缺省取旗舰），Haiku 与子代理取快速模型"
-            />
+          <Card
+            title="别名映射（可选）"
+            hint="Claude Code 内部的 Opus / Sonnet / Haiku 用哪个模型；留「自动」时：Opus / Sonnet 跟随会话所选模型（缺省取旗舰），Haiku 与子代理取快速模型"
+            style={sectionStyle}
+          >
             {(["opus", "sonnet", "haiku"] as const).map((alias) => (
-              <View key={alias} style={{ gap: 4 }}>
-                <FieldLabel text={alias === "opus" ? "Opus（深度任务）" : alias === "sonnet" ? "Sonnet（主力）" : "Haiku（后台 / 子代理）"} />
+              <Field
+                key={alias}
+                label={alias === "opus" ? "Opus（深度任务）" : alias === "sonnet" ? "Sonnet（主力）" : "Haiku（后台 / 子代理）"}
+              >
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                   <ChoicePill
                     label="自动"
@@ -581,69 +621,63 @@ export function ProviderEditor({
                       />
                     ))}
                 </View>
-              </View>
+              </Field>
             ))}
             {form.models.length === 0 ? (
-              <Text style={{ color: colors().foregroundMuted, fontSize: 12 }}>先添加模型，才能指定别名</Text>
+              <Text style={{ ...type.small, color: c.muted }}>先添加模型，才能指定别名</Text>
             ) : null}
           </Card>
 
-          <Card style={sectionStyle}>
-            <CardTitle
-              text="会话环境变量（可选）"
-              hint="注入到该 Provider 会话的额外变量；值里可用 ${API_KEY} 引用已保存的 Key（推荐）"
-            />
+          <Card
+            title="会话环境变量（可选）"
+            hint="注入到该 Provider 会话的额外变量；值里可用 ${API_KEY} 引用已保存的 Key（推荐）"
+            style={sectionStyle}
+          >
             {form.env.map((entry, index) => (
               <View key={`env-${index}`} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <TextInput
-                  value={entry.key}
+                <TextField
+                  {...plain}
+                  wrapStyle={{ flex: 1 }}
+                  accessibilityLabel="环境变量名"
                   placeholder="Z_AI_API_KEY"
-                  placeholderTextColor={colors().foregroundMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
+                  value={entry.key}
                   onChangeText={(text) => patch({
                     env: form.env.map((item, position) => (position === index ? { ...item, key: text } : item)),
                   })}
-                  style={inputStyle({ flex: 1, fontFamily: MONO_FONT })}
+                  mono
                 />
-                <TextInput
-                  value={entry.value}
+                <TextField
+                  {...plain}
+                  wrapStyle={{ flex: 1.5 }}
+                  accessibilityLabel="环境变量值"
                   placeholder="${API_KEY}"
-                  placeholderTextColor={colors().foregroundMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
+                  value={entry.value}
                   onChangeText={(text) => patch({
                     env: form.env.map((item, position) => (position === index ? { ...item, value: text } : item)),
                   })}
-                  style={inputStyle({ flex: 1.5, fontFamily: MONO_FONT })}
+                  mono
                 />
-                <HoverPressable
-                  accessibilityRole="button"
-                  accessibilityLabel="移除环境变量"
+                <IconButton
+                  icon="X"
+                  label="移除环境变量"
+                  size={24}
+                  iconSize={14}
+                  danger
                   onPress={() => patch({ env: form.env.filter((_, position) => position !== index) })}
-                  style={({ hovered }) => ({
-                    width: 26,
-                    height: 26,
-                    borderRadius: 6,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor: hovered ? colors().surface2 : "transparent",
-                  })}
-                >
-                  {({ hovered }) => (
-                    <Text style={{ color: hovered ? colors().statusDanger : colors().foregroundMuted, fontSize: 13, lineHeight: 15 }}>
-                      ✕
-                    </Text>
-                  )}
-                </HoverPressable>
+                />
               </View>
             ))}
-            <Text style={{ fontSize: 11, color: colors().foregroundMuted }}>
-              ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY 由插件接管，不可配置
+            <Text style={{ ...type.small, color: c.muted }}>
+              <Text style={{ fontFamily: MONO_FONT }}>ANTHROPIC_BASE_URL</Text>
+              {" / "}
+              <Text style={{ fontFamily: MONO_FONT }}>ANTHROPIC_AUTH_TOKEN</Text>
+              {" / "}
+              <Text style={{ fontFamily: MONO_FONT }}>ANTHROPIC_API_KEY</Text>
+              {" 由插件接管，不可配置"}
             </Text>
-            <PrimaryButton
-              label="＋ 添加环境变量"
-              subtle
+            <Button
+              icon="Plus"
+              label="添加环境变量"
               onPress={() => patch({ env: [...form.env, { key: "", value: "" }] })}
             />
           </Card>
@@ -653,66 +687,54 @@ export function ProviderEditor({
   );
 }
 
-/** One model row in the provider form's list; tap to edit, ✕ removes. */
+/**
+ * One model row in the provider form's list; tap to edit, the cross removes.
+ * Removing only edits the draft — 「放弃」 brings the model back until the
+ * provider is saved — so it takes no confirmation, unlike deleting a provider.
+ */
 function ModelRow({ model, onEdit, onDelete }: { model: ModelDraft; onEdit(): void; onDelete(): void }) {
+  const c = useKit();
   const id = model.id.trim();
   const label = model.label.trim() || id || "未命名模型";
   const window = Number.parseInt(model.contextWindow.trim(), 10);
   return (
-    <HoverPressable
+    <Hoverable
       accessibilityRole="button"
       accessibilityLabel={`编辑模型 ${label}`}
       onPress={onEdit}
       style={({ hovered, pressed }) => ({
-        backgroundColor: pressed || hovered ? colors().surface2 : colors().surface0,
-        borderColor: hovered ? colors().accent : colors().border,
-        borderWidth: 1,
-        borderRadius: 10,
-        padding: 10,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        borderRadius: radius.control,
+        ...transition,
+        backgroundColor: pressed ? c.press : hovered ? c.hover : "transparent",
       })}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Text numberOfLines={1} style={{ color: colors().foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }}>
-          {label}
-        </Text>
-        <View style={{ flex: 1 }} />
-        <View style={{ backgroundColor: colors().surface2, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 2 }}>
-          <Text style={{ color: colors().foregroundMuted, fontSize: 11, fontFamily: MONO_FONT }}>
-            {Number.isFinite(window) && window >= 4096 ? formatWindow(window) : "默认 200k"}
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Text numberOfLines={1} style={{ ...type.body, fontWeight: "500", color: c.text, flexShrink: 1 }}>
+            {label}
           </Text>
+          <Tag mono label={Number.isFinite(window) && window >= 4096 ? formatWindow(window) : "默认 200k"} />
         </View>
-        {/* A nested pressable is its own responder, so ✕ never opens the editor. */}
-        <HoverPressable
-          accessibilityRole="button"
-          accessibilityLabel={`删除模型 ${label}`}
-          onPress={onDelete}
-          style={({ hovered }) => ({
-            width: 24,
-            height: 24,
-            borderRadius: 6,
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: hovered ? colors().surface2 : "transparent",
-          })}
-        >
-          {({ hovered }) => (
-            <Text style={{ color: hovered ? colors().statusDanger : colors().foregroundMuted, fontSize: 13, lineHeight: 15 }}>
-              ✕
-            </Text>
-          )}
-        </HoverPressable>
+        <Text numberOfLines={1} style={{ ...type.label, ...mono, color: c.muted }}>
+          {id || "（未填写 ID）"}
+        </Text>
       </View>
-      <Text numberOfLines={1} style={{ color: colors().foregroundMuted, fontSize: 11, fontFamily: MONO_FONT, marginTop: 6 }}>
-        {id || "（未填写 ID）"}
-      </Text>
-    </HoverPressable>
+      {/* A nested pressable is its own responder, so the cross never opens the editor. */}
+      <IconButton icon="X" label={`删除模型 ${label}`} size={24} iconSize={14} danger onPress={onDelete} />
+    </Hoverable>
   );
 }
 
 /** One model's editor: a drill-down view opened from the provider form. */
-function ModelForm({ initial, wide, connection, onSave, onDelete, onCancel }: {
+function ModelForm({ initial, wide, stackedHeader, connection, onSave, onDelete, onCancel }: {
   initial: ModelDraft | null;
   wide: boolean;
+  stackedHeader: boolean;
   /** The provider form's live connection fields, for the live test. */
   connection: { baseUrl: string; protocol: ProviderProtocol; authHeader: AuthHeader; apiKey: string; providerId?: string };
   onSave(draft: ModelDraft): void;
@@ -782,44 +804,24 @@ function ModelForm({ initial, wide, connection, onSave, onDelete, onCancel }: {
 
   return (
     <View style={{ flex: 1 }}>
-      <View style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 8,
-        paddingHorizontal: 16,
-        paddingVertical: 10,
-        borderBottomWidth: 1,
-        borderBottomColor: colors().border,
-        backgroundColor: colors().surface1,
-      }}>
-        <HoverPressable
-          accessibilityRole="button"
-          accessibilityLabel="返回 Provider 表单"
-          onPress={onCancel}
-          style={({ hovered }) => ({
-            paddingHorizontal: 8,
-            paddingVertical: 4,
-            borderRadius: 6,
-            backgroundColor: hovered ? colors().surface2 : "transparent",
-          })}
-        >
-          <Text style={{ color: colors().foreground, fontSize: 16 }}>‹</Text>
-        </HoverPressable>
-        <Text style={{ color: colors().foreground, fontSize: 14, fontWeight: "700", flexShrink: 1 }}>
-          {initial ? `编辑模型 ${initial.label.trim() || initial.id.trim()}` : "添加模型"}
-        </Text>
-        <View style={{ flex: 1 }} />
-        {initial && onDelete ? (
-          <PrimaryButton label="删除" danger onPress={onDelete} />
-        ) : null}
-        <PrimaryButton label={initial ? "保存修改" : "添加这个模型"} onPress={save} />
-      </View>
+      <PaneHeader
+        stacked={stackedHeader}
+        leading={<IconButton icon="ChevronLeft" label="返回 Provider 表单" onPress={onCancel} />}
+        title={initial ? `编辑模型 ${initial.label.trim() || initial.id.trim()}` : "添加模型"}
+        actions={
+          <>
+            {initial && onDelete ? <Button tone="danger" icon="Trash2" label="删除" onPress={onDelete} /> : null}
+            <Button tone="primary" label={initial ? "保存修改" : "添加这个模型"} onPress={save} />
+          </>
+        }
+      />
 
       <ScrollView contentContainerStyle={{ padding: 16, gap: 12, maxWidth: 880, width: "100%", alignSelf: "center" }}>
-        <Card>
-          <CardTitle text="模型" hint="模型 ID 必须与厂商一致；保存后回到 Provider 表单" />
+        <Card title="模型" hint="模型 ID 必须与厂商一致；保存后回到 Provider 表单">
           <View style={wide ? { flexDirection: "row", gap: 8 } : { gap: 8 }}>
             <TextField
+              {...plain}
+              wrapStyle={wide ? { flex: 1 } : undefined}
               label="模型 ID"
               placeholder="glm-5.3 或 glm-5.3[1m]"
               value={id}
@@ -828,6 +830,8 @@ function ModelForm({ initial, wide, connection, onSave, onDelete, onCancel }: {
               mono
             />
             <TextField
+              {...plain}
+              wrapStyle={wide ? { flex: 1 } : undefined}
               label="显示名（可选）"
               placeholder="GLM-5.3"
               value={label}
@@ -835,6 +839,8 @@ function ModelForm({ initial, wide, connection, onSave, onDelete, onCancel }: {
               hint="只用于模型选择器，留空用 ID"
             />
             <TextField
+              {...plain}
+              wrapStyle={wide ? { flex: 1 } : undefined}
               label="上下文窗口（可选）"
               placeholder="200000"
               value={contextWindow}
@@ -844,24 +850,9 @@ function ModelForm({ initial, wide, connection, onSave, onDelete, onCancel }: {
             />
           </View>
         </Card>
-        <Card>
-          <CardTitle text="测试连通性" hint="向端点发一条最小请求，验证 Key、地址与模型 ID；测试不落库、不进菜单" />
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <PrimaryButton
-              label={testing ? "测试中…" : "测试"}
-              onPress={() => { void runTest(); }}
-              disabled={testing}
-            />
-            {testResult ? (
-              <Text style={{
-                color: testResult.ok ? colors().statusSuccess : colors().statusDanger,
-                fontSize: 12,
-                flexShrink: 1,
-              }}>
-                {testResult.ok ? "✓ " : "✗ "}{testResult.text}
-              </Text>
-            ) : null}
-          </View>
+        <Card title="测试连通性" hint="向端点发一条最小请求，验证 Key、地址与模型 ID；测试不落库、不进菜单">
+          <Button label="测试" busy={testing} onPress={() => { void runTest(); }} />
+          {testResult ? <Notice tone={testResult.ok ? "success" : "danger"}>{testResult.text}</Notice> : null}
         </Card>
       </ScrollView>
     </View>
@@ -869,135 +860,94 @@ function ModelForm({ initial, wide, connection, onSave, onDelete, onCancel }: {
 }
 
 /** Checkable list of the vendor's discovered models, with search and bulk pick. */
-function ModelPicker({ models, selected, onToggle, onConfirm, onCancel }: {
+function ModelPicker({ models, selected, onToggle, onConfirm, onCancel, stackedHeader }: {
   models: readonly FetchedModel[];
   selected: ReadonlySet<string>;
   onToggle(id: string): void;
   onConfirm(): void;
   onCancel(): void;
+  stackedHeader: boolean;
 }) {
+  const c = useKit();
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
   const visible = needle
     ? models.filter((model) => model.id.toLowerCase().includes(needle) || (model.label ?? "").toLowerCase().includes(needle))
     : models;
   const visibleSelected = visible.filter((model) => selected.has(model.id)).length;
+  const allVisibleSelected = visible.length > 0 && visibleSelected === visible.length;
 
   return (
     <View style={{ flex: 1 }}>
-      <View style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 8,
-        paddingHorizontal: 16,
-        paddingVertical: 10,
-        borderBottomWidth: 1,
-        borderBottomColor: colors().border,
-        backgroundColor: colors().surface1,
-      }}>
-        <HoverPressable
-          accessibilityRole="button"
-          accessibilityLabel="返回 Provider 表单"
-          onPress={onCancel}
-          style={({ hovered }) => ({
-            paddingHorizontal: 8,
-            paddingVertical: 4,
-            borderRadius: 6,
-            backgroundColor: hovered ? colors().surface2 : "transparent",
-          })}
-        >
-          <Text style={{ color: colors().foreground, fontSize: 16 }}>‹</Text>
-        </HoverPressable>
-        <Text style={{ color: colors().foreground, fontSize: 14, fontWeight: "700", flexShrink: 1 }}>
-          选择要添加的模型
-        </Text>
-        <View style={{ flex: 1 }} />
-        <Pill text={`已选 ${selected.size}`} tone={selected.size > 0 ? "success" : "muted"} />
-        <PrimaryButton label="添加所选" onPress={onConfirm} disabled={selected.size === 0} />
-      </View>
+      <PaneHeader
+        stacked={stackedHeader}
+        leading={<IconButton icon="ChevronLeft" label="返回 Provider 表单" onPress={onCancel} />}
+        title="选择要添加的模型"
+        tags={<Tag tone={selected.size > 0 ? "success" : "neutral"} label={`已选 ${selected.size}`} />}
+        actions={<Button tone="primary" label="添加所选" onPress={onConfirm} disabled={selected.size === 0} />}
+      />
 
       <View style={{ paddingHorizontal: 16, paddingTop: 12, gap: 8 }}>
-        <TextInput
-          value={query}
-          placeholder="搜索模型 ID / 显示名…"
-          placeholderTextColor={colors().foregroundMuted}
-          onChangeText={setQuery}
-          autoCapitalize="none"
-          autoCorrect={false}
-          style={inputStyle()}
-        />
+        <SearchField value={query} onChange={setQuery} placeholder="搜索模型 ID / 显示名" />
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Text style={{ color: colors().foregroundMuted, fontSize: 12, flex: 1 }}>
+          <Text style={{ ...type.small, ...nums, color: c.muted, flex: 1 }}>
             {needle ? `${visible.length} 个匹配，其中已选 ${visibleSelected}` : `共 ${models.length} 个`}
             （显示名与窗口已按预设知识填好，[1m] 为 1M 窗口变体）
           </Text>
-          <PrimaryButton
-            label={visibleSelected === visible.length ? "清空所见" : "全选所见"}
-            subtle
+          <Button
+            size="sm"
+            label={allVisibleSelected ? "清空所见" : "全选所见"}
+            disabled={visible.length === 0}
             onPress={() => {
               for (const model of visible) {
-                if (visibleSelected === visible.length) onToggle(model.id);
+                if (allVisibleSelected) onToggle(model.id);
                 else if (!selected.has(model.id)) onToggle(model.id);
               }
             }}
-            disabled={visible.length === 0}
           />
         </View>
       </View>
 
-      <ScrollView contentContainerStyle={{ padding: 16, gap: 8 }}>
-        {visible.map((model) => {
+      <ScrollView contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 16, gap: 2 }}>
+        {visible.length > 0 ? visible.map((model) => {
           const picked = selected.has(model.id);
           return (
-            <HoverPressable
+            <Hoverable
               key={model.id}
-              accessibilityRole="button"
+              accessibilityRole="checkbox"
               accessibilityLabel={`${picked ? "取消选择" : "选择"} ${model.id}`}
+              aria-checked={picked}
               onPress={() => onToggle(model.id)}
               style={({ hovered, pressed }) => ({
-                backgroundColor: pressed || hovered ? colors().surface2 : colors().surface1,
-                borderColor: picked ? colors().accent : hovered ? colors().accent : colors().border,
-                borderWidth: 1,
-                borderRadius: 10,
-                padding: 10,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 10,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: radius.control,
+                ...transition,
+                backgroundColor: picked ? c.selectedWash : pressed ? c.press : hovered ? c.hover : "transparent",
               })}
             >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <View style={{
-                  width: 18, height: 18, borderRadius: 5,
-                  borderWidth: 1,
-                  borderColor: picked ? colors().accent : colors().border,
-                  backgroundColor: picked ? colors().accent : "transparent",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}>
-                  {picked ? (
-                    <Text style={{ color: colors().accentForeground, fontSize: 12, lineHeight: 14, fontWeight: "700" }}>✓</Text>
-                  ) : null}
-                </View>
-                <Text numberOfLines={1} style={{ color: colors().foreground, fontSize: 12, fontFamily: MONO_FONT, flexShrink: 1 }}>
-                  {model.id}
+              <CheckMark value={picked} />
+              <Text numberOfLines={1} style={{ ...type.body, ...mono, color: c.text, flexShrink: 1 }}>
+                {model.id}
+              </Text>
+              {model.label ? (
+                <Text numberOfLines={1} style={{ ...type.small, color: c.muted, flexShrink: 1 }}>
+                  {model.label}
                 </Text>
-                {model.label ? (
-                  <Text numberOfLines={1} style={{ color: colors().foregroundMuted, fontSize: 12, flexShrink: 1 }}>
-                    {model.label}
-                  </Text>
-                ) : null}
-                <View style={{ flex: 1 }} />
-                {model.contextWindow ? (
-                  <View style={{ backgroundColor: colors().surface2, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 2 }}>
-                    <Text style={{ color: colors().foregroundMuted, fontSize: 11, fontFamily: MONO_FONT }}>
-                      {formatWindow(model.contextWindow)}
-                    </Text>
-                  </View>
-                ) : null}
-              </View>
-            </HoverPressable>
+              ) : null}
+              {model.contextWindow ? <Tag mono label={formatWindow(model.contextWindow)} /> : null}
+            </Hoverable>
           );
-        })}
-        {visible.length === 0 ? (
-          <Text style={{ color: colors().foregroundMuted, fontSize: 13 }}>没有匹配的模型</Text>
-        ) : null}
+        }) : (
+          <EmptyState
+            icon="Search"
+            title="没有匹配的模型"
+            detail="换个关键词，或清空搜索查看端点返回的全部模型"
+          />
+        )}
       </ScrollView>
     </View>
   );

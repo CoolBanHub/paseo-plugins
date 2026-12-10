@@ -6,3 +6,4 @@
 - 客户端 bundle 不得 import `server/`；client/server 共享类型与契约放 `shared/`。
 - 测试用真实回环 socket + mock 厂商（`tests/bridge.test.mts`），不访问外网；store/session/sync 是纯逻辑测试，注入临时目录。
 - 协议转换器（`server/protocol/`）移植自 cc-switch（MIT），保留原始版权注释，不要重写其内部实现，修 bug 时对照上游。
+- 界面的按钮、标签、输入框、提示条从 `client/kit/` 取，颜色用 `useKit()`、字号用 `type.*`，不在页面里写死颜色和字号，也不用文字字符当图标（`node scripts/check-ui-rules.mjs` 会拦）。`client/kit/` 是仓库根 `ui-kit/` 的原样拷贝，不要直接改：改组件改 `ui-kit/`，再运行 `node scripts/sync-ui-kit.mjs --write`。
