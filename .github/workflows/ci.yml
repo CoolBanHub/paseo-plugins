@@ -27,6 +27,10 @@ jobs:
           package-manager-cache: false
       - name: 校验器回归测试
         run: node --test scripts/*.test.mjs
+      - name: 共用界面组件库
+        run: |
+          node scripts/sync-ui-kit.mjs --check
+          node scripts/check-ui-rules.mjs
       - name: 校验元数据并生成插件矩阵
         id: inventory
         run: node scripts/check-metadata.mjs --matrix >> "$GITHUB_OUTPUT"

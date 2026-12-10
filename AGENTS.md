@@ -43,7 +43,13 @@
 
 - 本仓库没有根级 package.json：各插件是独立 npm 包，依赖安装、测试、构建都在各自目录内进行。开发与 CI 的 Node 版本由根目录 `.node-version` 固定。
 - 修改插件清单、依赖或环境要求时，在根目录运行 `node scripts/check-metadata.mjs`；环境表变化后运行 `node scripts/check-metadata.mjs --write` 更新 README。校验器改动还需通过 `node --test scripts/*.test.mjs`。
+- 改动 `ui-kit/` 或已接入插件的 `client/` 时，在根目录运行 `node scripts/sync-ui-kit.mjs --check` 和 `node scripts/check-ui-rules.mjs`。
 - 行为改动的验收说明需记录自动检查结果、真实客户端操作及结果、尚未验证项。截图放入 `artifacts/acceptance/日期-主题/`，该目录不提交。
+
+## 界面
+
+- 插件界面的字号、尺寸、颜色和基础组件共用根目录的 `ui-kit/`，规范见 `ui-kit/README.md`。插件里的 `client/kit/` 是它的原样拷贝，不要直接改：要改组件改 `ui-kit/`，再运行 `node scripts/sync-ui-kit.mjs --write`。
+- 已接入的插件（有 `client/kit/` 的）不再自己画按钮、标签、输入框和提示，也不写死颜色、字号，不用文字字符当图标；`node scripts/check-ui-rules.mjs` 会拦。还没接入的插件照旧，接入时一并改掉。
 
 ## 文档同步
 
