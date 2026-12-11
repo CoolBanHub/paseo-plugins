@@ -87,7 +87,9 @@ export type Tone = "neutral" | "accent" | "success" | "warning" | "danger";
 function toneColors(c: Palette, tone: Tone): { fill: string; text: string } | null {
   switch (tone) {
     case "accent":
-      return { fill: c.brand, text: c.accent };
+      // The accent is tuned for fills. On its own tint it passes as text, except in a dark
+      // theme, where it is lightened once more to clear 4.5:1 there.
+      return { fill: c.brand, text: c.light ? c.accent : mix(c.accent, "#ffffff", 0.1) };
     case "success":
       return { fill: c.success, text: c.successText };
     case "warning":
