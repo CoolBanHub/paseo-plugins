@@ -11,12 +11,15 @@
 // order says `tabIndex={-1}`. And it passes state on to assistive technology
 // from the `aria-*` props only; `accessibilityState` never reaches the DOM.
 import {
+  Children,
   createContext,
   useContext,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
+  isValidElement,
   type ComponentProps,
   type ReactNode,
 } from "react";
@@ -768,7 +771,12 @@ export function Field({
   );
 }
 
-/** A labelled input: the field's name above, one line of help or the problem below. */
+/**
+ * A labelled input: the field's name above, one line of help or the problem
+ * below. The input points at that line, so a screen reader reads the help
+ * with the field and, once it is wrong, the reason; and the input says that
+ * it is wrong.
+ */
 export function TextField({
   label,
   hint,
@@ -786,11 +794,20 @@ export function TextField({
   style?: StyleProp<TextStyle>;
   /** For the box around the input, e.g. `{ flex: 1 }` when inputs sit side by side. */
   wrapStyle?: StyleProp<ViewStyle>;
+  /**
+   * For a field that shows its problem somewhere else than under the box:
+   * what the input should point at as its reason, and whether it is wrong.
+   * React Native's own types do not list these for a TextInput; the host
+   * passes both on to the element.
+   */
+  "aria-describedby"?: string;
+  "aria-invalid"?: boolean;
 }) {
   const c = useKit();
   const [focused, setFocused] = useState(false);
   const { onFocus, onBlur, accessibilityLabel } = input;
   const multiline = input.multiline === true;
+  const noteId = `${useId()}-note`;
   return (
     <View style={[{ gap: 6 }, wrapStyle]}>
       {label ? <Text style={labelStyle(c)}>{label}</Text> : null}
@@ -798,6 +815,10 @@ export function TextField({
         {...input}
         // The label above is plain text, so the input itself has to carry the name.
         accessibilityLabel={accessibilityLabel ?? label}
+        // A field that shows its problem somewhere else than under the box (a
+        // row with the reason below the whole row) passes both of these in.
+        aria-describedby={input["aria-describedby"] ?? (error || hint ? noteId : undefined)}
+        aria-invalid={input["aria-invalid"] ?? (error ? true : undefined)}
         placeholderTextColor={c.faint}
         onFocus={(event) => {
           setFocused(true);
@@ -814,9 +835,12 @@ export function TextField({
         ]}
       />
       {error ? (
-        <Text style={{ ...type.small, color: c.dangerText }}>{error}</Text>
+        // Read out when it appears: by then the person has usually left the field.
+        <Text nativeID={noteId} accessibilityLiveRegion="polite" style={{ ...type.small, color: c.dangerText }}>
+          {error}
+        </Text>
       ) : hint ? (
-        <Text style={{ ...type.small, color: c.muted }}>{hint}</Text>
+        <Text nativeID={noteId} style={{ ...type.small, color: c.muted }}>{hint}</Text>
       ) : null}
     </View>
   );
@@ -988,6 +1012,13 @@ const noticeGlyph = { success: "CircleCheck", warning: "TriangleAlert", danger: 
 /**
  * A notice: one sentence with a 2px status bar on its left, over a neutral
  * background. It replaces the colored boxes plugins used to draw.
+ *
+ * The sentence may be put together from parts, `失败：{reason}`, which is
+ * not one string by the time it arrives. Loose text in a view has no size or
+ * color of its own, so it is wrapped here. Strings and `<Text>` parts are set
+ * together as one sentence, which wraps where it is long instead of breaking
+ * a line at every part; anything else among them (a view, a button) is a
+ * block of its own, with each run of loose text beside it styled the same.
  */
 export function Notice({
   tone = "info",
@@ -1003,6 +1034,12 @@ export function Notice({
 }) {
   const c = useKit();
   const bar = tone === "success" ? c.success : tone === "warning" ? c.warning : tone === "danger" ? c.danger : c.accent;
+  const parts = Children.toArray(children);
+  // All text, so it can be set as one paragraph.
+  const prose = parts.every(
+    (child) => typeof child === "string" || typeof child === "number" || (isValidElement(child) && child.type === Text),
+  );
+  const body = { ...type.small, color: c.text };
   return (
     // Announced by screen readers as it appears: a problem at once, anything else when idle.
     <View
@@ -1028,10 +1065,18 @@ export function Notice({
       >
         <Icon name={icon ?? noticeGlyph[tone]} size={15} color={bar} />
         <View style={{ flex: 1, minWidth: 160 }}>
-          {typeof children === "string" ? (
-            <Text style={{ ...type.small, color: c.text }}>{children}</Text>
+          {prose ? (
+            <Text style={body}>{children}</Text>
           ) : (
-            children
+            parts.map((child, index) =>
+              typeof child === "string" || typeof child === "number" ? (
+                <Text key={index} style={body}>
+                  {child}
+                </Text>
+              ) : (
+                child
+              ),
+            )
           )}
         </View>
         {action}
