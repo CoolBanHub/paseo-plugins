@@ -34,7 +34,13 @@ discovers with a per-account switch; switched-off accounts are not reported,
 so their bars disappear on the next usage query (`paseo usage --refresh`
 forces one). The choice is stored as hidden account keys under
 `~/.paseo/plugin-data/zcode/usage-accounts.json`; accounts discovered later
-start visible, and no reload is needed after switching.
+start visible, and no reload is needed after switching. The screen is drawn
+with the host's own settings card: one row per account, its name over a line
+saying whether it shows in the usage view, and a switch. A switch moves when
+it is pressed and is saved right after it; switches pressed one after the
+other are all saved. A change that could not be saved is said on the page
+(`保存失败：…`) and the switch goes back to what is stored; a list that
+cannot be read says why and offers 「重试」.
 
 ### 额度用完自动切换账号（默认关闭）
 
@@ -44,7 +50,9 @@ start visible, and no reload is needed after switching.
 
 - **开关**：Paseo 设置 → Plugins → `ZCode 账号切换` → 「额度用完自动切换账号」。
   默认关闭；状态保存在 `~/.paseo/plugin-data/zcode/failover.json`，每次判断时
-  读取，改完立即生效，不需要 reload。
+  读取，改完立即生效，不需要 reload。开关一点就生效，保存方式同「用量显示」。
+- **页面**：开关下面一行列出可以互相切换的账号；不足两个时，页面说明至少要在
+  ZCode 桌面版配置两个同套餐的账号。
 - **哪些账号可以互相切换**：在 ZCode 桌面版以 API Key 方式配置的个人 Provider
   （`zhipu-coding-plan-api-key`），且上游相同——填了 Base URL 的按其来源分组，
   没填的按同模板里其它账号最常填的来源；指向本机网关等其它上游的自成一组。
@@ -104,6 +112,12 @@ ZCode 会把可用 skills 的清单（名称、描述、路径）放进模型上
   可以搜索，按来源分组（当前项目、用户目录、`~/.zcode/skills`、
   `~/.agents/skills`、ZCode 插件），每个 skill 一个开关，也可以对当前筛选
   结果全部开启或停用。会话关闭了总开关时，列表上方说明这份清单目前不注入。
+- **列表怎么用**：搜索框下面是计数（共几个、开启几个、停用几个）和「全部开启」
+  「全部停用」，再往下按来源分组；每个 skill 左边是名称、位置和描述，右边是
+  开关（读屏念出来的是 skill 的名字）。开关一点就先显示、随后保存，连着按几个
+  都会保存。没能保存时在列表上方提示「保存失败：…」，开关拨回已经保存的状态；
+  列表读不出来时提示原因并提供「重试」，这时不显示搜索框、计数和按钮；当前
+  ZCode 不支持 skills 目录时说明需要升级。对话框里列表的宽度跟着对话框走。
 - **设置页「ZCode Skills」**：Paseo 设置 → Plugins → `ZCode Skills`。这里
   列的是用户级和插件级的 skills，不含某个项目自己的；两处列表改的是同一份
   配置。
@@ -137,6 +151,11 @@ ZCode 会把可用 skills 的清单（名称、描述、路径）放进模型上
 （live 脚本只确认了参数被接受，没有向模型发请求）；子代理（Agent 工具派生的
 子会话）是否跟随总开关——按 ZCode 4.1.2 的代码，打开会话时的开关会传给
 子代理，运行中关闭只作用于主会话的回合。
+
+界面的这一版（组件库列表、宿主设置卡片、保存失败的就地提示）是在隔离实例里
+用一个假的 ZCode app-server 验收的。真实客户端里的样子，以及会话的几种状态
+（总开关关闭、正在套用改动、改动迟迟不生效）下列表上方的提示，还没有在真实
+会话里核对。
 
 ## Accounts
 
