@@ -9,6 +9,7 @@ import {
   formatPermissionNotice,
   formatTurnOutcome,
   isMissingAgentError,
+  isMissingWorkspaceError,
   isTransientTurnError,
   sanitizeTopicText,
 } from "../server/format.ts";
@@ -42,6 +43,27 @@ describe("isMissingAgentError", () => {
   it("does not confuse model or provider errors with a missing agent", () => {
     assert.equal(isMissingAgentError("model not found: gpt-x"), false);
     assert.equal(isMissingAgentError("HTTP 404 Not Found"), false);
+  });
+});
+
+describe("isMissingWorkspaceError", () => {
+  it("detects a workspace archived or deleted in Paseo", () => {
+    assert.equal(isMissingWorkspaceError("Workspace wks_9a15095043d45e07 not found"), true);
+    assert.equal(isMissingWorkspaceError("Workspace not found: wks_9a15095043d45e07"), true);
+    assert.equal(isMissingWorkspaceError("Workspace wks_9a15095043d45e07 has no available directory"), true);
+    assert.equal(isMissingWorkspaceError("Caller workspace wks_9a15095043d45e07 not found"), true);
+    assert.equal(isMissingWorkspaceError("Previously created workspace no longer exists"), true);
+  });
+
+  it("does not mistake a path or another not-found error for the workspace", () => {
+    assert.equal(
+      isMissingWorkspaceError("Directory not found: /Users/dachang/Workspace/git.ikuban.com/games"),
+      false,
+    );
+    assert.equal(isMissingWorkspaceError("Directory not found: /Users/dachang/Workspace"), false);
+    assert.equal(isMissingWorkspaceError("Agent not found: agent-gone"), false);
+    assert.equal(isMissingWorkspaceError("model not found: gpt-x"), false);
+    assert.equal(isMissingWorkspaceError("workspace ws-1: model not found: gpt-x"), false);
   });
 });
 
@@ -158,6 +180,14 @@ describe("formatTurnOutcome", () => {
     assert.ok(text.includes("暂时不可用"), text);
     assert.ok(text.includes("已自动重试 2 次"), text);
     assert.equal(formatTurnOutcome("failed", "boom", 1), "处理失败：boom（已自动重试 1 次）");
+  });
+
+  it("explains a workspace that stayed unavailable after the automatic rebuild", () => {
+    const text = formatTurnOutcome("failed", "Workspace wks_9a15095043d45e07 not found");
+    assert.ok(text.includes("工作区已被归档"), text);
+    assert.ok(text.includes("重新加载"), text);
+    assert.ok(text.includes("Paseo 时间线"), text);
+    assert.ok(!text.includes("wks_"), text);
   });
 
   it("strips HTML from non-HTTP errors", () => {

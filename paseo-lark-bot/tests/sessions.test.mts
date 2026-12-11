@@ -57,6 +57,8 @@ interface Harness {
   agentCounter: number;
   currentAgent: () => SessionAgentHandle;
   finishRun: (result: SessionRunResult) => void;
+  /** Marks a workspace archived in Paseo: no longer listed, every create in it fails. */
+  archiveWorkspace: (id: string) => void;
   /** onTurnWithdrawn calls: turns closed because their trigger was recalled. */
   withdrawn: { chatId: string; messageId: string; topicKey: string }[];
 }
@@ -162,6 +164,8 @@ function makeHarness(
     getMemberDirectory?: (chatId: string, replyFormat: string) => Promise<string | null>;
     getLarkCliPath?: () => string | null;
     reload?: SessionAgentHandle["reload"];
+    /** Every run() rejects with this message, as if the agent were archived. */
+    runError?: string;
     turnFallbackMs?: number;
     withdrawGraceMs?: number;
   },
@@ -175,6 +179,7 @@ function makeHarness(
   const wsRefs: string[] = [];
   const runCalls: Harness["runCalls"] = [];
   const activities: Harness["activities"] = [];
+  const archivedWorkspaces = new Set<string>();
   let timelineHandler: ((event: unknown) => void) | null = null;
   let agentCounter = 0;
   let current: SessionAgentHandle | null = null;
@@ -189,6 +194,7 @@ function makeHarness(
       ...(options?.reload ? { reload: options.reload } : {}),
       run: (text) => {
         runCalls.push({ agentId: current!.id, text });
+        if (options?.runError) return Promise.reject(new Error(options.runError));
         return new Promise<SessionRunResult>((resolve) => {
           pendingRun = resolve;
         });
@@ -214,6 +220,7 @@ function makeHarness(
         autoArchive?: boolean;
         config: { provider: string };
       }) => {
+        if (archivedWorkspaces.has(id)) throw new Error(`Workspace ${id} not found`);
         wsAgentCreates.push({
           prompt: request.prompt,
           title: request.title,
@@ -253,7 +260,9 @@ function makeHarness(
       ? {
           ...paseo,
           workspaces: {
-            list: async () => ({ entries: options.workspaces!.entries }),
+            list: async () => ({
+              entries: options.workspaces!.entries.filter((entry) => !archivedWorkspaces.has(entry.id)),
+            }),
             ref: (id: string) => {
               wsRefs.push(id);
               return workspaceHandle(id);
@@ -261,12 +270,13 @@ function makeHarness(
             create: async (request: { title?: string; source: { kind: string; path: string } }) => {
               if (options.workspaces!.failCreate) throw new Error("workspace create failed");
               wsCreated.push(request);
+              const id = wsCreated.length === 1 ? "ws-new" : `ws-new-${wsCreated.length}`;
               options.workspaces!.entries.push({
-                id: "ws-new",
+                id,
                 title: request.title ?? null,
                 workspaceDirectory: request.source.path,
               });
-              return workspaceHandle("ws-new");
+              return workspaceHandle(id);
             },
           },
         }
@@ -309,6 +319,9 @@ function makeHarness(
       assert.ok(pendingRun, "no run in flight");
       pendingRun(result);
       pendingRun = null;
+    },
+    archiveWorkspace: (id) => {
+      archivedWorkspaces.add(id);
     },
   };
 }
@@ -1050,6 +1063,84 @@ describe("shared workspace", () => {
     assert.equal(h.created.length, 1);
     assert.equal(h.created[0].cwd, "/tmp/project");
     assert.equal(h.created[0].prompt, "第一条");
+  });
+
+  it("recreates the workspace and reruns the message after Paseo archived it", async () => {
+    const h = makeHarness({ workspaces: { entries: [] }, workspacePerBinding: true });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    h.registry.handleTurnEnded("agent-1", completed("第一轮答复"));
+    await flush();
+
+    // Archived in the Paseo client: the handle cached for this chat now fails
+    // every create, and the daemon's workspace list no longer has it.
+    h.archiveWorkspace("ws-new");
+    h.registry.enqueue("om_2", "oc_group", "om_2", "第二条", binding);
+    await flush();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(
+      h.replies.map((reply) => reply.outcome.outcome),
+      ["completed"],
+      "the archived workspace never reaches the chat as a failure",
+    );
+    assert.equal(h.wsCreated.length, 2, "the workspace is resolved again and recreated");
+    assert.match(String(h.wsCreated[1].title), /^飞书 · 测试群/);
+    assert.deepEqual(h.wsCreated[1].source, { kind: "directory", path: "/tmp/project" });
+    assert.equal(h.wsAgentCreates.length, 2);
+    assert.equal(h.wsAgentCreates[1].prompt, "第二条", "the message is rerun in the new workspace");
+
+    // The progress feed follows the rebuilt session, not the archived one.
+    h.emitTimeline({
+      type: "agent_stream",
+      payload: {
+        event: {
+          type: "timeline",
+          item: { type: "tool_call", name: "bash", detail: { command: "npm test" }, status: "running" },
+        },
+      },
+    });
+    assert.deepEqual(h.activities.map((entry) => entry.agentId), ["agent-2"]);
+
+    h.registry.handleTurnEnded("agent-2", completed("新工作区答复"));
+    await flush();
+    assert.equal(h.replies[1]?.messageId, "om_2");
+    assert.equal(h.replies[1]?.outcome.lastText, "新工作区答复");
+  });
+
+  it("does not rebuild a vanished agent into the workspace archived around it", async () => {
+    const h = makeHarness({ workspaces: { entries: [] }, runError: "Agent agent-1 not found" });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    h.registry.handleTurnEnded("agent-1", completed("第一轮答复"));
+    await flush();
+
+    // Archiving a workspace archives its agents; the plugin still holds both.
+    h.archiveWorkspace("ws-new");
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+    await flush();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(h.runCalls.map((call) => call.text), ["第二条"]);
+    assert.equal(h.wsCreated.length, 2, "the rebuilt session is created in a live workspace");
+    assert.equal(h.wsAgentCreates[1]?.prompt, "第二条");
+    assert.deepEqual(
+      h.replies.map((reply) => reply.outcome.outcome),
+      ["completed"],
+      "the second message gets no failure notice",
+    );
+
+    // The progress feed moves from the archived agent to the rebuilt one.
+    h.emitTimeline({
+      type: "agent_stream",
+      payload: {
+        event: {
+          type: "timeline",
+          item: { type: "tool_call", name: "bash", detail: { command: "npm test" }, status: "running" },
+        },
+      },
+    });
+    assert.deepEqual(h.activities.map((entry) => entry.agentId), ["agent-2"]);
   });
 });
 
@@ -2007,6 +2098,73 @@ describe("topic agent store", () => {
       registry.handleTurnEnded("agent-new", completed("新会话答复"));
       await flush();
       assert.equal(replies[replies.length - 1]?.messageId, "om_1");
+      assert.equal(replies[replies.length - 1]?.outcome.lastText, "新会话答复");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reruns a restored topic whose agent was archived together with its workspace", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-sessions-"));
+    const storePath = join(dir, "topic-agents.json");
+    try {
+      writeFileSync(storePath, JSON.stringify({
+        version: 1,
+        topics: [{ topicKey: "om_1", chatId: "oc_group", agentId: "agent-gone", lastActivityAt: Date.now() }],
+      }));
+      const prompts: (string | undefined)[] = [];
+      const replies: { messageId: string; outcome: TurnOutcome }[] = [];
+      const registry = createSessionRegistry({
+        paseo: {
+          agents: {
+            create: async () => {
+              throw new Error("unexpected standalone create");
+            },
+            ref: () => ({
+              id: "agent-gone",
+              send: async () => {},
+              run: async () => {
+                // What the daemon answers for an archived agent.
+                throw new Error("Agent is archived: agent-gone");
+              },
+            }),
+          },
+          workspaces: {
+            list: async () => ({ entries: [] }),
+            ref: () => {
+              throw new Error("unexpected workspace ref");
+            },
+            create: async () => ({
+              id: "ws-new",
+              agents: {
+                create: async (request: { prompt?: string }) => {
+                  prompts.push(request.prompt);
+                  return {
+                    id: "agent-new",
+                    send: async () => {},
+                    run: async () => ({ status: "idle", error: null, lastMessage: "ok" }),
+                  };
+                },
+              },
+            }),
+          },
+        },
+        getAiTitle: () => false,
+        topicStorePath: storePath,
+        topicStoreDebounceMs: 10,
+        callbacks: {
+          onReply: (_chatId, messageId, outcome) => replies.push({ messageId, outcome }),
+          onNotice: () => {},
+        },
+      });
+      registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+      await flush();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.deepEqual(prompts, ["第一条"], "the request is rerun once, in a recreated workspace");
+      assert.equal(replies.length, 0, "no failure notice");
+
+      registry.handleTurnEnded("agent-new", completed("新会话答复"));
+      await flush();
       assert.equal(replies[replies.length - 1]?.outcome.lastText, "新会话答复");
     } finally {
       rmSync(dir, { recursive: true, force: true });

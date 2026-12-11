@@ -8,7 +8,12 @@ import {
   type ChatBinding,
   type ReplyFormat,
 } from "../shared/settings.ts";
-import { isMissingAgentError, isTransientTurnError, sanitizeTopicText } from "./format.ts";
+import {
+  isMissingAgentError,
+  isMissingWorkspaceError,
+  isTransientTurnError,
+  sanitizeTopicText,
+} from "./format.ts";
 import { generateTopicTitle } from "./title.ts";
 import { ensureWorkspace, workspaceTitleFor } from "./workspace.ts";
 import { guestCollabPrompt, isGuestTopicKey } from "./collab.ts";
@@ -939,12 +944,19 @@ export function createSessionRegistry(options: {
   const workspaceCache = new Map<string, SessionWorkspaceHandle>();
   const getWorkspacePerBinding = options.getWorkspacePerBinding ?? (() => false);
 
+  function workspaceCacheKey(item: QueueItem, cwd: string): string {
+    return getWorkspacePerBinding() ? `chat:${item.binding.chatId}:${cwd}` : `cwd:${cwd}`;
+  }
+
   function workspaceForAgent(item: QueueItem, cwd: string): Promise<SessionWorkspaceHandle | null> {
-    const perBinding = getWorkspacePerBinding();
-    const key = perBinding ? `chat:${item.binding.chatId}:${cwd}` : `cwd:${cwd}`;
+    const key = workspaceCacheKey(item, cwd);
     const cached = workspaceCache.get(key);
     if (cached) return Promise.resolve(cached);
-    const title = workspaceTitleFor(item.binding.chatId, item.binding.chatName, perBinding);
+    const title = workspaceTitleFor(
+      item.binding.chatId,
+      item.binding.chatName,
+      getWorkspacePerBinding(),
+    );
     return ensureWorkspace({
       paseo: options.paseo,
       title,
@@ -954,6 +966,16 @@ export function createSessionRegistry(options: {
       if (workspace) workspaceCache.set(key, workspace);
       return workspace;
     });
+  }
+
+  /**
+   * Drop the cached workspace this binding's new sessions go into. Paseo does
+   * not tell the plugin a workspace was archived: the handle keeps answering
+   * for it and every create there fails. A fresh lookup only sees live
+   * workspaces, so the chat's workspace is recreated.
+   */
+  function forgetWorkspace(item: QueueItem, cwd: string): void {
+    workspaceCache.delete(workspaceCacheKey(item, cwd));
   }
 
   /** Recover the workspace handle from a restored agent's reported workspaceId. */
@@ -1710,8 +1732,8 @@ export function createSessionRegistry(options: {
    * transient upstream failure keeps the agent — its accumulated context is
    * valuable — and puts the item back at the queue head with a backoff; busy
    * stays held so messages arriving meanwhile queue behind the retry. A
-   * vanished restored agent is rebuilt once and the item rerun. Everything
-   * else replies once and rebuilds.
+   * vanished restored agent, or a workspace archived around it, is rebuilt
+   * once and the item rerun. Everything else replies once and rebuilds.
    */
   function handleTurnFailure(
     topicKey: string,
@@ -1725,22 +1747,32 @@ export function createSessionRegistry(options: {
     const usage = state.turnUsage ?? state.handle?.lastUsage ?? null;
 
     // agents.ref() is lazy: a deleted/archived agent only fails when run()
-    // reaches the daemon. Rebuild and rerun this request once instead of
-    // replying with "not found" and dropping it.
-    if (state.recoveries < 1 && isMissingAgentError(message)) {
+    // reaches the daemon, and an archived workspace when the next agent is
+    // created through its still-cached handle. Rebuild and rerun this request
+    // once instead of replying with "not found" and dropping it.
+    const workspaceGone = isMissingWorkspaceError(message);
+    if (state.recoveries < 1 && (workspaceGone || isMissingAgentError(message))) {
       state.recoveries += 1;
       options.callbacks.log?.(
-        `topic ${topicKey} stored agent unavailable, rebuilding and retrying once: ${message.slice(0, 200)}`,
+        `topic ${topicKey} ${workspaceGone ? "workspace" : "stored agent"} unavailable, rebuilding and retrying once: ${message.slice(0, 200)}`,
       );
+      detachTimeline(state);
       if (state.agentId) agentToTopic.delete(state.agentId);
       state.agentId = null;
       state.handle = null;
       state.workspace = null;
       state.cwd = null;
+      // The rebuilt session must not land in the archived workspace again.
+      forgetWorkspace(item, resolveCwd(effectiveBinding(item.binding, state.overrides).cwd));
       // The new agent gets a fresh retry budget.
       state.turnRetries = 0;
       state.queue.unshift(item);
-      state.pendingTargets.pop();
+      // The rerun pushes its own target. A failure before ensureAgent()
+      // resolved never pushed one, and popping blindly would take an earlier
+      // message's instead.
+      if (state.pendingTargets[state.pendingTargets.length - 1] === item.messageId) {
+        state.pendingTargets.pop();
+      }
       state.activeTurn = null;
       state.lastRunText = null;
       if (state.turnFallback) {

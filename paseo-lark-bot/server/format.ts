@@ -176,6 +176,21 @@ export function isMissingAgentError(error: string): boolean {
   );
 }
 
+/**
+ * The workspace hosting a topic's agents was archived in Paseo. The plugin is
+ * not told: its cached handle keeps answering for the workspace, and the
+ * daemon reports it when the next agent is created there. Recover the way a
+ * missing agent is recovered, and drop the cached workspace handle too.
+ *
+ * The keyword may be followed by one token (the id) before the status, never
+ * by a path: a missing directory under `/Users/…/Workspace/…` stays what it is.
+ */
+export function isMissingWorkspaceError(error: string): boolean {
+  return /\bworkspace(?:\s+[^\s/]+)?\s+(?:not found|no longer exists|archived|has no available directory)\b/i.test(
+    error,
+  );
+}
+
 /** Strip proxy HTML/ANSI noise; the raw page stays in the Paseo timeline. */
 function plainError(value: string): string {
   return value
@@ -198,6 +213,10 @@ export function formatTurnOutcome(
     if (status !== null) {
       const hint = HTTP_ERROR_HINTS[status] ?? `模型服务返回 HTTP ${status}，请稍后重试或检查 provider 配置`;
       return `处理失败：${hint}${suffix}；完整错误见 Paseo 时间线。`;
+    }
+    // Reached only when the automatic rebuild failed as well.
+    if (isMissingWorkspaceError(raw)) {
+      return `处理失败：机器人的 Paseo 工作区已被归档或删除，自动重建没有成功；请在 Paseo 中重新加载飞书机器人插件后重试${suffix}；完整错误见 Paseo 时间线。`;
     }
     const plain = plainError(raw);
     return plain ? "处理失败：" + clipText(plain) + suffix : "处理失败" + suffix;
