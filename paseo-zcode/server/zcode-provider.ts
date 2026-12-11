@@ -607,6 +607,12 @@ interface SessionState {
   backgroundPollTimer?: ReturnType<typeof setTimeout>;
   /** Armed by an interrupt; the background tasks are cancelled when it fires. */
   backgroundStopTimer?: ReturnType<typeof setTimeout>;
+  /**
+   * The cancellation of background work a stop started, while it is under
+   * way. Every task it cancels moves the session's revision, so a request
+   * that names the revision waits for it.
+   */
+  backgroundStopWork?: Promise<void>;
   backgroundReconcileRunning?: boolean;
   backgroundReconcileQueued?: boolean;
   /** Tool calls that have settled and may have returned an image, waiting for ZCode to file their parts; and the reads that look for them. */
@@ -2962,11 +2968,11 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
       };
 
       const applyModel = async (state: SessionState, selection: ZcodeModelSelection) => {
-        const result = (await client.requestOk("session/setModel", {
+        const result = (await withSessionRevision(state, (expectedRevision) => client.requestOk("session/setModel", {
           sessionId: state.zcodeSessionId,
           model: selection,
-          expectedRevision: state.revision,
-        })) as unknown as CreateOrResumeResult;
+          expectedRevision,
+        }))) as unknown as CreateOrResumeResult;
         applyOfficialState(state, result);
         const applied = state.modelSelection;
         if (!applied || modelId(applied) !== modelId(selection)
@@ -2976,7 +2982,19 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
         log("model selected", { sessionId: state.paseoSessionId, ...applied });
       };
 
+      /**
+       * Let a change to the session wait out the cancellation of background
+       * work a stop started: every task it cancels moves the revision, and
+       * ZCode refuses a request that names the one read before it.
+       */
+      const settleBackgroundStop = async (state: SessionState): Promise<void> => {
+        await state.backgroundStopWork;
+      };
+
       const refreshSession = async (state: SessionState) => {
+        // The read must see the revision the cancellation leaves, not the one
+        // it is about to replace.
+        await settleBackgroundStop(state);
         const snapshot = (await client.requestOk("session/read", {
           sessionId: state.zcodeSessionId,
           messageLimit: 1,
@@ -2992,6 +3010,38 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
         emitVisibleBackgroundJobs(state, snapshot.projection?.backgroundJobs);
         if (state.ready && state.catalog) emitSessionConfig(state, state.catalog);
         return snapshot;
+      };
+
+      /** ZCode refused a request for naming a revision the session has moved past; nothing was done. */
+      const staleRevision = (error: unknown): boolean => {
+        const code = (error as { code?: number }).code;
+        const message = error instanceof Error ? error.message : String(error);
+        return code === -32009 || /Session state revision mismatch/i.test(message);
+      };
+
+      /**
+       * Send a request that names the session's revision. ZCode moves the
+       * revision under any change to the session and then refuses the request
+       * with nothing done, so the session is read again and the request sent
+       * once more, a bounded number of times.
+       */
+      const withSessionRevision = async <T>(
+        state: SessionState,
+        request: (revision: number | undefined) => Promise<T>,
+        retries = 2,
+      ): Promise<T> => {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            return await request(state.revision);
+          } catch (error) {
+            if (!staleRevision(error) || attempt >= retries || state.closed) throw error;
+            log("session revision moved under a request; sending it again", {
+              sessionId: state.paseoSessionId,
+              attempt: attempt + 1,
+            });
+            await refreshSession(state);
+          }
+        }
       };
 
       // ---- Account failover ----
@@ -3328,14 +3378,14 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
         resume.timer.unref?.();
         state.failoverResume = resume;
         try {
-          await client.requestOk("session/send", {
+          await withSessionRevision(state, (expectedRevision) => client.requestOk("session/send", {
             sessionId: state.zcodeSessionId,
             content: text,
             ...(attachments ? { attachments } : {}),
             modelSelection: state.modelSelection,
-            expectedRevision: state.revision,
+            expectedRevision,
             ...skillsDenylist(state),
-          });
+          }));
         } catch (error) {
           log("failover: resuming failed", {
             sessionId: state.paseoSessionId,
@@ -3359,9 +3409,10 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
       }
 
       const applyMode = async (state: SessionState, mode: string) => {
-        const snapshot = await client.requestOk("session/setMode", {
-          sessionId: state.zcodeSessionId, mode, expectedRevision: state.revision,
-        });
+        const snapshot = await withSessionRevision(
+          state,
+          (expectedRevision) => client.requestOk("session/setMode", { sessionId: state.zcodeSessionId, mode, expectedRevision }),
+        );
         // ZCode normalizes "plan" to planEnabled on top of the current
         // permission mode, so its snapshot reports that permission mode
         // (often "yolo") even when plan was accepted. Track the overlay from
@@ -3396,11 +3447,11 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
           switch (name) {
             case "compact": {
               state.compactionTrigger = "manual";
-              const response = await client.requestOk("session/compact", {
+              const response = await withSessionRevision(state, (expectedRevision) => client.requestOk("session/compact", {
                 sessionId: state.zcodeSessionId,
-                expectedRevision: state.revision,
+                expectedRevision,
                 ...(args ? { instructions: args } : {}),
-              });
+              }));
               const snapshot = response.snapshot as CreateOrResumeResult | undefined;
               if (snapshot) applyOfficialState(state, snapshot);
               emitCompaction(emit, state, "loading", "manual", snapshot?.projection?.contextUsed);
@@ -3410,12 +3461,12 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             }
             case "goal": {
               const parsed = parseGoalCommand(args);
-              const response = await client.requestOk("session/goal", {
+              const response = await withSessionRevision(state, (expectedRevision) => client.requestOk("session/goal", {
                 sessionId: state.zcodeSessionId,
                 action: parsed.action,
                 ...(parsed.objective ? { objective: parsed.objective } : {}),
-                expectedRevision: state.revision,
-              });
+                expectedRevision,
+              }));
               const snapshot = response.snapshot as CreateOrResumeResult | undefined;
               if (snapshot) {
                 applyOfficialState(state, snapshot);
@@ -3470,11 +3521,11 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
               return;
             }
             case "fork": {
-              const response = await client.requestOk("session/fork", {
+              const response = await withSessionRevision(state, (expectedRevision) => client.requestOk("session/fork", {
                 sessionId: state.zcodeSessionId,
-                expectedRevision: state.revision,
+                expectedRevision,
                 target: parseForkTarget(args),
-              });
+              }));
               // The response snapshot belongs to the forked session, not this
               // one; applying it to the parent state would fail the identity
               // check and mix revisions.
@@ -3492,13 +3543,13 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             default: {
               // Custom/prompt commands are expanded by ZCode's prompt path.
               const line = "/" + name + (args ? " " + args : "");
-              await client.requestOk("session/send", {
+              await withSessionRevision(state, (expectedRevision) => client.requestOk("session/send", {
                 sessionId: state.zcodeSessionId,
                 content: line,
                 ...(state.modelSelection ? { modelSelection: state.modelSelection } : {}),
-                expectedRevision: state.revision,
+                expectedRevision,
                 ...skillsDenylist(state),
-              });
+              }));
               completePrompt(state, clientMessageId);
             }
           }
@@ -4097,7 +4148,15 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
         const timer = setTimeout(() => {
           state.backgroundStopTimer = undefined;
           if (state.closed) return;
-          void cancelBackgroundWork(state);
+          // A second stop while one cancellation is under way queues behind it,
+          // so the one promise a request waits for covers them both.
+          const work = (state.backgroundStopWork ?? Promise.resolve())
+            .then(() => cancelBackgroundWork(state));
+          state.backgroundStopWork = work;
+          const settled = () => {
+            if (state.backgroundStopWork === work) state.backgroundStopWork = undefined;
+          };
+          void work.then(settled, settled);
         }, subagentSyncTiming.stopGraceMs);
         timer.unref?.();
         state.backgroundStopTimer = timer;
@@ -4532,14 +4591,14 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
               providerId: state.modelSelection?.providerId,
             };
             log("sending with model", { sessionId: input.sessionId, ...state.modelSelection });
-            await client.requestOk("session/send", {
+            await withSessionRevision(state, (expectedRevision) => client.requestOk("session/send", {
               sessionId: zcodeSessionId,
               content: prepared.text,
               ...prepared.attachments ? { attachments: prepared.attachments } : {},
               modelSelection: state.modelSelection,
-              expectedRevision: state.revision,
+              expectedRevision,
               ...skillsDenylist(state),
-            });
+            }));
             // ZCode folds a message into a turn that is already running
             // instead of starting one for it, and no turn.started follows:
             // that turn is the prompt's. This includes a turn absorbed by a
@@ -4586,12 +4645,12 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
               };
               pending.timer.unref?.();
               state.revert = pending;
-              void client.requestOk("session/send", {
+              void withSessionRevision(state, (expectedRevision) => client.requestOk("session/send", {
                 sessionId: zcodeSessionId,
                 content: command,
-                expectedRevision: state.revision,
+                expectedRevision,
                 ...skillsDenylist(state),
-              }).catch((error) => {
+              })).catch((error) => {
                 failRevert(
                   state,
                   zcodeFailurePresentation(error as Error & { code?: number })

@@ -127,7 +127,11 @@ async function fixture(t, options = {}) {
   let beforeSet;
   let beforeSubagents;
   let beforeClose;
+  let beforeSend;
+  let beforeCancel;
   let rejectSend = false;
+  // Whether requests naming a revision the session has left behind are refused, as ZCode refuses them.
+  let strictRevision = false;
   // One-shot protocol failure keyed by method, for runtime-activation races.
   const nextFailure = new Map();
   // Swappable model list: tests simulate ZCode-side provider changes.
@@ -170,6 +174,10 @@ async function fixture(t, options = {}) {
     if (failure) {
       nextFailure.delete(method);
       return { error: { code: -32002, message: failure } };
+    }
+    if (method === "session/send" && beforeSend) await beforeSend(params);
+    if (strictRevision && params.expectedRevision !== undefined && params.expectedRevision !== states.get(params.sessionId)?.revision) {
+      return { error: { code: -32009, message: "Session state revision mismatch", data: { actualRevision: states.get(params.sessionId)?.revision, expectedRevision: params.expectedRevision } } };
     }
     if (method === "session/create" || method === "session/resume") {
       // An app-server too old for `toolDenylist`, the way it answers an unknown parameter.
@@ -306,7 +314,10 @@ async function fixture(t, options = {}) {
       };
     }
     if (method === "session/cancelBackgroundTask") {
+      if (beforeCancel) await beforeCancel();
       const state = states.get(params.sessionId);
+      // ZCode records each cancellation as a change to the session.
+      state.revision++;
       state.cancelledTasks.push(params.taskId);
       const job = state.backgroundJobs?.find((entry) => entry.taskId === params.taskId);
       if (job) job.status = "cancelled";
@@ -395,6 +406,10 @@ async function fixture(t, options = {}) {
     beforeSet: (fn) => { beforeSet = fn; },
     beforeSubagents: (fn) => { beforeSubagents = fn; },
     beforeClose: (fn) => { beforeClose = fn; },
+    beforeSend: (fn) => { beforeSend = fn; },
+    beforeCancel: (fn) => { beforeCancel = fn; },
+    /** From now on a request naming a stale revision is refused and nothing is done. */
+    enforceRevision: () => { strictRevision = true; },
     rejectSend: () => { rejectSend = true; },
     commandList: () => events.filter((event) => event.type === "session.commands").at(-1)?.commands,
     goalItems: () => events.filter((event) => event.type === "timeline.item" && event.item.type === "tool_call" && event.item.id.endsWith(":goal")),
@@ -1406,6 +1421,50 @@ test("sending reads authoritative state even if a notification was missed", asyn
   assert.equal(f.calls("session/send").at(-1).expectedRevision, 4);
 });
 
+test("a request refused because the session moved on is read again and sent once more", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  f.enforceRevision();
+  // The session changes in the moment between the plugin's read and ZCode
+  // taking its request. ZCode refuses it with nothing done.
+  const revision = f.state(sessionId).revision + 1;
+  let moved = false;
+  f.beforeSend(() => {
+    if (moved) return;
+    moved = true;
+    f.session(sessionId, { revision });
+  });
+  await f.prompt();
+  assert.deepEqual(f.calls("session/send").map((params) => params.expectedRevision), [revision - 1, revision]);
+  assert.ok(!f.events.some((event) => event.type === "session.prompt_result" && event.result.type === "failed"));
+});
+
+test("a request the session keeps moving away from is given up after two more tries", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  f.enforceRevision();
+  // The session changes ahead of every attempt.
+  f.beforeSend(() => f.session(sessionId, { revision: f.state(sessionId).revision + 1 }));
+  await f.prompt();
+  assert.equal(f.calls("session/send").length, 3);
+  const result = f.events.filter((event) => event.type === "session.prompt_result").at(-1);
+  assert.equal(result.result.type, "failed");
+  assert.match(result.result.error.message, /Session state revision mismatch/);
+});
+
+test("a send refused for any other reason is not sent again", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  f.failNext("session/send", "Prompt admission rejected: a turn is already starting");
+  await f.prompt();
+  assert.equal(f.calls("session/send").length, 1);
+  const result = f.events.find((event) => event.type === "session.prompt_result");
+  assert.equal(result.result.type, "failed");
+  assert.match(result.result.error.message, /Prompt admission rejected/);
+});
+
 test("catalog probes use deferred persistence", async (t) => {
   const f = await fixture(t);
   await f.open({ model: BINGLM });
@@ -2223,6 +2282,83 @@ test("a stop leaves work that outlives a normal turn out of sight until the next
   // ZCode's stop only aborted the turn; the shell task outlives it.
   assert.deepEqual(backgroundTurnEvents(f), []);
   assert.deepEqual(f.calls("session/cancelBackgroundTask").map((params) => params.taskId), ["exec-build"]);
+});
+
+test("a message sent while a stop is still cancelling background work waits for the revision that leaves", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const sessionId = await settleBehindFleet(t, f);
+  const revision = f.state(sessionId).revision;
+  // ZCode takes a while over each cancellation, and each one changes the session.
+  f.enforceRevision();
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  f.beforeCancel(() => held);
+  await f.connection.send({ type: "session.interrupt", requestId: "stop", sessionId: "paseo-session" });
+  t.mock.timers.tick(subagentSyncTiming.stopGraceMs); await flush();
+  assert.deepEqual(f.calls("session/cancelBackgroundTask").map((params) => params.taskId).sort(), ["agent_alpha", "agent_beta"]);
+  const sent = f.calls("session/send").length;
+
+  // The person writes right behind the stop. The grace has run out, so the
+  // cancellation is under way: a send now would name the revision it replaces.
+  const sending = f.prompt();
+  await flush();
+  assert.equal(f.calls("session/send").length, sent);
+
+  release();
+  await sending;
+  assert.deepEqual(f.calls("session/send").slice(sent).map((params) => params.expectedRevision), [revision + 2]);
+  assert.ok(!f.events.some((event) => event.type === "session.prompt_result" && event.result.type === "failed"));
+  assert.deepEqual(backgroundTurnEvents(f).map((event) => event.state), ["started", "canceled"]);
+});
+
+test("a second stop while the cancellation is under way is waited for as well", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const sessionId = await settleBehindFleet(t, f);
+  const revision = f.state(sessionId).revision;
+  f.enforceRevision();
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  f.beforeCancel(() => held);
+  await f.connection.send({ type: "session.interrupt", requestId: "stop", sessionId: "paseo-session" });
+  t.mock.timers.tick(subagentSyncTiming.stopGraceMs); await flush();
+  // Stop is pressed again while ZCode is still cancelling.
+  await f.connection.send({ type: "session.interrupt", requestId: "stop-again", sessionId: "paseo-session" });
+  t.mock.timers.tick(subagentSyncTiming.stopGraceMs); await flush();
+  const sent = f.calls("session/send").length;
+
+  const sending = f.prompt();
+  await flush();
+  assert.equal(f.calls("session/send").length, sent);
+
+  release();
+  await sending;
+  assert.deepEqual(f.calls("session/send").slice(sent).map((params) => params.expectedRevision), [revision + 2]);
+  // The second pass found nothing left running.
+  assert.equal(f.calls("session/cancelBackgroundTask").length, 2);
+});
+
+test("a setting changed right behind a stop waits for that cancellation as well", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const sessionId = await settleBehindFleet(t, f);
+  const revision = f.state(sessionId).revision;
+  f.enforceRevision();
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  f.beforeCancel(() => held);
+  await f.connection.send({ type: "session.interrupt", requestId: "stop", sessionId: "paseo-session" });
+  t.mock.timers.tick(subagentSyncTiming.stopGraceMs); await flush();
+  const modes = f.calls("session/setMode").length;
+
+  const changing = f.configure({ mode: "plan" });
+  await flush();
+  assert.equal(f.calls("session/setMode").length, modes);
+  release();
+  await changing;
+  assert.deepEqual(f.calls("session/setMode").slice(modes).map((params) => params.expectedRevision), [revision + 2]);
+  assert.ok(!f.events.some((event) => event.type === "request.failed"));
 });
 
 test("a failure behind the background turn fails it and keeps the error visible", async (t) => {

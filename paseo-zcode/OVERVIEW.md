@@ -251,8 +251,11 @@ local ZCode sessions are listed in Paseo's session picker.
   alone, and it reopens once the reply's turn ends. Stop ends the background
   turn and, unless a message follows within two seconds, asks ZCode to
   cancel the running tasks (`session/stop` alone only aborts the active
-  turn); ZCode may then run one short turn to report the cancellation. If
-  ZCode keeps an absorbed turn running after the stop, the next prompt is
+  turn). ZCode 4.2.0 then starts a turn of its own to report the
+  cancellation, and `session/stop` cannot end that turn: it aborts only a
+  turn `session/send` started, so a turn ZCode started by itself runs until
+  the model stops, and Paseo shows it as running meanwhile. If ZCode keeps
+  an absorbed turn running after the stop, the next prompt is
   bound to that turn as its own Paseo turn, so its end is reported instead of
   being swallowed with the closed background turn. After
   a stop or a failed turn, leftover work does not reopen the background turn
@@ -279,6 +282,11 @@ local ZCode sessions are listed in Paseo's session picker.
 - Configuration follows official snapshots and `state.updated` notifications.
   The plugin rereads the session before sending or configuring and supplies
   its revision so a concurrent change cannot silently send with stale state.
+  A request ZCode refuses because the revision has moved (`-32009`; nothing
+  was done) is reread and sent again, up to two more times; any other
+  refusal is reported at once. The reread waits for a stop's cancellation of
+  background tasks to finish, since every task it cancels moves the revision
+  and a message sent right behind a Stop used to be dropped that way.
   Plan mode follows the official `session.updated` event's `planEnabled` flag;
   ZCode snapshots report the underlying permission mode.
 - ZCode todo snapshots and background terminal lifecycle events are mirrored
