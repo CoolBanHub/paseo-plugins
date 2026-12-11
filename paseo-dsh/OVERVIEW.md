@@ -235,7 +235,15 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
     settings screen are one list: the skills the session's dsh resolves,
     grouped by the source dsh reports (project and user `.agents/skills` and
     `.dsh/skills`, custom, dsh's bundled and runtime skills), with a switch
-    per skill, a search box and all-at-once actions. The per-skill switches
+    per skill, a search box and all-at-once actions. Each row has the skill's
+    name, location and description on the left and its switch on the right,
+    named after the skill for assistive technology. A switch moves when it is
+    pressed and the switched-off list is saved right after it; switches
+    pressed one after the other are all saved, as one save where they
+    overlap. A change that could not be saved is said above the list
+    (`保存失败：…`) and the list goes back to what is stored; a list that
+    cannot be read says why and offers 「重试」, without the search box, the
+    count and the buttons. The per-skill switches
     are one list for every dsh session and subagent, kept by this plugin in
     `<PASEO_HOME>/plugin-data/dsh/skills.json`: dsh has no skill selection of
     its own, and dsh Web still offers every skill. A switched-off skill keeps
