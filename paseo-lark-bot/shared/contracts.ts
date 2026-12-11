@@ -193,3 +193,5 @@ export const larkBotStatusRpc = defineRpc({
     pendingQuestions: z.number(),
   }),
 });
+
+export type LarkBotStatus = z.output<typeof larkBotStatusRpc.output>;

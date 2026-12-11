@@ -1,0 +1,412 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { LarkBotProviderInfo, LarkBotStatus } from "../shared/contracts.ts";
+import { DEFAULT_ISSUE_REACTION_EMOJIS, botValuesSchema, chatBindingSchema, type ChatBinding } from "../shared/settings.ts";
+import {
+  addableChats,
+  appSource,
+  bindingFacts,
+  consumerLabel,
+  createSaveQueue,
+  defaultAcceptors,
+  findBinding,
+  findModel,
+  findProvider,
+  issueMissingFieldHint,
+  knownNames,
+  ledgerState,
+  modelChoices,
+  modelSummary,
+  newBinding,
+  normalize,
+  permissionLabel,
+  readOpenIds,
+  readValues,
+  workload,
+  withBinding,
+  withBindingAdded,
+  withUserAdded,
+  withUserRemoved,
+  withoutBinding,
+} from "../client/store.ts";
+
+// What the bot center's pages show of the settings, and the changes they
+// make to them. The page saves as it goes and has no 「保存」 to catch a bad
+// value, so a change that would be refused by the server has to be impossible
+// to make here.
+
+const provider: LarkBotProviderInfo = {
+  id: "claude",
+  label: "Claude",
+  models: [
+    {
+      id: "opus",
+      label: "Opus 5.5",
+      isDefault: true,
+      thinkingOptions: [
+        { id: "low", label: "低" },
+        { id: "high", label: "高" },
+      ],
+      defaultThinkingOptionId: null,
+    },
+    { id: "sonnet", label: "Sonnet 5", isDefault: false, thinkingOptions: [], defaultThinkingOptionId: null },
+  ],
+  modes: [
+    { id: "default", label: "默认", description: null },
+    { id: "plan", label: "计划", description: null },
+  ],
+  permissionKind: "mode",
+  permissionOptions: [
+    { value: "default", label: "默认" },
+    { value: "plan", label: "计划" },
+  ],
+  defaultPermission: "default",
+};
+
+const status = (change: Partial<LarkBotStatus> = {}): LarkBotStatus => ({
+  consumerState: "ready",
+  lastError: null,
+  cardConsumerState: "ready",
+  cardLastError: null,
+  cliPath: "/usr/local/bin/lark-cli",
+  currentAppId: "cli_app",
+  enabled: true,
+  botOpenId: "ou_bot",
+  sessions: [],
+  cron: [],
+  pendingQuestions: 0,
+  ...change,
+});
+
+test("a new binding is one the server accepts, answered by the provider it was given", () => {
+  const binding = newBinding("oc_design", "设计评审", "claude");
+  assert.equal(binding.provider, "claude");
+  assert.equal(binding.chatId, "oc_design");
+  assert.equal(binding.chatName, "设计评审");
+  // The defaults are the schema's, not a list kept beside it: what the page makes is what the server fills in.
+  assert.deepEqual(binding, botValuesSchema.parse({ chats: [{ chatId: "oc_design", chatName: "设计评审", provider: "claude" }] }).chats[0]);
+  assert.deepEqual(Object.keys(binding).sort(), Object.keys(chatBindingSchema.shape).sort());
+});
+
+test("the server refuses a binding without a provider, so adding one needs a provider to give it", () => {
+  const without = { ...newBinding("oc_design", "设计评审", "claude"), provider: "" };
+  assert.equal(botValuesSchema.safeParse({ chats: [without] }).success, false);
+});
+
+test("a binding is changed by what is given for it, or by a function of what it is", () => {
+  const values = botValuesSchema.parse({ chats: [newBinding("oc_a", "甲", "claude"), newBinding("oc_b", "乙", "claude")] });
+  const patched = withBinding(withBinding(values, "oc_b", { cwd: " ~/x " }), "oc_a", (chat) => ({ model: chat.chatId === "oc_a" ? "opus" : "" }));
+  assert.equal(patched.chats[1].cwd, " ~/x ");
+  assert.equal(patched.chats[0].model, "opus");
+  // The binding not named is left as it was, and so is the object itself when there is no such binding.
+  assert.equal(patched.chats[1].model, "");
+  assert.equal(withBinding(values, "oc_none", { cwd: "x" }), values);
+});
+
+test("a binding is added once and taken away for good", () => {
+  const first = newBinding("oc_a", "甲", "claude");
+  const values = withBindingAdded(botValuesSchema.parse({}), first);
+  assert.equal(values.chats.length, 1);
+  assert.equal(withBindingAdded(values, newBinding("oc_a", "甲", "claude")), values);
+  const second = withBindingAdded(values, newBinding("oc_b", "乙", "claude"));
+  assert.deepEqual(second.chats.map((chat) => chat.chatId), ["oc_a", "oc_b"]);
+  const removed = withoutBinding(second, "oc_a");
+  assert.deepEqual(removed.chats.map((chat) => chat.chatId), ["oc_b"]);
+  assert.equal(withoutBinding(removed, "oc_a"), removed);
+  assert.equal(findBinding(removed, "oc_a"), undefined);
+  assert.equal(findBinding(removed, "oc_b")?.chatName, "乙");
+});
+
+test("people go onto a list once, and a name already known there is kept", () => {
+  const values = withUserAdded(
+    botValuesSchema.parse({}),
+    "oc_x",
+    "allowedUsers",
+    [
+      { openId: "ou_1", name: "张敏" },
+      { openId: "ou_2" },
+    ],
+  );
+  // That chat is not bound, so nothing changed.
+  assert.equal(values.chats.length, 0);
+  const bound = withBindingAdded(values, newBinding("oc_x", "甲", "claude"));
+  const added = withUserAdded(withUserAdded(bound, "oc_x", "allowedUsers", [{ openId: "ou_1", name: "张敏" }]), "oc_x", "allowedUsers", [
+    { openId: "ou_1", name: "" },
+    { openId: "ou_2" },
+  ]);
+  assert.deepEqual(added.chats[0].allowedUsers, [
+    { openId: "ou_1", name: "张敏" },
+    { openId: "ou_2", name: "" },
+  ]);
+  // The other list is its own.
+  assert.deepEqual(added.chats[0].issueAcceptUsers, []);
+  const removed = withUserRemoved(added, "oc_x", "allowedUsers", "ou_1");
+  assert.deepEqual(removed.chats[0].allowedUsers, [{ openId: "ou_2", name: "" }]);
+});
+
+test("open_ids are read out of a box whatever separates them, and one that is not an open_id is named", () => {
+  assert.deepEqual(readOpenIds(" ou_a, ou_b，ou_c；ou_a\nou_d "), { openIds: ["ou_a", "ou_b", "ou_c", "ou_d"] });
+  assert.deepEqual(readOpenIds("   "), { openIds: [] });
+  assert.deepEqual(readOpenIds("ou_a on_123"), { problem: "open_id 应以 ou_ 开头：on_123" });
+});
+
+test("a name is found for an open_id from any list on the page or from the chat's members", () => {
+  const values = withUserAdded(
+    withBindingAdded(botValuesSchema.parse({}), newBinding("oc_a", "甲", "claude")),
+    "oc_a",
+    "issueAcceptUsers",
+    [{ openId: "ou_1", name: "李伟" }],
+  );
+  const names = knownNames(values, [{ openId: "ou_2", name: "王芳" }]);
+  assert.equal(names.get("ou_1"), "李伟");
+  assert.equal(names.get("ou_2"), "王芳");
+  assert.equal(names.has("ou_9"), false);
+});
+
+test("what a save sends is trimmed and carries nothing empty or twice", () => {
+  const binding: ChatBinding = {
+    ...newBinding(" oc_a ", " 甲 ", " claude "),
+    allowedUsers: [
+      { openId: " ou_1 ", name: " 张敏 " },
+      { openId: "ou_1", name: "张敏" },
+      { openId: " ", name: "空的" },
+    ],
+    issueAcceptUsers: [{ openId: "ou_9", name: "" }],
+    issueReactionEmojis: [" OK ", "OK", "", "DONE"],
+    replyInstruction: "  简短  ",
+    issueBaseToken: " bascn123 ",
+  };
+  const sent = normalize(botValuesSchema.parse({ appId: " cli_x ", chats: [binding] }));
+  assert.equal(sent.appId, "cli_x");
+  const chat = sent.chats[0];
+  assert.equal(chat.chatId, " oc_a ", "the id is the server's key and is not touched");
+  assert.equal(chat.provider, "claude");
+  assert.equal(chat.chatName, "甲");
+  assert.deepEqual(chat.allowedUsers, [{ openId: "ou_1", name: "张敏" }]);
+  assert.deepEqual(chat.issueAcceptUsers, [{ openId: "ou_9", name: "" }]);
+  assert.deepEqual(chat.issueReactionEmojis, ["OK", "DONE"]);
+  assert.equal(chat.replyInstruction, "简短");
+  assert.equal(chat.issueBaseToken, "bascn123");
+});
+
+test("a provider is found by its id or by the model-qualified id a binding stores", () => {
+  assert.equal(findProvider([provider], "claude")?.label, "Claude");
+  assert.equal(findProvider([provider], "claude/opus")?.id, "claude");
+  assert.equal(findProvider([provider], "dsh"), undefined);
+});
+
+test("the model a binding runs on is its own pick, else the provider's default", () => {
+  assert.equal(findModel(provider, "sonnet")?.id, "sonnet");
+  assert.equal(findModel(provider, "")?.id, "opus");
+  // A pick the provider no longer has is the default, not a model that is not there.
+  assert.equal(findModel(provider, "gone")?.id, "opus");
+  assert.equal(findModel(undefined, "opus"), undefined);
+  assert.equal(permissionLabel(provider, "plan"), "计划");
+  assert.equal(permissionLabel(provider, ""), "默认");
+  assert.equal(permissionLabel(provider, "mode-x"), "mode-x");
+});
+
+test("the model list leads with the provider's default and names it", () => {
+  assert.deepEqual(modelChoices(provider), [
+    { value: "", label: "默认（Opus 5.5）" },
+    { value: "opus", label: "Opus 5.5" },
+    { value: "sonnet", label: "Sonnet 5" },
+  ]);
+  assert.deepEqual(modelChoices(undefined), [{ value: "", label: "默认" }]);
+  assert.equal(modelSummary(provider, ""), "默认（Opus 5.5）");
+  assert.equal(modelSummary(provider, "sonnet"), "Sonnet 5");
+  // 「默认」 is the first option, not a value missing from the list.
+  assert.equal(modelSummary(provider, "gone"), "gone（不在列表里）");
+});
+
+test("a chat without a usable provider or model is said to need attention", () => {
+  assert.deepEqual(bindingFacts({ provider: "", model: "" }, [provider]), {
+    provider: "未选择 Provider",
+    model: "",
+    problem: "还没有选 Provider，这个会话里的 @ 不会被处理",
+    short: "未选 Provider",
+  });
+  const gone = bindingFacts({ provider: "zcode", model: "glm" }, [provider]);
+  assert.equal(gone.provider, "zcode");
+  assert.equal(gone.short, "Provider 不可用");
+  const lostModel = bindingFacts({ provider: "claude", model: "haiku" }, [provider]);
+  assert.equal(lostModel.provider, "Claude");
+  assert.equal(lostModel.model, "haiku（不在列表里）");
+  assert.equal(lostModel.short, "模型不可用");
+  const fine = bindingFacts({ provider: "claude/opus", model: "" }, [provider]);
+  assert.equal(fine.provider, "Claude");
+  assert.equal(fine.model, "默认（Opus 5.5）");
+  assert.equal(fine.problem, null);
+  assert.equal(bindingFacts({ provider: "claude", model: "sonnet" }, [provider]).model, "Sonnet 5");
+});
+
+test("the add dialog offers the chats no binding covers, and says who a direct chat is with", () => {
+  const values = botValuesSchema.parse({ chats: [newBinding("oc_bound", "已绑定", "claude")] });
+  const offered = addableChats(
+    values,
+    [
+      { chatId: "oc_bound", name: "已绑定" },
+      { chatId: "oc_group", name: "" },
+    ],
+    [
+      { chatId: "oc_bound", chatType: "p2p", lastSeenAt: 1, peerName: "已绑定" },
+      { chatId: "oc_p2p", chatType: "p2p", lastSeenAt: 2, peerName: "王芳", peerDepartment: "研发部", peerOrganization: "某某公司" },
+      { chatId: "oc_p2p_id", chatType: "p2p", lastSeenAt: 3, peerOpenId: "ou_123" },
+      { chatId: "oc_room", chatType: "topic_group", lastSeenAt: 4 },
+    ],
+  );
+  assert.deepEqual(
+    offered.map((chat) => [chat.chatId, chat.label, chat.note, chat.chatName]),
+    [
+      ["oc_group", "oc_group", undefined, ""],
+      ["oc_p2p", "单聊 · 王芳", "研发部 · 某某公司 · 最近有人给机器人发过消息", "王芳"],
+      ["oc_p2p_id", "单聊 oc_p2p_id", "open_id ou_123 · 最近有人给机器人发过消息", ""],
+      ["oc_room", "会话 oc_room", "最近有人给机器人发过消息", ""],
+    ],
+  );
+  // A tenant that starts the department path is not said twice.
+  const repeated = addableChats(values, [], [
+    { chatId: "oc_p2p", chatType: "p2p", lastSeenAt: 2, peerName: "王芳", peerDepartment: "某某公司研发部", peerOrganization: "某某公司" },
+  ]);
+  assert.equal(repeated[0].note, "某某公司研发部 · 最近有人给机器人发过消息");
+});
+
+test("what the listener is doing is a word and a tone, and stopped covers every state", () => {
+  assert.deepEqual(consumerLabel(status()), { text: "监听中", tone: "success" });
+  assert.deepEqual(consumerLabel(status({ consumerState: "starting" })), { text: "连接中…", tone: "warning" });
+  assert.deepEqual(consumerLabel(status({ consumerState: "retrying" })), { text: "重试中", tone: "danger" });
+  assert.deepEqual(consumerLabel(status({ consumerState: "stopped" })), { text: "未运行 · 没有绑定", tone: "neutral" });
+  assert.deepEqual(consumerLabel(status({ enabled: false, consumerState: "ready" })), { text: "已停止 · 未启用", tone: "neutral" });
+  assert.deepEqual(consumerLabel(status({ consumerState: "elsewhere" as LarkBotStatus["consumerState"] })), { text: "elsewhere", tone: "neutral" });
+});
+
+test("the line under the title counts what the bot has going on", () => {
+  const values = botValuesSchema.parse({ chats: [newBinding("oc_a", "甲", "claude"), newBinding("oc_b", "乙", "claude")] });
+  assert.equal(workload(null, values), "2 个会话");
+  assert.equal(workload(status(), values), "2 个会话");
+  assert.equal(
+    workload(
+      status({
+        pendingQuestions: 3,
+        sessions: [
+          { chatId: "oc_a", topicKey: "t1", agentId: null, busy: true, queued: 1 },
+          { chatId: "oc_b", topicKey: "t2", agentId: "a", busy: false, queued: 0 },
+          { chatId: "oc_b", topicKey: "t3", agentId: "b", busy: true, queued: 0 },
+        ],
+      }),
+      values,
+    ),
+    "2 个会话 · 2 个话题处理中 · 3 个问题待回答",
+  );
+});
+
+test("where the app in use came from", () => {
+  assert.equal(appSource(status({ currentAppId: "cli_app" }), { appId: "", appSecret: "" }), "lark-cli 当前应用");
+  assert.equal(appSource(status({ currentAppId: "cli_app" }), { appId: "cli_app", appSecret: "s" }), "插件保存的凭证");
+  assert.equal(appSource(status({ currentAppId: "cli_other" }), { appId: "cli_app", appSecret: "s" }), "lark-cli 当前应用");
+  assert.equal(appSource(status({ currentAppId: null }), { appId: "cli_app", appSecret: "s" }), "已填写，尚未生效");
+  assert.equal(appSource(status({ currentAppId: null }), { appId: "", appSecret: "" }), "未配置");
+});
+
+test("how a chat's ledger stands", () => {
+  const none = { issueBaseToken: "" };
+  const linked = { issueBaseToken: "bascn1" };
+  assert.deepEqual(ledgerState(none, undefined), { text: "未配置", tone: "neutral" });
+  assert.deepEqual(ledgerState(linked, undefined), { text: "未验证", tone: "warning" });
+  assert.deepEqual(ledgerState(none, { state: "ready", baseUrl: null, baseToken: "bascn1", tableId: "tbl1", error: null, missingFields: [] }), { text: "已就绪", tone: "success" });
+  assert.deepEqual(ledgerState(none, { state: "creating", baseUrl: null, baseToken: null, tableId: null, error: null, missingFields: [] }), { text: "创建中…", tone: "warning" });
+  assert.deepEqual(ledgerState(none, { state: "error", baseUrl: null, baseToken: null, tableId: null, error: "坏了", missingFields: [] }), { text: "需要处理", tone: "danger" });
+});
+
+test("what is missing from a table is said once, and the column the plugin makes itself is told apart", () => {
+  assert.equal(issueMissingFieldHint([]), "");
+  assert.equal(issueMissingFieldHint(["负责人"]), "表里缺少字段：负责人。到 Base 里补齐，或清除配置后重建。");
+  assert.equal(issueMissingFieldHint(["聊天记录"]), "「聊天记录」列会在首次同步聊天时自动补建。");
+  assert.equal(
+    issueMissingFieldHint(["负责人", "聊天记录"]),
+    "表里缺少字段：负责人。到 Base 里补齐，或清除配置后重建。 「聊天记录」列会在首次同步聊天时自动补建。",
+  );
+});
+
+test("who accepts when the list of extra acceptors is empty", () => {
+  assert.equal(defaultAcceptors({ issueAcceptRequester: true, issueAcceptAllowedUsers: true }), "额外验收人留空时由提出人和允许 @ 的成员验收。");
+  assert.equal(defaultAcceptors({ issueAcceptRequester: false, issueAcceptAllowedUsers: true }), "额外验收人留空时由允许 @ 的成员验收。");
+  assert.equal(
+    defaultAcceptors({ issueAcceptRequester: false, issueAcceptAllowedUsers: false }),
+    "额外验收人留空时没有人能验收，只能到 Base 里手动改状态。",
+  );
+});
+
+test("settings that do not read as the schema say so instead of coming back half-made", () => {
+  const whole = readValues({});
+  assert.equal("values" in whole && whole.values.maxReplyChars, 4000);
+  const broken = readValues({ maxReplyChars: 1 });
+  assert.equal("values" in broken, false);
+  assert.match(("error" in broken ? broken.error : ""), /已保存的设置无效/);
+});
+
+test("a binding keeps the schema's list of emojis it accepts by default", () => {
+  assert.deepEqual(newBinding("oc_a", "甲", "claude").issueReactionEmojis, [...DEFAULT_ISSUE_REACTION_EMOJIS]);
+});
+
+test("saves go out one at a time, in the order they were made", async () => {
+  const queue = createSaveQueue();
+  const seen: string[] = [];
+  let answer: () => void = () => {};
+  const first = queue.add(async () => {
+    seen.push("first out");
+    await new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    seen.push("first back");
+    return { ok: true };
+  });
+  const second = queue.add(async () => {
+    seen.push("second out");
+    return { ok: true };
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  // The second waits for the first to come back.
+  assert.deepEqual(seen, ["first out"]);
+  answer();
+  assert.deepEqual(await Promise.all([first, second]), [{ ok: true }, { ok: true }]);
+  assert.deepEqual(seen, ["first out", "first back", "second out"]);
+});
+
+test("a save waiting behind one that fails is not sent, and says so", async () => {
+  const queue = createSaveQueue();
+  const sent: string[] = [];
+  let answer: () => void = () => {};
+  const failed = queue.add(async () => {
+    await new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    return { ok: false, error: "设置已被其他端修改，已重新加载，请再次操作" };
+  });
+  // Made while the first was out: by the time it could go, the page shows the server's copy again.
+  const waiting = queue.add(async () => {
+    sent.push("waiting");
+    return { ok: true };
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  answer();
+  assert.equal((await failed).ok, false);
+  assert.deepEqual(await waiting, { ok: false, error: "前一次保存没有成功，这次的改动没有发出" });
+  assert.deepEqual(sent, []);
+});
+
+test("a failure ends the saves behind it until it has been dealt with; then the next one goes out", async () => {
+  const queue = createSaveQueue();
+  await queue.add(async () => ({ ok: false, error: "保存失败" }));
+  // Still the same failure: nothing goes out behind it.
+  assert.equal((await queue.add(async () => ({ ok: true }))).ok, false);
+  // Said, and the page put back on the server's copy.
+  queue.startOver();
+  assert.deepEqual(await queue.add(async () => ({ ok: true })), { ok: true });
+});
+
+test("a save that throws does not keep the next one from going out", async () => {
+  const queue = createSaveQueue();
+  assert.deepEqual(await queue.add(async () => { throw new Error("boom"); }), { ok: false, error: "boom" });
+  assert.deepEqual(await queue.add(async () => ({ ok: true })), { ok: true });
+});
