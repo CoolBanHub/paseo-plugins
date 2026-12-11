@@ -1,103 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Dimensions, Text, View } from "react-native";
-import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
+// The toolbar's filters: branch, author, date range and path. Each is a
+// control in the toolbar that opens a dialog on the kit's; the dialog hugs
+// what it lists, and each control stays lit while its filter is in effect.
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ActivityIndicator, Text, View } from "react-native";
+import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { useRpc } from "@getpaseo/plugin/client";
-import { hashStringColor, mixWithBackground } from "./colors";
+import { hashStringColor, statusText } from "./colors";
 import { isDateKey } from "./format";
 import type { AuthorIdentity } from "./identity";
-import { HoverPressable, MONO_FONT, useInputMetrics, useTouchLayout, type PanelTheme } from "./parts";
+import { Button, DialogFooter, Icon, IconButton, Notice, SearchField, TextField, alpha, mono, nums, radius, transition, type, useKit } from "./kit";
+import { Dialog, HoverPressable, ToolButton, rowWash } from "./parts";
 import { gitPathsRpc } from "../shared/contracts";
 import type { BranchesResult, PathsResult, StatusResult, TagsResult } from "../shared/types";
 
-
-/** Fit a dialog inside the current window; keeps phones from clipping. */
-export function dialogWidth(max: number): number {
-  const screen = Dimensions.get("window").width;
-  return Math.max(240, Math.min(max, screen - 28));
-}
-
-function dialogHeight(max: number): number {
-  const screen = Dimensions.get("window").height;
-  return Math.min(max, Math.max(280, screen * 0.64));
-}
-
-/** The pill every filter control in the toolbar is made of. */
-export function DropdownChip({
-  theme,
-  icon,
-  label,
-  active,
-  maxWidth = 190,
-  onPress,
-}: {
-  theme: PanelTheme;
-  icon: string;
-  label: string;
-  active: boolean;
-  maxWidth?: number;
-  onPress: () => void;
-}) {
-  const touch = useTouchLayout();
-  return (
-    <HoverPressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      onPress={onPress}
-      style={({ hovered }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 4,
-        borderWidth: 1,
-        borderColor: active ? theme.colors.accent : theme.colors.border,
-        borderRadius: 6,
-        paddingHorizontal: touch ? 8 : 6,
-        paddingVertical: touch ? 7 : 4,
-        backgroundColor: active
-          ? mixWithBackground(theme.colors.accent, theme.colors.surface0, 0.88)
-          : theme.colors.surface1,
-        maxWidth,
-      })}
-    >
-      <Icon name={icon} size={touch ? 12 : 11} color={active ? theme.colors.accent : theme.colors.foregroundMuted} />
-      <Text
-        numberOfLines={1}
-        style={{
-          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-          fontSize: touch ? 11.5 : 10.5,
-          flexShrink: 1,
-        }}
-      >
-        {label}
-      </Text>
-      <Icon name="ChevronDown" size={touch ? 12 : 11} color={theme.colors.foregroundMuted} />
-    </HoverPressable>
-  );
-}
-
-function ClearButton({ theme, label, onPress }: { theme: PanelTheme; label: string; onPress: () => void }) {
-  const box = useTouchLayout() ? 26 : 18;
-  return (
-    <HoverPressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      onPress={onPress}
-      hitSlop={4}
-      style={({ hovered }) => ({
-        width: box,
-        height: box,
-        borderRadius: 4,
-        alignItems: "center",
-        justifyContent: "center",
-        backgroundColor: hovered ? theme.colors.surface2 : "transparent",
-      })}
-    >
-      <Icon name="X" size={box > 18 ? 13 : 11} color={theme.colors.foregroundMuted} />
-    </HoverPressable>
-  );
-}
-
+/** One row of a list to pick one thing from: a branch, an author, a folder. */
 export function OptionRow({
-  theme,
   icon,
   label,
   detail,
@@ -106,7 +23,6 @@ export function OptionRow({
   onPress,
   trailing,
 }: {
-  theme: PanelTheme;
   icon?: string;
   label: string;
   detail?: string;
@@ -115,42 +31,88 @@ export function OptionRow({
   onPress: () => void;
   trailing?: boolean;
 }) {
-  const tint = color ?? theme.colors.foregroundMuted;
-  const touch = useTouchLayout();
+  const c = useKit();
+  const tint = color ? statusText(color, c.text, c.light) : c.muted;
   return (
     <HoverPressable
       accessibilityRole="button"
       accessibilityLabel={label}
+      aria-checked={selected}
       onPress={onPress}
       style={({ hovered }) => ({
         flexDirection: "row",
         alignItems: "center",
-        gap: 8,
+        gap: 10,
+        minHeight: 32,
         paddingHorizontal: 8,
-        paddingVertical: touch ? 10 : 6,
-        borderRadius: 6,
-        backgroundColor: selected
-          ? mixWithBackground(tint, theme.colors.surface0, 0.86)
-          : hovered
-            ? theme.colors.surface1
-            : "transparent",
+        borderRadius: radius.control,
+        ...transition,
+        backgroundColor: selected ? c.selectedWash : rowWash(c, hovered),
       })}
     >
       {icon ? (
-        <Icon name={icon} size={touch ? 14 : 12} color={tint} />
+        <Icon name={icon} size={14} color={tint} />
       ) : (
-        <View style={{ width: touch ? 9 : 8, height: touch ? 9 : 8, borderRadius: 4, backgroundColor: tint }} />
+        <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: tint }} />
       )}
-      <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: touch ? 12.5 : 11, flex: 1 }}>
+      <Text numberOfLines={1} style={{ ...type.body, flex: 1, color: c.text }}>
         {label}
       </Text>
-      {detail ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 10, fontFamily: MONO_FONT }}>{detail}</Text>
-      ) : null}
-      {selected ? <Icon name="Check" size={touch ? 14 : 12} color={theme.colors.accent} /> : null}
-      {trailing && !selected ? <Icon name="ChevronRight" size={touch ? 14 : 12} color={theme.colors.foregroundMuted} /> : null}
+      {/* On the wash of the selected row the muted color is a shade short of 4.5:1. */}
+      {detail ? <Text style={{ ...type.small, ...mono, color: selected ? c.mutedOnTint : c.muted }}>{detail}</Text> : null}
+      {selected ? <Icon name="Check" size={14} color={c.accent} /> : null}
+      {trailing && !selected ? <Icon name="ChevronRight" size={14} color={c.muted} /> : null}
     </HoverPressable>
   );
+}
+
+/** A filter's control in the toolbar, with the cross that clears it while it is in effect. */
+function FilterControl({
+  label,
+  accessibilityLabel,
+  icon,
+  leading,
+  active,
+  clearLabel,
+  onClear,
+  onPress,
+}: {
+  label: string;
+  accessibilityLabel?: string;
+  icon?: string;
+  /** Something drawn before the label in place of an icon, e.g. an author's dot. */
+  leading?: ReactNode;
+  active: boolean;
+  clearLabel: string;
+  onClear: () => void;
+  onPress: () => void;
+}) {
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+      <ToolButton
+        label={label}
+        accessibilityLabel={accessibilityLabel}
+        icon={icon}
+        leading={leading}
+        active={active}
+        maxWidth={190}
+        onPress={onPress}
+      />
+      {active ? <IconButton icon="X" label={clearLabel} size={20} iconSize={12} onPress={onClear} /> : null}
+    </View>
+  );
+}
+
+/** The name of a group inside a list, e.g. 「本地（9）」. */
+function GroupLabel({ children }: { children: ReactNode }) {
+  const c = useKit();
+  return <Text style={{ ...type.label, color: c.muted, paddingHorizontal: 8, paddingTop: 8 }}>{children}</Text>;
+}
+
+/** What a list has to say when nothing in it matches. */
+function NothingHere({ children }: { children: ReactNode }) {
+  const c = useKit();
+  return <Text style={{ ...type.body, color: c.muted, paddingVertical: 8 }}>{children}</Text>;
 }
 
 // ---------------------------------------------------------------------------
@@ -158,14 +120,12 @@ export function OptionRow({
 // ---------------------------------------------------------------------------
 
 export function BranchScopeDropdown({
-  theme,
   branches,
   tags,
   status,
   scope,
   onChange,
 }: {
-  theme: PanelTheme;
   branches: BranchesResult | null;
   tags: TagsResult | null;
   status: StatusResult | null;
@@ -174,133 +134,85 @@ export function BranchScopeDropdown({
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const input = useInputMetrics();
   const needle = query.trim().toLowerCase();
   const match = (name: string) => needle.length === 0 || name.toLowerCase().includes(needle);
   const locals = (branches?.locals ?? []).filter((branch) => match(branch.shortName));
   const remotes = (branches?.remotes ?? []).filter((branch) => match(branch.shortName));
   const tagList = (tags?.tags ?? []).filter((tag) => match(tag.shortName));
-  const label =
-    scope === "ALL" ? "所有分支" : scope.replace(/^refs\/(heads|remotes|tags)\//, "");
+  const label = scope === "ALL" ? "所有分支" : scope.replace(/^refs\/(heads|remotes|tags)\//, "");
+  const pick = (ref: string) => {
+    onChange(ref);
+    setOpen(false);
+  };
 
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-      <DropdownChip
-        theme={theme}
+    <>
+      <FilterControl
         icon="GitBranch"
         label={label}
         active={scope !== "ALL"}
+        clearLabel="清除分支筛选"
+        onClear={() => onChange("ALL")}
         onPress={() => {
           setQuery("");
           setOpen(true);
         }}
       />
-      {scope !== "ALL" ? (
-        <ClearButton theme={theme} label="清除分支筛选" onPress={() => onChange("ALL")} />
-      ) : null}
 
-      <Modal
-        open={open}
-        onOpenChange={setOpen}
-        title="按分支筛选"
-        icon={<Icon name="GitBranch" size={16} color={theme.colors.accent} />}
-      >
-        <Modal.Content scrollable>
-          <View style={{ paddingVertical: 6, gap: 8, width: dialogWidth(440) }}>
-            <TextInput
-              value={query}
-              onChangeText={setQuery}
-              placeholder="搜索分支…"
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={{
-                color: theme.colors.foreground,
-                fontSize: input.fontSize,
-                backgroundColor: theme.colors.surface1,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                paddingHorizontal: 8,
-                paddingVertical: input.paddingVertical,
-              }}
+      <Dialog open={open} onOpenChange={setOpen} title="按分支筛选" icon="GitBranch" footer={() => null}>
+        <SearchField value={query} onChange={setQuery} placeholder="搜索分支…" />
+        <View style={{ gap: 2 }}>
+          <OptionRow
+            icon="GitMerge"
+            label="所有分支"
+            detail={`${(branches?.locals.length ?? 0) + (branches?.remotes.length ?? 0)} 个引用`}
+            selected={scope === "ALL"}
+            onPress={() => pick("ALL")}
+          />
+          {locals.length > 0 ? <GroupLabel>本地（{locals.length}）</GroupLabel> : null}
+          {locals.map((branch) => (
+            <OptionRow
+              key={branch.name}
+              label={branch.shortName}
+              color={hashStringColor(branch.name)}
+              detail={
+                branch.isCurrent
+                  ? "当前"
+                  : branch.ahead || branch.behind
+                    ? [branch.ahead ? `领先 ${branch.ahead}` : "", branch.behind ? `落后 ${branch.behind}` : ""].filter(Boolean).join("、")
+                    : undefined
+              }
+              selected={scope === branch.name}
+              onPress={() => pick(branch.name)}
             />
-            <View style={{ gap: 2 }}>
-              <OptionRow
-                theme={theme}
-                icon="GitMerge"
-                label="所有分支"
-                detail={`${(branches?.locals.length ?? 0) + (branches?.remotes.length ?? 0)} 个引用`}
-                selected={scope === "ALL"}
-                onPress={() => {
-                  onChange("ALL");
-                  setOpen(false);
-                }}
-              />
-              {locals.length > 0 ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, paddingHorizontal: 8, paddingTop: 6 }}>
-                  本地（{locals.length}）
-                </Text>
-              ) : null}
-              {locals.map((branch) => (
-                <OptionRow
-                  key={branch.name}
-                  theme={theme}
-                  label={branch.shortName}
-                  color={hashStringColor(branch.name)}
-                  detail={branch.isCurrent ? "当前" : branch.ahead ? `↑${branch.ahead}${branch.behind ? ` ↓${branch.behind}` : ""}` : undefined}
-                  selected={scope === branch.name}
-                  onPress={() => {
-                    onChange(branch.name);
-                    setOpen(false);
-                  }}
-                />
-              ))}
-              {remotes.length > 0 ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, paddingHorizontal: 8, paddingTop: 6 }}>
-                  远程（{remotes.length}）
-                </Text>
-              ) : null}
-              {remotes.map((branch) => (
-                <OptionRow
-                  key={branch.name}
-                  theme={theme}
-                  label={branch.shortName}
-                  color={hashStringColor(branch.name)}
-                  selected={scope === branch.name}
-                  onPress={() => {
-                    onChange(branch.name);
-                    setOpen(false);
-                  }}
-                />
-              ))}
-              {tagList.length > 0 ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, paddingHorizontal: 8, paddingTop: 6 }}>
-                  标签（{tagList.length}）
-                </Text>
-              ) : null}
-              {tagList.map((tag) => (
-                <OptionRow
-                  key={tag.name}
-                  theme={theme}
-                  icon="Tag"
-                  label={tag.shortName}
-                  detail={tag.commitHash.slice(0, 7)}
-                  selected={scope === tag.name}
-                  onPress={() => {
-                    onChange(tag.name);
-                    setOpen(false);
-                  }}
-                />
-              ))}
-              {locals.length === 0 && remotes.length === 0 && tagList.length === 0 ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, paddingVertical: 6 }}>
-                  {status?.ok === false ? "读取分支失败" : "没有匹配的分支"}
-                </Text>
-              ) : null}
-            </View>
-          </View>
-        </Modal.Content>
-      </Modal>
-    </View>
+          ))}
+          {remotes.length > 0 ? <GroupLabel>远程（{remotes.length}）</GroupLabel> : null}
+          {remotes.map((branch) => (
+            <OptionRow
+              key={branch.name}
+              label={branch.shortName}
+              color={hashStringColor(branch.name)}
+              selected={scope === branch.name}
+              onPress={() => pick(branch.name)}
+            />
+          ))}
+          {tagList.length > 0 ? <GroupLabel>标签（{tagList.length}）</GroupLabel> : null}
+          {tagList.map((tag) => (
+            <OptionRow
+              key={tag.name}
+              icon="Tag"
+              label={tag.shortName}
+              detail={tag.commitHash.slice(0, 7)}
+              selected={scope === tag.name}
+              onPress={() => pick(tag.name)}
+            />
+          ))}
+          {locals.length === 0 && remotes.length === 0 && tagList.length === 0 ? (
+            <NothingHere>{status?.ok === false ? "读取分支失败" : "没有匹配的分支"}</NothingHere>
+          ) : null}
+        </View>
+      </Dialog>
+    </>
   );
 }
 
@@ -309,20 +221,18 @@ export function BranchScopeDropdown({
 // ---------------------------------------------------------------------------
 
 export function AuthorDropdown({
-  theme,
   authors,
   value,
   onChange,
 }: {
-  theme: PanelTheme;
   authors: readonly AuthorIdentity[];
   /** Selected identity key (see identityKey); empty clears the filter. */
   value: string;
   onChange: (value: string) => void;
 }) {
+  const c = useKit();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const input = useInputMetrics();
   const needle = query.trim().toLowerCase();
   // Emails are searchable too, so one of several same-named identities can be picked by hand.
   const filtered = authors.filter(
@@ -332,104 +242,52 @@ export function AuthorDropdown({
   const active = value.length > 0;
   const selected = active ? authors.find((author) => author.key === value) : undefined;
   const selectedLabel = selected?.label ?? value;
-  const color = active ? hashStringColor(selectedLabel) : theme.colors.foregroundMuted;
+  const color = active ? statusText(hashStringColor(selectedLabel), c.text, c.light) : c.muted;
 
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-      <HoverPressable
-        accessibilityRole="button"
+    <>
+      <FilterControl
         accessibilityLabel={`按作者筛选（当前：${active ? selectedLabel : "全部"}）`}
+        label={active ? selectedLabel : "作者"}
+        leading={<View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: color }} />}
+        active={active}
+        clearLabel="清除作者筛选"
+        onClear={() => onChange("")}
         onPress={() => {
           setQuery("");
           setOpen(true);
         }}
-        style={({ hovered }) => ({
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          borderWidth: 1,
-          borderColor: active ? color : theme.colors.border,
-          borderRadius: 6,
-          paddingHorizontal: 6,
-          paddingVertical: 4,
-          backgroundColor: active
-            ? mixWithBackground(color, theme.colors.surface0, 0.85)
-            : hovered
-              ? theme.colors.surface2
-              : theme.colors.surface1,
-          maxWidth: 190,
-        })}
-      >
-        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: color }} />
-        <Text
-          numberOfLines={1}
-          style={{ color: active ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 10.5, flexShrink: 1 }}
-        >
-          {active ? selectedLabel : "作者"}
-        </Text>
-        <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
-      </HoverPressable>
-      {active ? <ClearButton theme={theme} label="清除作者筛选" onPress={() => onChange("")} /> : null}
+      />
 
-      <Modal
-        open={open}
-        onOpenChange={setOpen}
-        title="按作者筛选"
-        icon={<Icon name="User" size={16} color={theme.colors.accent} />}
-      >
-        <Modal.Content scrollable>
-          <View style={{ paddingVertical: 6, gap: 8, width: dialogWidth(420) }}>
-            <TextInput
-              value={query}
-              onChangeText={setQuery}
-              placeholder="搜索名字或邮箱…"
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={{
-                color: theme.colors.foreground,
-                fontSize: input.fontSize,
-                backgroundColor: theme.colors.surface1,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                paddingHorizontal: 8,
-                paddingVertical: input.paddingVertical,
+      <Dialog open={open} onOpenChange={setOpen} title="按作者筛选" icon="User" footer={() => null}>
+        <SearchField value={query} onChange={setQuery} placeholder="搜索名字或邮箱…" />
+        <View style={{ gap: 2 }}>
+          <OptionRow
+            label="全部作者"
+            detail={`${authors.reduce((sum, author) => sum + author.count, 0)} 条`}
+            selected={!active}
+            onPress={() => {
+              onChange("");
+              setOpen(false);
+            }}
+          />
+          {filtered.map((author) => (
+            <OptionRow
+              key={author.key}
+              label={author.label}
+              detail={`${author.count} 条`}
+              color={hashStringColor(author.label)}
+              selected={value === author.key}
+              onPress={() => {
+                onChange(author.key);
+                setOpen(false);
               }}
             />
-            <View style={{ gap: 2 }}>
-              <OptionRow
-                theme={theme}
-                label="全部作者"
-                detail={`${authors.reduce((sum, author) => sum + author.count, 0)} 条`}
-                selected={!active}
-                onPress={() => {
-                  onChange("");
-                  setOpen(false);
-                }}
-              />
-              {filtered.map((author) => (
-                <OptionRow
-                  key={author.key}
-                  theme={theme}
-                  label={author.label}
-                  detail={`${author.count} 条`}
-                  color={hashStringColor(author.label)}
-                  selected={value === author.key}
-                  onPress={() => {
-                    onChange(author.key);
-                    setOpen(false);
-                  }}
-                />
-              ))}
-              {filtered.length === 0 ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, paddingVertical: 6 }}>
-                  没有匹配的作者（列表来自已加载的提交）
-                </Text>
-              ) : null}
-            </View>
-          </View>
-        </Modal.Content>
-      </Modal>
-    </View>
+          ))}
+          {filtered.length === 0 ? <NothingHere>没有匹配的作者（列表来自已加载的提交）</NothingHere> : null}
+        </View>
+      </Dialog>
+    </>
   );
 }
 
@@ -473,18 +331,17 @@ function monthCells(year: number, month: number): CalendarCell[] {
 }
 
 export function DateRangeDropdown({
-  theme,
   from,
   to,
   onFrom,
   onTo,
 }: {
-  theme: PanelTheme;
   from: string;
   to: string;
   onFrom: (value: string) => void;
   onTo: (value: string) => void;
 }) {
+  const c = useKit();
   const [open, setOpen] = useState(false);
   const [cursor, setCursor] = useState(() => {
     const anchor = parseDay(from) ?? new Date();
@@ -533,180 +390,109 @@ export function DateRangeDropdown({
     }
   };
 
-  const label = active
-    ? `${from ? from.slice(5) : "…"} ~ ${to ? to.slice(5) : "…"}`
-    : "日期";
+  const label = active ? `${from ? from.slice(5) : "…"} ~ ${to ? to.slice(5) : "…"}` : "日期";
 
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-      <DropdownChip
-        theme={theme}
+    <>
+      <FilterControl
         icon="Calendar"
         label={label}
         active={active}
+        clearLabel="清除日期筛选"
+        onClear={() => setRange("", "")}
         onPress={() => {
           const anchor = parseDay(from) ?? new Date();
           setCursor({ year: anchor.getFullYear(), month: anchor.getMonth() });
           setOpen(true);
         }}
       />
-      {active ? <ClearButton theme={theme} label="清除日期筛选" onPress={() => setRange("", "")} /> : null}
 
-      <Modal
+      <Dialog
         open={open}
         onOpenChange={setOpen}
         title="按日期筛选（本地时间）"
-        icon={<Icon name="Calendar" size={16} color={theme.colors.accent} />}
+        icon="Calendar"
+        footer={() => (
+          <DialogFooter leading={<Text style={{ ...type.small, color: c.muted }}>先点起始日，再点结束日；单日只点一次后重复点当天即可</Text>}>
+            <Button tone="primary" label="完成" onPress={() => setOpen(false)} />
+          </DialogFooter>
+        )}
       >
-        <Modal.Content scrollable={false}>
-          <View style={{ paddingVertical: 8, gap: 10, width: dialogWidth(330) }}>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              {(
-                [
-                  ["今天", 0],
-                  ["昨天", 1],
-                  ["最近 7 天", 6],
-                  ["最近 30 天", 29],
-                  ["本月", "thisMonth" as const],
-                ] as const
-              ).map(([title, days]) => (
-                <HoverPressable
-                  key={title}
-                  accessibilityRole="button"
-                  accessibilityLabel={title}
-                  onPress={() => preset(days)}
-                  style={({ hovered }) => ({
-                    paddingHorizontal: 9,
-                    paddingVertical: 4,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: hovered ? theme.colors.surface1 : "transparent",
-                  })}
-                >
-                  <Text style={{ color: theme.colors.foreground, fontSize: 10.5 }}>{title}</Text>
-                </HoverPressable>
-              ))}
-            </View>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          {(
+            [
+              ["今天", 0],
+              ["昨天", 1],
+              ["最近 7 天", 6],
+              ["最近 30 天", 29],
+              ["本月", "thisMonth" as const],
+            ] as const
+          ).map(([title, days]) => (
+            <Button key={title} size="sm" tone="secondary" label={title} onPress={() => preset(days)} />
+          ))}
+        </View>
 
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-              <HoverPressable
-                accessibilityRole="button"
-                accessibilityLabel="上个月"
-                onPress={() => shiftMonth(-1)}
-                style={({ hovered }) => ({
-                  width: 26,
-                  height: 26,
-                  borderRadius: 6,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: hovered ? theme.colors.surface1 : "transparent",
-                })}
-              >
-                <Icon name="ChevronLeft" size={14} color={theme.colors.foregroundMuted} />
-              </HoverPressable>
-              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
-                {cursor.year} 年 {cursor.month + 1} 月
-              </Text>
-              <HoverPressable
-                accessibilityRole="button"
-                accessibilityLabel="下个月"
-                onPress={() => shiftMonth(1)}
-                style={({ hovered }) => ({
-                  width: 26,
-                  height: 26,
-                  borderRadius: 6,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: hovered ? theme.colors.surface1 : "transparent",
-                })}
-              >
-                <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
-              </HoverPressable>
-            </View>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+          <IconButton icon="ChevronLeft" label="上个月" onPress={() => shiftMonth(-1)} />
+          <Text style={{ ...type.body, fontWeight: "600", ...nums, color: c.text }}>
+            {cursor.year} 年 {cursor.month + 1} 月
+          </Text>
+          <IconButton icon="ChevronRight" label="下个月" onPress={() => shiftMonth(1)} />
+        </View>
 
-            <View>
-              <View style={{ flexDirection: "row" }}>
-                {WEEKDAYS.map((weekday) => (
-                  <View key={weekday} style={{ flex: 1, alignItems: "center", paddingVertical: 3 }}>
-                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>{weekday}</Text>
-                  </View>
-                ))}
+        <View>
+          <View style={{ flexDirection: "row" }}>
+            {WEEKDAYS.map((weekday) => (
+              <View key={weekday} style={{ flex: 1, alignItems: "center", paddingBottom: 4 }}>
+                <Text style={{ ...type.label, color: c.muted }}>{weekday}</Text>
               </View>
-              {Array.from({ length: 6 }, (_, week) => (
-                <View key={week} style={{ flexDirection: "row" }}>
-                  {cells.slice(week * 7, week * 7 + 7).map((cell) => {
-                    const isFrom = cell.key === from && from.length > 0;
-                    const isTo = cell.key === to && to.length > 0;
-                    const inRange =
-                      from.length > 0 && to.length > 0 && cell.key > from && cell.key < to;
-                    const isToday = cell.key === todayKey;
-                    const filled = isFrom || isTo;
-                    return (
-                      <HoverPressable
-                        key={cell.key}
-                        accessibilityRole="button"
-                        accessibilityLabel={cell.key}
-                        disabled={!cell.inMonth}
-                        onPress={() => pickDay(cell.key)}
-                        style={() => ({
-                          flex: 1,
-                          aspectRatio: 46 / 34,
-                          alignItems: "center",
-                          justifyContent: "center",
-                          borderRadius: 6,
-                          opacity: cell.inMonth ? 1 : 0.25,
-                          backgroundColor: filled
-                            ? theme.colors.accent
-                            : inRange
-                              ? mixWithBackground(theme.colors.accent, theme.colors.surface0, 0.82)
-                              : "transparent",
-                          borderWidth: isToday && !filled ? 1 : 0,
-                          borderColor: theme.colors.accent,
-                        })}
-                      >
-                        <Text
-                          style={{
-                            color: filled
-                              ? theme.colors.accentForeground
-                              : cell.inMonth
-                                ? theme.colors.foreground
-                                : theme.colors.foregroundMuted,
-                            fontSize: 11,
-                            fontFamily: MONO_FONT,
-                          }}
-                        >
-                          {cell.day}
-                        </Text>
-                      </HoverPressable>
-                    );
-                  })}
-                </View>
-              ))}
-            </View>
-
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-                先点起始日，再点结束日；单日只点一次后重复点当天即可
-              </Text>
-              <HoverPressable
-                accessibilityRole="button"
-                onPress={() => setOpen(false)}
-                style={({ hovered }) => ({
-                  paddingHorizontal: 14,
-                  paddingVertical: 6,
-                  borderRadius: 6,
-                  backgroundColor: theme.colors.accent,
-                  opacity: hovered ? 0.85 : 1,
-                })}
-              >
-                <Text style={{ color: theme.colors.accentForeground, fontSize: 11 }}>完成</Text>
-              </HoverPressable>
-            </View>
+            ))}
           </View>
-        </Modal.Content>
-      </Modal>
-    </View>
+          {Array.from({ length: 6 }, (_, week) => (
+            <View key={week} style={{ flexDirection: "row" }}>
+              {cells.slice(week * 7, week * 7 + 7).map((cell) => {
+                const isFrom = cell.key === from && from.length > 0;
+                const isTo = cell.key === to && to.length > 0;
+                const inRange = from.length > 0 && to.length > 0 && cell.key > from && cell.key < to;
+                const isToday = cell.key === todayKey;
+                const filled = isFrom || isTo;
+                return (
+                  <HoverPressable
+                    key={cell.key}
+                    accessibilityRole="button"
+                    accessibilityLabel={cell.key}
+                    disabled={!cell.inMonth}
+                    onPress={() => pickDay(cell.key)}
+                    style={({ hovered }) => ({
+                      flex: 1,
+                      aspectRatio: 46 / 34,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      borderRadius: radius.control,
+                      ...transition,
+                      opacity: cell.inMonth ? 1 : 0.4,
+                      backgroundColor: filled ? c.brand : inRange ? c.selectedWash : cell.inMonth ? rowWash(c, hovered) : "transparent",
+                      borderWidth: isToday && !filled ? 1 : 0,
+                      borderColor: c.accent,
+                    })}
+                  >
+                    <Text
+                      style={{
+                        ...type.body,
+                        ...mono,
+                        color: filled ? c.brandText : cell.inMonth ? c.text : c.muted,
+                      }}
+                    >
+                      {cell.day}
+                    </Text>
+                  </HoverPressable>
+                );
+              })}
+            </View>
+          ))}
+        </View>
+      </Dialog>
+    </>
   );
 }
 
@@ -714,23 +500,24 @@ export function DateRangeDropdown({
 // path browser
 // ---------------------------------------------------------------------------
 
+/** The dialog's list of a directory's entries gives up this much height before it scrolls. */
+const LIST_MAX_HEIGHT = 320;
+
 export function PathDropdown({
-  theme,
   repoPath,
   value,
   onChange,
 }: {
-  theme: PanelTheme;
   repoPath: string | null;
   value: string;
   onChange: (value: string) => void;
 }) {
+  const c = useKit();
   const [open, setOpen] = useState(false);
   const [dir, setDir] = useState("");
   const [result, setResult] = useState<PathsResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [manual, setManual] = useState("");
-  const input = useInputMetrics();
   const pathsRpc = useRpc(gitPathsRpc);
   const repoRef = useRef<string | null>(null);
 
@@ -774,221 +561,136 @@ export function PathDropdown({
   };
 
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-      <DropdownChip
-        theme={theme}
+    <>
+      <FilterControl
         icon="Folder"
         label={value.length > 0 ? value : "路径"}
         active={value.trim().length > 0}
+        clearLabel="清除路径筛选"
+        onClear={() => onChange("")}
         onPress={() => {
           setManual("");
           setOpen(true);
           if (result === null) void load("");
         }}
       />
-      {value.trim().length > 0 ? (
-        <ClearButton theme={theme} label="清除路径筛选" onPress={() => onChange("")} />
-      ) : null}
 
-      <Modal
+      <Dialog
         open={open}
         onOpenChange={setOpen}
         title="按路径筛选"
-        icon={<Icon name="Folder" size={16} color={theme.colors.accent} />}
-      >
-        <Modal.Content scrollable={false}>
-          <View style={{ paddingVertical: 8, gap: 8, width: dialogWidth(390), height: dialogHeight(430) }}>
-            {/* breadcrumb */}
-            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 2 }}>
-              <HoverPressable
-                accessibilityRole="button"
-                accessibilityLabel="仓库根目录"
-                onPress={() => void load("")}
-                style={({ hovered }) => ({
-                  paddingHorizontal: 6,
-                  paddingVertical: 2,
-                  borderRadius: 4,
-                  backgroundColor: hovered ? theme.colors.surface1 : "transparent",
-                })}
-              >
-                <Text style={{ color: theme.colors.accent, fontSize: 11 }}>仓库根目录</Text>
-              </HoverPressable>
-              {crumbs.map((crumb, index) => (
-                <View key={crumbs.slice(0, index + 1).join("/")} style={{ flexDirection: "row", alignItems: "center" }}>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}> / </Text>
-                  <HoverPressable
-                    accessibilityRole="button"
-                    accessibilityLabel={crumb}
-                    onPress={() => void load(crumbs.slice(0, index + 1).join("/"))}
-                    style={({ hovered }) => ({
-                      paddingHorizontal: 6,
-                      paddingVertical: 2,
-                      borderRadius: 4,
-                      backgroundColor: hovered ? theme.colors.surface1 : "transparent",
-                    })}
-                  >
-                    <Text style={{ color: theme.colors.accent, fontSize: 11, fontFamily: MONO_FONT }}>{crumb}</Text>
-                  </HoverPressable>
-                </View>
-              ))}
-              {dir.length > 0 ? (
-                <HoverPressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`选定当前目录 ${dir}`}
-                  onPress={() => select(dir)}
-                  style={({ hovered }) => ({
-                    marginLeft: 6,
-                    paddingHorizontal: 8,
-                    paddingVertical: 2,
-                    borderRadius: 4,
-                    borderWidth: 1,
-                    borderColor: theme.colors.accent,
-                    backgroundColor: hovered ? mixWithBackground(theme.colors.accent, theme.colors.surface0, 0.85) : "transparent",
-                  })}
-                >
-                  <Text style={{ color: theme.colors.accent, fontSize: 10 }}>选定此目录</Text>
-                </HoverPressable>
-              ) : null}
-            </View>
-
-            <View
-              style={{
-                flex: 1,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                padding: 4,
-              }}
-            >
-              {loading ? (
-                <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
-                  <ActivityIndicator color={theme.colors.foregroundMuted} />
-                </View>
-              ) : result?.ok ? (
-                <ModalList theme={theme} result={result} onLoad={load} onSelect={select} />
-              ) : (
-                <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 8 }}>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                    {result?.error ?? "读取目录失败"}
-                  </Text>
-                </View>
-              )}
-            </View>
-
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <TextInput
+        icon="Folder"
+        footer={() => (
+          <DialogFooter
+            leading={
+              <TextField
+                accessibilityLabel="手动输入的路径"
+                mono
                 value={manual}
                 onChangeText={setManual}
                 placeholder="或手动输入路径，如 src/"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={{
-                  color: theme.colors.foreground,
-                  fontSize: input.fontSize,
-                  fontFamily: MONO_FONT,
-                  backgroundColor: theme.colors.surface1,
-                  borderRadius: 6,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  paddingHorizontal: 8,
-                  paddingVertical: input.paddingVertical,
-                  flex: 1,
-                  minWidth: 0,
-                }}
+                wrapStyle={{ flex: 1, minWidth: 0 }}
               />
-              <HoverPressable
-                accessibilityRole="button"
-                accessibilityLabel="应用手动输入的路径"
-                disabled={manual.trim().length === 0}
-                onPress={() => select(manual.trim())}
-                style={({ hovered }) => ({
-                  paddingHorizontal: 12,
-                  paddingVertical: 6,
-                  borderRadius: 6,
-                  backgroundColor: theme.colors.accent,
-                  opacity: hovered ? 0.85 : 1,
-                })}
-              >
-                <Text style={{ color: theme.colors.accentForeground, fontSize: 11 }}>应用</Text>
-              </HoverPressable>
+            }
+          >
+            <Button tone="primary" label="应用" disabled={manual.trim().length === 0} onPress={() => select(manual.trim())} />
+          </DialogFooter>
+        )}
+      >
+        {/* breadcrumb */}
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 2 }}>
+          <Crumb label="仓库根目录" onPress={() => void load("")} mono />
+          {crumbs.map((crumb, index) => (
+            <View key={crumbs.slice(0, index + 1).join("/")} style={{ flexDirection: "row", alignItems: "center" }}>
+              <Text style={{ ...type.small, ...mono, color: c.muted }}> / </Text>
+              <Crumb label={crumb} mono onPress={() => void load(crumbs.slice(0, index + 1).join("/"))} />
             </View>
-          </View>
-        </Modal.Content>
-      </Modal>
-    </View>
+          ))}
+          {dir.length > 0 ? (
+            <Button size="sm" tone="secondary" label="选定此目录" onPress={() => select(dir)} />
+          ) : null}
+        </View>
+
+        <View
+          style={{
+            borderRadius: radius.control,
+            borderWidth: 1,
+            borderColor: c.line,
+            padding: 4,
+          }}
+        >
+          {loading ? (
+            <View style={{ paddingVertical: 32, alignItems: "center" }}>
+              <ActivityIndicator color={c.muted} />
+            </View>
+          ) : result?.ok ? (
+            <ScrollView style={{ maxHeight: LIST_MAX_HEIGHT }} nestedScrollEnabled>
+              <DirectoryList result={result} onLoad={load} onSelect={select} />
+            </ScrollView>
+          ) : (
+            <Notice tone="danger">{result?.error ?? "读取目录失败"}</Notice>
+          )}
+        </View>
+      </Dialog>
+    </>
   );
 }
 
-function ModalList({
-  theme,
+/** A step of the path the browser is in; pressing it goes back to that folder. */
+function Crumb({ label, onPress, mono: isMono }: { label: string; onPress: () => void; mono?: boolean }) {
+  const c = useKit();
+  return (
+    <HoverPressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={onPress}
+      style={({ hovered }) => ({
+        paddingHorizontal: 8,
+        paddingVertical: 4,
+        borderRadius: radius.control,
+        backgroundColor: rowWash(c, hovered),
+      })}
+    >
+      <Text style={{ ...type.body, ...(isMono ? mono : null), fontWeight: "600", color: c.accent }}>{label}</Text>
+    </HoverPressable>
+  );
+}
+
+function DirectoryList({
   result,
   onLoad,
   onSelect,
 }: {
-  theme: PanelTheme;
   result: PathsResult;
   onLoad: (dir: string) => void;
   onSelect: (path: string) => void;
 }) {
+  const c = useKit();
   return (
-    <ModalScrollView>
-      <View style={{ gap: 1 }}>
-        {result.dirs.map((name) => {
-          const fullPath = result.dir.length > 0 ? `${result.dir}/${name}` : name;
-          return (
-            <View key={fullPath} style={{ flexDirection: "row", alignItems: "center" }}>
-              <View style={{ flex: 1 }}>
-                <OptionRow
-                  theme={theme}
-                  icon="Folder"
-                  label={name}
-                  selected={false}
-                  onPress={() => onSelect(fullPath)}
-                />
-              </View>
-              <HoverPressable
-                accessibilityRole="button"
-                accessibilityLabel={`进入 ${name}`}
-                onPress={() => onLoad(fullPath)}
-                hitSlop={4}
-                style={({ hovered }) => ({
-                  width: 24,
-                  height: 24,
-                  borderRadius: 4,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: hovered ? theme.colors.surface2 : "transparent",
-                })}
-              >
-                <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} />
-              </HoverPressable>
+    <View style={{ gap: 1 }}>
+      {result.dirs.map((name) => {
+        const fullPath = result.dir.length > 0 ? `${result.dir}/${name}` : name;
+        return (
+          <View key={fullPath} style={{ flexDirection: "row", alignItems: "center" }}>
+            <View style={{ flex: 1 }}>
+              <OptionRow icon="Folder" label={name} selected={false} onPress={() => onSelect(fullPath)} />
             </View>
-          );
-        })}
-        {result.files.map((name) => (
-          <OptionRow
-            key={name}
-            theme={theme}
-            icon="FileText"
-            label={name}
-            selected={false}
-            onPress={() => onSelect(result.dir.length > 0 ? `${result.dir}/${name}` : name)}
-          />
-        ))}
-        {result.dirs.length === 0 && result.files.length === 0 ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, padding: 8 }}>
-            此目录下没有跟踪的文件
-          </Text>
-        ) : null}
-      </View>
-    </ModalScrollView>
-  );
-}
-
-function ModalScrollView({ children }: { children: React.ReactNode }) {
-  return (
-    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 4 }}>
-      {children}
-    </ScrollView>
+            <IconButton icon="ChevronRight" label={`进入 ${name}`} size={24} iconSize={14} onPress={() => onLoad(fullPath)} />
+          </View>
+        );
+      })}
+      {result.files.map((name) => (
+        <OptionRow
+          key={name}
+          icon="FileText"
+          label={name}
+          selected={false}
+          onPress={() => onSelect(result.dir.length > 0 ? `${result.dir}/${name}` : name)}
+        />
+      ))}
+      {result.dirs.length === 0 && result.files.length === 0 ? (
+        <Text style={{ ...type.body, color: c.muted, padding: 8 }}>此目录下没有跟踪的文件</Text>
+      ) : null}
+    </View>
   );
 }

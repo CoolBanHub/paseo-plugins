@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { useToast } from "@getpaseo/plugin/client/react-native";
 import {
   SettingsAction,
   SettingsInput,
   type SettingsInputHandle,
   SettingsSection,
   SettingsSwitch,
+  useToast,
 } from "@getpaseo/plugin/client/ui";
 import {
   gitProxySettingsRpc,

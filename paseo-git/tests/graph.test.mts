@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DESKTOP_GRAPH, PHONE_GRAPH, ROW_H, computeGraph, graphWidth, laneX, rowSegments } from "../client/graph.ts";
+import { DESKTOP_GRAPH, PHONE_GRAPH, ROOMY_GRAPH, ROW_H, computeGraph, graphWidth, laneX, rowSegments } from "../client/graph.ts";
 
 test("线性历史只有一条车道", () => {
   const commits = [
@@ -179,4 +179,31 @@ test("图谱宽度：车道间距随几何变化，并受最大宽度约束", ()
   assert.ok(graphWidth(1, PHONE_GRAPH) < graphWidth(1, DESKTOP_GRAPH), "手机单车道比桌面窄");
   assert.equal(graphWidth(30, DESKTOP_GRAPH), DESKTOP_GRAPH.maxWidth);
   assert.equal(graphWidth(30, PHONE_GRAPH), PHONE_GRAPH.maxWidth);
+});
+
+test("标准密度的图谱：行高 36、车道更宽，线段都不越出行", () => {
+  assert.equal(ROOMY_GRAPH.rowHeight, 36);
+  assert.ok(ROOMY_GRAPH.laneWidth > DESKTOP_GRAPH.laneWidth);
+  assert.equal(laneX(0, ROOMY_GRAPH), ROOMY_GRAPH.pad + ROOMY_GRAPH.laneWidth / 2);
+  assert.equal(graphWidth(2, ROOMY_GRAPH), ROOMY_GRAPH.pad * 2 + 2 * ROOMY_GRAPH.laneWidth);
+  assert.equal(graphWidth(40, ROOMY_GRAPH), ROOMY_GRAPH.maxWidth);
+
+  // 分支与合并的边在更高的行里画出来，斜线的高度不超过半行。
+  const commits = [
+    { hash: "m", parents: ["c2", "f"] },
+    { hash: "f", parents: ["c1"] },
+    { hash: "c2", parents: ["c1"] },
+    { hash: "c1", parents: [] },
+  ];
+  const graph = computeGraph(commits);
+  for (const row of graph.rows) {
+    const { verticals, diagonals } = rowSegments(row, ROOMY_GRAPH);
+    for (const segment of verticals) {
+      assert.ok(segment.top >= 0 && segment.top + segment.height <= ROOMY_GRAPH.rowHeight, "竖线段在行内");
+    }
+    for (const segment of diagonals) {
+      assert.equal(segment.toY, ROOMY_GRAPH.rowHeight, "斜线落到行底");
+      assert.ok(segment.fromY >= ROOMY_GRAPH.rowHeight / 2 - 1, "斜线从行中线以下开始");
+    }
+  }
 });

@@ -1,7 +1,14 @@
-import { createContext, useCallback, useContext, useState, type ReactNode } from "react";
-import { Platform, Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
-import { Icon, copyText, useToast } from "@getpaseo/plugin/client/react-native";
+// The panel's own small parts, drawn from the kit: the theme the host hands
+// down, the sizes every view takes from one Metrics, and the few controls the
+// kit has no exact counterpart for (a toolbar trigger, a tri-state box, a
+// checkbox row). Buttons, tags, inputs, notices and dialogs come from the kit.
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { copyText, useToast } from "@getpaseo/plugin/client/ui";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
+import { Dialog as KitDialog, Hoverable, Icon, KitProvider, type Palette, useKit } from "./kit";
+import { height, mono, nums, radius, space, transition, type } from "./kit";
+import { metricsFor, type Metrics } from "./metrics";
 
 export type PanelTheme = PluginHostProps["theme"];
 
@@ -15,10 +22,51 @@ export function useTouchLayout(): boolean {
   return useContext(TouchContext);
 }
 
-/** Font size and vertical padding of a text input: roomier where fingers do the typing. */
-export function useInputMetrics(): { fontSize: number; paddingVertical: number } {
-  const touch = useTouchLayout();
-  return touch ? { fontSize: 13, paddingVertical: 8 } : { fontSize: 11, paddingVertical: 5 };
+/** The sizes of the panel, as GitPanel computed them from its width and the density picked. */
+export const MetricsContext = createContext<Metrics>(metricsFor({ phone: false, density: "standard" }));
+
+export function useMetrics(): Metrics {
+  return useContext(MetricsContext);
+}
+
+/**
+ * What the panel's frame last provided. On a phone the host draws a dialog
+ * as a sheet, in a tree of its own, which does not hang below the frame: the
+ * kit's parts in it would fall back to the kit's default — its light colors,
+ * on a dark host — and the panel's sizes to the desktop's. (Measured: the
+ * rows of a filter sheet on a dark phone were dark on dark, its search box
+ * white.) So a dialog provides the three contexts again around what it
+ * holds; the frame says here on every render what they were.
+ */
+let frame: { theme: PanelTheme; metrics: Metrics; touch: boolean } | null = null;
+
+/** Said by the panel's frame on every render; see `InPanel`. */
+export function noteFrame(theme: PanelTheme, metrics: Metrics, touch: boolean): void {
+  frame = { theme, metrics, touch };
+}
+
+/** The panel's contexts again, around content the host draws outside the panel's tree. */
+export function InPanel({ children }: { children: ReactNode }) {
+  if (!frame) return <>{children}</>;
+  return (
+    <KitProvider theme={frame.theme}>
+      <MetricsContext.Provider value={frame.metrics}>
+        <TouchContext.Provider value={frame.touch}>{children}</TouchContext.Provider>
+      </MetricsContext.Provider>
+    </KitProvider>
+  );
+}
+
+/**
+ * The kit's dialog, with what it holds — its row of actions too — kept in
+ * the panel's contexts, wherever the host draws it.
+ */
+export function Dialog({ footer, children, ...rest }: ComponentProps<typeof KitDialog>) {
+  return (
+    <KitDialog {...rest} footer={(close) => <InPanel>{footer(close)}</InPanel>}>
+      <InPanel>{children}</InPanel>
+    </KitDialog>
+  );
 }
 
 /**
@@ -59,10 +107,18 @@ export function HoverPressable({
   ...rest
 }: {
   onPress?: () => void;
-  onHoverIn?: () => void;
-  onHoverOut?: () => void;
+  onHoverIn?: ComponentProps<typeof Pressable>["onHoverIn"];
+  onHoverOut?: ComponentProps<typeof Pressable>["onHoverOut"];
   style?: (state: HoverState) => StyleProp<ViewStyle>;
-} & Omit<React.ComponentProps<typeof Pressable>, "onPress" | "onHoverIn" | "onHoverOut" | "style">) {
+  /** State for assistive technology; the host reads these and not `accessibilityState`. */
+  "aria-checked"?: boolean | "mixed";
+  "aria-pressed"?: boolean;
+  "aria-busy"?: boolean;
+  "aria-expanded"?: boolean;
+} & Omit<
+  ComponentProps<typeof Pressable>,
+  "onPress" | "onHoverIn" | "onHoverOut" | "style" | "aria-checked" | "aria-pressed" | "aria-busy" | "aria-expanded"
+>) {
   const [hovered, setHovered] = useState(false);
   return (
     <Pressable
@@ -70,236 +126,362 @@ export function HoverPressable({
       onPress={onPress}
       onHoverIn={(event) => {
         setHovered(true);
-        onHoverIn?.();
+        onHoverIn?.(event);
       }}
       onHoverOut={(event) => {
         setHovered(false);
-        onHoverOut?.();
+        onHoverOut?.(event);
       }}
       style={style === undefined ? undefined : ({ pressed }) => style({ hovered, pressed })}
     />
   );
 }
 
-export function IconButton({
-  icon,
+/** The look of a row that can be pressed: lit while hovered, with the panel's rounded corners. */
+export function rowWash(c: Palette, hovered: boolean, pressed = false): string {
+  return pressed ? c.press : hovered ? c.hover : "transparent";
+}
+
+/** Room around a row, and the corners a hover lights up. */
+export function rowFrame(m: Metrics): ViewStyle {
+  return { paddingVertical: m.padY, paddingHorizontal: space.sm, borderRadius: radius.control };
+}
+
+/**
+ * A control of the panel's toolbars: a label between two icons, the height of
+ * a kit control, that opens something — a filter, a branch, a repository.
+ * Lit while its filter is in effect.
+ */
+export function ToolButton({
   label,
-  theme,
-  size = 15,
-  disabled = false,
+  icon,
+  leading,
+  after,
+  trailing = "ChevronDown",
   active = false,
+  mono: isMono = false,
+  maxWidth,
   onPress,
+  accessibilityLabel,
+  ...rest
 }: {
-  icon: string;
   label: string;
-  theme: PanelTheme;
-  size?: number;
-  disabled?: boolean;
+  icon?: string;
+  /** Something drawn in place of the icon, e.g. an author's colored dot. */
+  leading?: ReactNode;
+  /** Something drawn after the label, e.g. how far a branch is ahead of its upstream. */
+  after?: ReactNode;
+  /** A Lucide icon after the label; none for a control that is its own end. */
+  trailing?: string | null;
   active?: boolean;
+  mono?: boolean;
+  maxWidth?: number;
   onPress: () => void;
-}) {
-  const color = disabled ? theme.colors.foregroundMuted : theme.colors.foreground;
-  const box = useTouchLayout() ? 34 : 26;
+  accessibilityLabel?: string;
+} & Omit<ComponentProps<typeof Pressable>, "onPress" | "style" | "children">) {
+  const c = useKit();
+  const ink = active ? c.accent : c.muted;
   return (
     <HoverPressable
+      {...rest}
       accessibilityRole="button"
-      accessibilityLabel={label}
-      disabled={disabled}
+      accessibilityLabel={accessibilityLabel ?? label}
       onPress={onPress}
       style={({ hovered, pressed }) => ({
-        width: box,
-        height: box,
-        borderRadius: 6,
+        flexDirection: "row",
         alignItems: "center",
-        justifyContent: "center",
-        opacity: disabled ? 0.45 : 1,
-        backgroundColor: pressed
-          ? theme.colors.surface2
-          : hovered || active
-            ? theme.colors.surface2
-            : "transparent",
+        gap: 6,
+        height: height.sm,
+        paddingHorizontal: 8,
+        minWidth: 0,
+        maxWidth,
+        borderRadius: radius.control,
+        borderWidth: 1,
+        ...transition,
+        borderColor: active ? c.accent : hovered || pressed ? c.lineStrong : c.line,
+        backgroundColor: active ? c.selectedWash : pressed ? c.press : hovered ? c.hover : c.surface,
       })}
     >
-      <Icon name={icon} size={size} color={color} />
+      {leading ?? (icon ? <Icon name={icon} size={14} color={ink} /> : null)}
+      <Text
+        numberOfLines={1}
+        style={{ ...(isMono ? { ...type.small, fontFamily: mono.fontFamily } : type.small), color: active ? c.text : c.muted, flexShrink: 1 }}
+      >
+        {label}
+      </Text>
+      {after}
+      {trailing ? <Icon name={trailing} size={14} color={c.muted} /> : null}
     </HoverPressable>
   );
 }
 
+/**
+ * How far a branch is ahead of or behind its upstream: an arrow and the
+ * count, in the color of the direction — green for commits to push, the
+ * accent for commits to pull.
+ */
+export function Drift({ icon, count, color }: { icon: string; count: number; color: string }) {
+  return (
+    <View accessible accessibilityLabel={`${icon === "ArrowUp" ? "领先" : "落后"} ${count}`} style={{ flexDirection: "row", alignItems: "center", gap: 1, flexShrink: 0 }}>
+      <Icon name={icon} size={12} color={color} />
+      <Text style={{ ...type.label, fontWeight: "500", ...nums, color }}>{count}</Text>
+    </View>
+  );
+}
+
+const TIP_DELAY_MS = 350;
+
+/**
+ * The name of an icon-only control, shown under it after a moment of hover
+ * and while it holds the keyboard focus: what a screen reader reads is what
+ * the eye gets too. A phone has no hover and no focus ring, so there it shows
+ * nothing.
+ */
+export function Tip({ label, children }: { label: string; children: ReactNode }) {
+  const c = useKit();
+  const m = useMetrics();
+  const [shown, setShown] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (timer.current) clearTimeout(timer.current);
+  }, []);
+  if (m.phone) return <>{children}</>;
+  return (
+    <View
+      style={{ position: "relative" }}
+      onPointerEnter={() => {
+        timer.current = setTimeout(() => setShown(true), TIP_DELAY_MS);
+      }}
+      onPointerLeave={() => {
+        if (timer.current) clearTimeout(timer.current);
+        setShown(false);
+      }}
+      // The focus events bubble from the control inside.
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
+    >
+      {children}
+      {shown || focused ? (
+        <View
+          pointerEvents="none"
+          accessible
+          accessibilityLabel={label}
+          style={{
+            position: "absolute",
+            top: "100%",
+            left: 0,
+            marginTop: 4,
+            zIndex: 60,
+            paddingHorizontal: 8,
+            paddingVertical: 4,
+            borderRadius: radius.control,
+            borderWidth: 1,
+            borderColor: c.line,
+            backgroundColor: c.surface,
+            // The one place the panel draws a shadow: a layer above the panel.
+            shadowColor: c.text,
+            shadowOpacity: 0.18,
+            shadowRadius: 8,
+            shadowOffset: { width: 0, height: 3 },
+            elevation: 8,
+          }}
+        >
+          <Text numberOfLines={1} style={{ ...type.label, fontWeight: "500", color: c.text }}>{label}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/** The part of a key event this file reads. */
+type Key = { key: string; preventDefault(): void };
+
+/**
+ * Space for a pressable of a role other than "button": the host's pressable
+ * answers Enter for every role and leaves Space to the browser, which presses
+ * no plain view. The kit's pressable carries this for its checkbox row; the
+ * tri-state box is drawn here because it also says "mixed".
+ */
+function useSpaceKey(onPress: () => void) {
+  const held = useRef(false);
+  return {
+    onKeyDown: (event: Key) => {
+      // Held down, the key repeats: that is still the one press.
+      if (event.key !== " " || held.current) return;
+      event.preventDefault();
+      held.current = true;
+    },
+    onKeyUp: (event: Key) => {
+      if (event.key !== " " || !held.current) return;
+      held.current = false;
+      onPress();
+    },
+    onBlur: () => {
+      held.current = false;
+    },
+  };
+}
+
 /** A selection box: empty, ticked, or half-filled when only some of a group is ticked. */
 export function TriCheckbox({
-  theme,
   state,
   onPress,
   label,
 }: {
-  theme: PanelTheme;
   state: "none" | "some" | "all";
   onPress: () => void;
   /** What the control says about itself; a group's select-all box needs no label. */
   label?: string;
 }) {
-  const touch = useTouchLayout();
+  const c = useKit();
+  const m = useMetrics();
+  const side = m.box;
+  const space = useSpaceKey(onPress);
   return (
     <HoverPressable
-      accessibilityRole="button"
+      {...space}
+      accessibilityRole="checkbox"
       accessibilityLabel={label ?? (state === "all" ? "取消全选" : "全选")}
+      aria-checked={state === "some" ? "mixed" : state === "all"}
       onPress={onPress}
-      hitSlop={touch ? 6 : 4}
+      hitSlop={m.phone ? 8 : 6}
       style={() => ({
-        width: touch ? 18 : 13,
-        height: touch ? 18 : 13,
-        borderRadius: 3,
+        width: side,
+        height: side,
+        borderRadius: radius.tag,
         borderWidth: 1,
-        borderColor: state === "none" ? theme.colors.border : theme.colors.accent,
-        backgroundColor: state === "all" ? theme.colors.accent : "transparent",
+        ...transition,
+        borderColor: state === "none" ? c.lineStrong : c.brand,
+        backgroundColor: state === "all" ? c.brand : "transparent",
         alignItems: "center",
         justifyContent: "center",
       })}
     >
-      {state === "all" ? <Icon name="Check" size={touch ? 12 : 9} color={theme.colors.accentForeground} /> : null}
+      {state === "all" ? <Icon name="Check" size={12} color={c.brandText} /> : null}
       {state === "some" ? (
-        <View style={{ width: touch ? 10 : 7, height: touch ? 10 : 7, borderRadius: 2, backgroundColor: theme.colors.accent }} />
+        <View style={{ width: Math.round(side / 2), height: Math.round(side / 2), borderRadius: 2, backgroundColor: c.brand }} />
       ) : null}
     </HoverPressable>
   );
 }
 
-export function Chip({
+/**
+ * A checkbox with a label and a line of help under it; the whole row is the
+ * target. `danger` draws the box in red, for a tick that makes an operation
+ * reach further than it otherwise would.
+ */
+export function CheckRow({
   label,
-  color,
-  background,
-  theme,
-  fontSize = 9,
-  maxWidth,
-  onPress,
+  hint,
+  checked,
+  onChange,
+  danger = false,
 }: {
   label: string;
-  color: string;
-  background?: string;
-  theme: PanelTheme;
-  fontSize?: number;
-  maxWidth?: number;
-  onPress?: () => void;
+  /** A muted line under the label, saying what the toggle means. */
+  hint?: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  danger?: boolean;
 }) {
-  // A chip that reacts to a tap gets a finger-sized box; plain badges stay compact.
-  const roomy = useTouchLayout() && onPress !== undefined;
-  const body = (
-    <Text
-      numberOfLines={1}
-      style={{
-        color,
-        fontSize: roomy ? fontSize + 1 : fontSize,
-        fontFamily: MONO_FONT,
-        paddingHorizontal: roomy ? 7 : 4,
-        paddingVertical: roomy ? 5 : 1,
-      }}
+  const c = useKit();
+  const fill = danger ? c.danger : c.brand;
+  return (
+    // The kit's pressable: for a role other than "button" the host leaves Space to the browser, which presses no plain view.
+    <Hoverable
+      accessibilityRole="checkbox"
+      accessibilityLabel={label}
+      aria-checked={checked}
+      onPress={() => onChange(!checked)}
+      style={({ hovered }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 10,
+        alignSelf: "stretch",
+        paddingHorizontal: 8,
+        paddingVertical: 6,
+        borderRadius: radius.control,
+        ...transition,
+        backgroundColor: hovered ? c.hover : "transparent",
+      })}
     >
-      {label}
-    </Text>
+      <View
+        style={{
+          width: 16,
+          height: 16,
+          borderRadius: radius.tag,
+          borderWidth: 1,
+          ...transition,
+          borderColor: checked ? fill : c.lineStrong,
+          backgroundColor: checked ? fill : "transparent",
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        {checked ? <Icon name="Check" size={12} color={c.brandText} /> : null}
+      </View>
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <Text style={{ ...type.body, color: c.text }}>{label}</Text>
+        {hint ? <Text style={{ ...type.small, color: c.muted }}>{hint}</Text> : null}
+      </View>
+    </Hoverable>
   );
-  const container = {
-    borderRadius: 4,
-    backgroundColor: background ?? "transparent",
-    borderWidth: background ? 0 : 1,
-    borderColor: color,
-    maxWidth,
-    flexShrink: 0,
-  } as const;
-  if (onPress) {
-    return (
-      <HoverPressable accessibilityRole="button" onPress={onPress} style={() => container}>
-        {body}
-      </HoverPressable>
-    );
-  }
-  return <View style={container}>{body}</View>;
 }
 
+/** The title of a group of rows, folded and unfolded by it, with a count and room for a control before the title. */
 export function SectionHeader({
   title,
   count,
-  theme,
   expanded,
   onToggle,
   leading,
 }: {
   title: string;
   count?: number;
-  theme: PanelTheme;
   expanded: boolean;
   onToggle: () => void;
   /** Control between the chevron and the title, e.g. the select-all box of a section. */
   leading?: ReactNode;
 }) {
-  const touch = useTouchLayout();
+  const c = useKit();
+  const m = useMetrics();
   return (
     <HoverPressable
       accessibilityRole="button"
       accessibilityLabel={`${title}（${count ?? 0}）`}
+      aria-expanded={expanded}
       onPress={onToggle}
       style={({ hovered }) => ({
         flexDirection: "row",
         alignItems: "center",
-        gap: 2,
-        paddingVertical: touch ? 8 : 4,
-        paddingHorizontal: 6,
-        backgroundColor: hovered ? theme.colors.surface1 : "transparent",
-        borderRadius: 4,
+        gap: 6,
+        minHeight: height.sm,
+        paddingHorizontal: 8,
+        backgroundColor: rowWash(c, hovered),
+        borderRadius: radius.control,
       })}
     >
-      <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={12} color={theme.colors.foregroundMuted} />
+      <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={m.icon} color={c.muted} />
       {leading}
-      <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}>{title}</Text>
-      {typeof count === "number" ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>{count}</Text>
-      ) : null}
+      <Text style={{ ...type.label, color: c.text, flexShrink: 1 }}>{title}</Text>
+      {typeof count === "number" ? <Text style={{ ...type.label, ...nums, fontWeight: "400", color: c.muted }}>{count}</Text> : null}
     </HoverPressable>
   );
 }
 
-export function MetaRow({
-  label,
-  theme,
-  children,
-}: {
-  label: string;
-  theme: PanelTheme;
-  children: ReactNode;
-}) {
-  return (
-    <View style={{ flexDirection: "row", gap: 8, alignItems: "flex-start" }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, width: 58, flexShrink: 0 }}>
-        {label}
-      </Text>
-      <View style={{ flex: 1 }}>{children}</View>
-    </View>
-  );
-}
-
-// A single family string only matches one platform's lookup, so pick explicitly.
-export const MONO_FONT = Platform.select({
-  ios: "Menlo",
-  android: "monospace",
-  default: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-});
-
-export function StatText({
-  value,
-  kind,
-  theme,
-}: {
-  value: number;
-  kind: "add" | "del";
-  theme: PanelTheme;
-}) {
-  const touch = useTouchLayout();
+/** Lines added or removed, in the colors IDEA gives them. */
+export function StatText({ value, kind }: { value: number; kind: "add" | "del" }) {
+  const c = useKit();
+  const m = useMetrics();
   if (value <= 0) return null;
   return (
     <Text
       style={{
-        fontSize: touch ? 11.5 : 10,
-        fontFamily: MONO_FONT,
-        color: kind === "add" ? theme.colors.statusSuccess : theme.colors.statusDanger,
+        ...mono,
+        fontSize: m.meta,
+        lineHeight: type.small.lineHeight,
+        color: kind === "add" ? c.successText : c.dangerText,
       }}
     >
       {kind === "add" ? `+${value}` : `−${value}`}

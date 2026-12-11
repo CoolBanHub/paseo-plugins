@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
-import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
-import { hashStringColor } from "./colors";
+import { ScrollView } from "@getpaseo/plugin/client/ui";
+import { hashStringColor, statusText } from "./colors";
 import { MenuButton } from "./ContextMenu";
 import { BranchCreateDialog, ConfirmDialog, TagCreateDialog, TextInputDialog, WorktreeAddDialog } from "./dialogs";
 import { basename, dirname, formatRelativeTime } from "./format";
 import { buildDirTree, collectAllPaths, type FileTree } from "./filetree";
-import { Chip, HoverPressable, IconButton, MONO_FONT, SectionHeader, TriCheckbox, type PanelTheme, useInputMetrics, useTouchLayout } from "./parts";
+import { Button, Icon, IconButton, SearchField, Tag, mono, nums, radius, transition, type, useKit } from "./kit";
+import { Drift, HoverPressable, SectionHeader, Tip, TriCheckbox, rowFrame, rowWash, useMetrics } from "./parts";
 import type {
   BranchEntry,
   BranchesResult,
@@ -28,7 +29,6 @@ export interface BranchActions {
 }
 
 export function BranchPane({
-  theme,
   directory,
   status,
   branches,
@@ -52,7 +52,6 @@ export function BranchPane({
   onOpenChanges,
   repoPicker,
 }: {
-  theme: PanelTheme;
   directory: string;
   status: StatusResult | null;
   branches: BranchesResult | null;
@@ -108,9 +107,8 @@ export function BranchPane({
     setCheckedTagNames(new Set());
   }, [directory]);
 
-  // Phone-width panels get finger-sized controls and roomier rows.
-  const touch = useTouchLayout();
-  const input = useInputMetrics();
+  const c = useKit();
+  const m = useMetrics();
   const needle = filter.trim().toLowerCase();
   const matches = (name: string) => needle.length === 0 || name.toLowerCase().includes(needle);
 
@@ -201,87 +199,81 @@ export function BranchPane({
     { key: "rebase", label: `将当前分支变基到 ${branch.shortName}`, icon: "CornerRightUp", onPress: () => actions.onRebaseOnto(branch.shortName) },
   ];
 
+  const actionSize = m.phone ? 34 : 28;
   return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-      <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 6, gap: 6 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+    <View style={{ flex: 1, backgroundColor: c.bg }}>
+      <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 8, gap: 8 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            minHeight: 28,
+            // Above the rows under it: a tip of the action buttons opens downward, over them.
+            zIndex: 1,
+          }}
+        >
           {repoPicker ?? (
             <>
-              <Icon name="Folder" size={13} color={theme.colors.foregroundMuted} />
-              <Text
-                numberOfLines={1}
-                style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}
-              >
+              <Icon name="Folder" size={m.icon} color={c.muted} />
+              <Text numberOfLines={1} style={{ ...type.body, fontWeight: "600", color: c.text, flexShrink: 1 }}>
                 {basename(status?.root ?? directory)}
               </Text>
             </>
           )}
-          <View style={{ flexDirection: "row", marginLeft: "auto", gap: 2 }}>
+          <View style={{ flexDirection: "row", marginLeft: "auto" }}>
             {busy === "fetch" ? (
-              <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
+              <View style={{ width: actionSize, height: actionSize, alignItems: "center", justifyContent: "center" }}>
+                <ActivityIndicator size="small" color={c.muted} />
+              </View>
             ) : (
-              <IconButton icon="RefreshCw" label="获取远端更新" theme={theme} onPress={onFetch} />
+              <Tip label="获取远端更新">
+                <IconButton icon="RefreshCw" label="获取远端更新" size={actionSize} iconSize={m.icon} onPress={onFetch} />
+              </Tip>
             )}
-            <IconButton icon="Download" label="拉取并快进" theme={theme} disabled={busy !== null} onPress={onPull} />
-            <IconButton icon="Upload" label="推送当前分支" theme={theme} disabled={busy !== null} onPress={() => onPush(false)} />
-            <IconButton icon="RotateCw" label="刷新" theme={theme} disabled={busy !== null} onPress={onRefresh} />
+            <Tip label="拉取并快进">
+              <IconButton icon="Download" label="拉取并快进" size={actionSize} iconSize={m.icon} disabled={busy !== null} onPress={onPull} />
+            </Tip>
+            <Tip label="推送当前分支">
+              <IconButton icon="Upload" label="推送当前分支" size={actionSize} iconSize={m.icon} disabled={busy !== null} onPress={() => onPush(false)} />
+            </Tip>
+            <Tip label="刷新">
+              <IconButton icon="RotateCw" label="刷新" size={actionSize} iconSize={m.icon} disabled={busy !== null} onPress={onRefresh} />
+            </Tip>
           </View>
         </View>
 
         {status?.ok ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <Icon name="GitBranch" size={12} color={theme.colors.accent} />
-            <Text
-              numberOfLines={1}
-              style={{ color: theme.colors.foreground, fontSize: 11, fontFamily: MONO_FONT, flexShrink: 1 }}
-            >
+            <Icon name="GitBranch" size={m.icon} color={c.accent} />
+            <Text numberOfLines={1} style={{ ...type.small, ...mono, color: c.text, flexShrink: 1 }}>
               {status.detached ? `(${(status.head ?? "").slice(0, 8)} 分离头指针)` : status.currentBranch}
             </Text>
-            {status.ahead !== null && status.ahead > 0 ? (
-              <Text style={{ color: theme.colors.statusSuccess, fontSize: 10, fontFamily: MONO_FONT }}>↑{status.ahead}</Text>
-            ) : null}
-            {status.behind !== null && status.behind > 0 ? (
-              <Text style={{ color: theme.colors.accent, fontSize: 10, fontFamily: MONO_FONT }}>↓{status.behind}</Text>
-            ) : null}
+            {status.ahead !== null && status.ahead > 0 ? <Drift icon="ArrowUp" count={status.ahead} color={c.successText} /> : null}
+            {status.behind !== null && status.behind > 0 ? <Drift icon="ArrowDown" count={status.behind} color={c.accent} /> : null}
             {dirtyTotal > 0 ? (
-              <Chip label={`${dirtyTotal} 处改动`} color={theme.colors.foregroundMuted} theme={theme} fontSize={9} onPress={onOpenChanges} />
+              <Button size="sm" tone="secondary" label={`${dirtyTotal} 处改动`} onPress={onOpenChanges} />
             ) : null}
           </View>
         ) : null}
 
-        <TextInput
-          value={filter}
-          onChangeText={setFilter}
-          placeholder="筛选分支 / 标签 / worktree…"
-          placeholderTextColor={theme.colors.foregroundMuted}
-          style={{
-            color: theme.colors.foreground,
-            fontSize: input.fontSize,
-            backgroundColor: theme.colors.surface1,
-            borderRadius: 6,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            paddingHorizontal: 8,
-            paddingVertical: touch ? 8 : 4,
-          }}
-        />
+        <SearchField size="sm" value={filter} onChange={setFilter} placeholder="筛选分支 / 标签 / worktree…" />
       </View>
 
-      <ScrollView style={{ flex: 1, paddingHorizontal: 2 }} contentContainerStyle={{ paddingBottom: 8 }}>
+      <ScrollView style={{ flex: 1, paddingHorizontal: 4 }} contentContainerStyle={{ paddingBottom: 8 }}>
         {localTree.rootFiles.length + localTree.dirs.length + (currentBranch ? 1 : 0) + remoteTree.rootFiles.length + remoteTree.dirs.length + filteredTags.length + filteredWorktrees.length === 0 ? (
           <View style={{ padding: 12 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>没有匹配的分支</Text>
+            <Text style={{ ...type.body, color: c.muted }}>没有匹配的分支</Text>
           </View>
         ) : null}
 
-        <SectionRow theme={theme} title="本地" count={filteredLocals.length} expanded={localsExpanded} onToggle={() => setLocalsExpanded((v) => !v)}>
-          <IconButton icon="Plus" label="新建分支" theme={theme} size={13} disabled={busy !== null} onPress={() => setShowCreateBranch(true)} />
+        <SectionRow title="本地" count={filteredLocals.length} expanded={localsExpanded} onToggle={() => setLocalsExpanded((v) => !v)}>
+          <IconButton icon="Plus" label="新建分支" size={m.phone ? 32 : 24} iconSize={m.icon} disabled={busy !== null} onPress={() => setShowCreateBranch(true)} />
         </SectionRow>
         {localsExpanded ? (
           <>
             {currentBranch && matches(currentBranch.shortName) ? (
               <BranchRow
-                theme={theme}
                 branch={currentBranch}
                 isScope={scope === currentBranch.name}
                 detachedHead={status?.detached === true}
@@ -290,7 +282,6 @@ export function BranchPane({
               />
             ) : null}
             <BranchTreeSection
-              theme={theme}
               tree={localTree}
               scope={scope}
               head={status?.head ?? null}
@@ -303,11 +294,10 @@ export function BranchPane({
           </>
         ) : null}
 
-        <View style={{ height: 4 }} />
-        <SectionRow theme={theme} title="远程" count={filteredRemotes.length} expanded={remotesExpanded} onToggle={() => setRemotesExpanded((v) => !v)} />
+        <View style={{ height: 8 }} />
+        <SectionRow title="远程" count={filteredRemotes.length} expanded={remotesExpanded} onToggle={() => setRemotesExpanded((v) => !v)} />
         {remotesExpanded ? (
           <BranchTreeSection
-            theme={theme}
             tree={remoteTree}
             scope={scope}
             head={null}
@@ -320,9 +310,8 @@ export function BranchPane({
           />
         ) : null}
 
-        <View style={{ height: 4 }} />
+        <View style={{ height: 8 }} />
         <SectionRow
-          theme={theme}
           title="标签"
           count={filteredTags.length}
           expanded={tagsExpanded}
@@ -337,23 +326,29 @@ export function BranchPane({
           }
         >
           {checkedTags.length > 0 ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11 : 10, marginRight: 2 }}>已选 {checkedTags.length}</Text>
+            <Text style={{ ...type.label, fontWeight: "400", color: c.muted, marginRight: 2 }}>已选 {checkedTags.length}</Text>
           ) : null}
           <IconButton
             icon="Trash2"
             label={checkedTags.length > 0 ? `删除选中的 ${checkedTags.length} 个标签` : "删除选中的标签"}
-            theme={theme}
-            size={13}
+            size={m.phone ? 32 : 24}
+            iconSize={m.icon}
             disabled={busy !== null || checkedTags.length === 0}
             onPress={() => setDeleteTagTargets(checkedTags)}
           />
-          <IconButton icon="Plus" label="新建标签" theme={theme} size={13} disabled={busy !== null} onPress={() => setShowCreateTag(true)} />
+          <IconButton
+            icon="Plus"
+            label="新建标签"
+            size={m.phone ? 32 : 24}
+            iconSize={m.icon}
+            disabled={busy !== null}
+            onPress={() => setShowCreateTag(true)}
+          />
         </SectionRow>
         {tagsExpanded
           ? filteredTags.map((tag) => (
               <TagRow
                 key={tag.name}
-                theme={theme}
                 tag={tag}
                 isScope={scope === tag.name}
                 busy={busy !== null}
@@ -366,16 +361,29 @@ export function BranchPane({
             ))
           : null}
 
-        <View style={{ height: 4 }} />
-        <SectionRow theme={theme} title="Worktrees" count={filteredWorktrees.length} expanded={worktreesExpanded} onToggle={() => setWorktreesExpanded((v) => !v)}>
-          <IconButton icon="Eraser" label="清理失效的 worktree 记录" theme={theme} size={13} disabled={busy !== null} onPress={onPruneWorktrees} />
-          <IconButton icon="Plus" label="添加 Worktree" theme={theme} size={13} disabled={busy !== null} onPress={() => setShowAddWorktree(true)} />
+        <View style={{ height: 8 }} />
+        <SectionRow title="Worktrees" count={filteredWorktrees.length} expanded={worktreesExpanded} onToggle={() => setWorktreesExpanded((v) => !v)}>
+          <IconButton
+            icon="Eraser"
+            label="清理失效的 worktree 记录"
+            size={m.phone ? 32 : 24}
+            iconSize={m.icon}
+            disabled={busy !== null}
+            onPress={onPruneWorktrees}
+          />
+          <IconButton
+            icon="Plus"
+            label="添加 Worktree"
+            size={m.phone ? 32 : 24}
+            iconSize={m.icon}
+            disabled={busy !== null}
+            onPress={() => setShowAddWorktree(true)}
+          />
         </SectionRow>
         {worktreesExpanded
           ? filteredWorktrees.map((worktree) => (
               <WorktreeRow
                 key={worktree.path}
-                theme={theme}
                 worktree={worktree}
                 busy={busy !== null}
                 onRemove={worktree.isMain ? undefined : () => setRemoveWorktreeTarget(worktree)}
@@ -385,8 +393,7 @@ export function BranchPane({
       </ScrollView>
 
       <BranchCreateDialog
-        theme={theme}
-        open={showCreateBranch || createBranchFrom !== null}
+                open={showCreateBranch || createBranchFrom !== null}
         onOpenChange={(open) => {
           if (!open) {
             setShowCreateBranch(false);
@@ -397,8 +404,7 @@ export function BranchPane({
         onCreate={(name, startPoint, checkout) => onCreateBranch(name, startPoint, checkout)}
       />
       <TagCreateDialog
-        theme={theme}
-        open={showCreateTag || tagFromCommit !== null}
+                open={showCreateTag || tagFromCommit !== null}
         onOpenChange={(open) => {
           if (!open) {
             setShowCreateTag(false);
@@ -409,8 +415,7 @@ export function BranchPane({
         onCreate={(name, ref, message) => onCreateTag(name, ref, message)}
       />
       <TextInputDialog
-        theme={theme}
-        open={renameTarget !== null}
+                open={renameTarget !== null}
         onOpenChange={(open) => {
           if (!open) setRenameTarget(null);
         }}
@@ -425,16 +430,14 @@ export function BranchPane({
         }}
       />
       <WorktreeAddDialog
-        theme={theme}
-        open={showAddWorktree}
+                open={showAddWorktree}
         onOpenChange={setShowAddWorktree}
         parentDir={worktreeParent}
         onAdd={(path, newBranch, ref) => onAddWorktree(path, newBranch, ref)}
       />
 
       <ConfirmDialog
-        theme={theme}
-        open={deleteBranchTarget !== null}
+                open={deleteBranchTarget !== null}
         onOpenChange={(open) => {
           if (!open) setDeleteBranchTarget(null);
         }}
@@ -450,8 +453,7 @@ export function BranchPane({
         }}
       />
       <ConfirmDialog
-        theme={theme}
-        open={deleteTagTargets !== null}
+                open={deleteTagTargets !== null}
         onOpenChange={(open) => {
           if (!open) setDeleteTagTargets(null);
         }}
@@ -486,8 +488,7 @@ export function BranchPane({
         }}
       />
       <ConfirmDialog
-        theme={theme}
-        open={removeWorktreeTarget !== null}
+                open={removeWorktreeTarget !== null}
         onOpenChange={(open) => {
           if (!open) setRemoveWorktreeTarget(null);
         }}
@@ -531,7 +532,6 @@ function branchName(branch: LocalBranchEntry): string {
 
 /** Section header with trailing action buttons (create / prune). */
 function SectionRow({
-  theme,
   title,
   count,
   expanded,
@@ -539,7 +539,6 @@ function SectionRow({
   select,
   children,
 }: {
-  theme: PanelTheme;
   title: string;
   count: number;
   expanded: boolean;
@@ -552,12 +551,11 @@ function SectionRow({
     <View style={{ flexDirection: "row", alignItems: "center" }}>
       <View style={{ flex: 1, minWidth: 0 }}>
         <SectionHeader
-          theme={theme}
           title={title}
           count={count}
           expanded={expanded}
           onToggle={onToggle}
-          leading={select ? <TriCheckbox theme={theme} state={select.state} onPress={select.onPress} /> : undefined}
+          leading={select ? <TriCheckbox state={select.state} onPress={select.onPress} /> : undefined}
         />
       </View>
       {children}
@@ -565,8 +563,17 @@ function SectionRow({
   );
 }
 
+/** The second line under a name: when it last moved, what it tracks. */
+function SubLine({ children }: { children: ReactNode }) {
+  const c = useKit();
+  return (
+    <Text numberOfLines={1} style={{ ...type.label, fontWeight: "400", color: c.muted }}>
+      {children}
+    </Text>
+  );
+}
+
 function BranchTreeSection({
-  theme,
   tree,
   scope,
   head,
@@ -577,7 +584,6 @@ function BranchTreeSection({
   menuFor,
   remote = false,
 }: {
-  theme: PanelTheme;
   tree: FileTree<LocalBranchEntry | BranchEntry>;
   scope: string;
   head: string | null;
@@ -588,7 +594,8 @@ function BranchTreeSection({
   menuFor: (branch: LocalBranchEntry | BranchEntry) => { key: string; label: string; onPress: () => void }[];
   remote?: boolean;
 }) {
-  const touch = useTouchLayout();
+  const c = useKit();
+  const m = useMetrics();
   const renderDir = (dir: (typeof tree.dirs)[number], depth: number): ReactNode => {
     const collapsed = collapsedDirs.has(dir.path);
     const all = collectAllPaths({ rootFiles: [], dirs: [dir] });
@@ -597,24 +604,24 @@ function BranchTreeSection({
         <HoverPressable
           accessibilityRole="button"
           accessibilityLabel={`目录 ${dir.name}`}
+          aria-expanded={!collapsed}
           onPress={() => onToggleDir(dir.path)}
           style={({ hovered }) => ({
             flexDirection: "row",
             alignItems: "center",
             gap: 4,
-            paddingHorizontal: 8,
-            paddingVertical: touch ? 7 : 3,
-            borderRadius: 4,
-            marginLeft: 6 + depth * (touch ? 12 : 10),
-            backgroundColor: hovered ? theme.colors.surface1 : "transparent",
+            ...rowFrame(m),
+            marginLeft: 8 + depth * 10,
+            ...transition,
+            backgroundColor: rowWash(c, hovered),
           })}
         >
-          <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={touch ? 13 : 11} color={theme.colors.foregroundMuted} />
-          <Icon name="Folder" size={touch ? 13 : 11} color={theme.colors.foregroundMuted} />
-          <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 12 : 10.5, fontFamily: MONO_FONT, flexShrink: 1 }}>
+          <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={m.icon} color={c.muted} />
+          <Icon name="Folder" size={m.icon} color={c.muted} />
+          <Text numberOfLines={1} style={{ ...type.body, fontFamily: mono.fontFamily, color: c.text, flexShrink: 1 }}>
             {dir.name}
           </Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9, opacity: 0.7 }}>{all.length}</Text>
+          <Text style={{ ...type.label, fontWeight: "400", ...nums, color: c.muted }}>{all.length}</Text>
         </HoverPressable>
         {!collapsed ? (
           <View>
@@ -624,7 +631,6 @@ function BranchTreeSection({
               return (
                 <BranchRow
                   key={branch.name}
-                  theme={theme}
                   branch={branch as LocalBranchEntry}
                   isScope={scope === branch.name}
                   detachedHead={detached && head !== null && branch.hash === head}
@@ -649,7 +655,6 @@ function BranchTreeSection({
         return (
           <BranchRow
             key={branch.name}
-            theme={theme}
             branch={branch as LocalBranchEntry}
             isScope={scope === branch.name}
             detachedHead={detached && head !== null && branch.hash === head}
@@ -665,7 +670,6 @@ function BranchTreeSection({
 }
 
 function BranchRow({
-  theme,
   branch,
   isScope,
   detachedHead,
@@ -674,7 +678,6 @@ function BranchRow({
   onSelect,
   menuItems,
 }: {
-  theme: PanelTheme;
   branch: LocalBranchEntry;
   isScope: boolean;
   detachedHead: boolean;
@@ -683,7 +686,8 @@ function BranchRow({
   onSelect: () => void;
   menuItems: { key: string; label: string; onPress: () => void }[];
 }) {
-  const touch = useTouchLayout();
+  const c = useKit();
+  const m = useMetrics();
   const color = hashStringColor(branch.name);
   const ahead = !remote && !branch.isCurrent ? branch.ahead : null;
   const behind = !remote && !branch.isCurrent ? branch.behind : null;
@@ -691,60 +695,54 @@ function BranchRow({
     <HoverPressable
       accessibilityRole="button"
       accessibilityLabel={`分支 ${branch.shortName}`}
+      aria-pressed={isScope}
       onPress={onSelect}
       style={({ hovered, pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
         gap: 6,
         paddingHorizontal: 8,
-        paddingVertical: touch ? 7 : 4,
-        borderRadius: 4,
-        marginLeft: 6 + depth * (touch ? 12 : 10),
-        backgroundColor: pressed
-          ? theme.colors.surface2
-          : hovered || isScope
-            ? theme.colors.surface1
-            : "transparent",
+        paddingVertical: Math.max(2, m.padY - 2),
+        borderRadius: radius.control,
+        marginLeft: 6 + depth * 10,
+        ...transition,
+        backgroundColor: pressed ? c.press : isScope ? c.selectedWash : hovered ? c.hover : "transparent",
       })}
     >
-      <View style={{ width: touch ? 9 : 7, height: touch ? 9 : 7, borderRadius: 4, backgroundColor: color, flexShrink: 0 }} />
-      <View style={{ flexDirection: "column", flexShrink: 1, minWidth: 0 }}>
+      <View style={{ width: m.density === "compact" ? 7 : 8, height: m.density === "compact" ? 7 : 8, borderRadius: 4, backgroundColor: color, flexShrink: 0 }} />
+      <View style={{ flexDirection: "column", flexShrink: 1, minWidth: 0, gap: 1 }}>
         <Text
           numberOfLines={1}
           style={{
-            color: theme.colors.foreground,
-            fontSize: touch ? 12.5 : 11,
-            fontFamily: MONO_FONT,
+            ...mono,
+            fontSize: m.mono,
+            lineHeight: type.small.lineHeight,
+            color: c.text,
             fontWeight: branch.isCurrent ? "700" : "400",
           }}
         >
           {branch.shortName}
           {detachedHead ? " (HEAD)" : ""}
         </Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9 }}>
+        <SubLine>
           {formatRelativeTime(branch.date)}
           {branch.isCurrent && branch.upstream ? ` · ${branch.upstream}` : ""}
-        </Text>
+        </SubLine>
       </View>
       {branch.isCurrent ? (
-        <Icon name="Check" size={touch ? 14 : 12} color={theme.colors.accent} />
+        <Icon name="Check" size={m.icon} color={c.accent} />
       ) : (
         <>
-          {ahead !== null && ahead > 0 ? (
-            <Text style={{ color: theme.colors.statusSuccess, fontSize: touch ? 10.5 : 9, fontFamily: MONO_FONT }}>↑{ahead}</Text>
-          ) : null}
-          {behind !== null && behind > 0 ? (
-            <Text style={{ color: theme.colors.accent, fontSize: touch ? 10.5 : 9, fontFamily: MONO_FONT }}>↓{behind}</Text>
-          ) : null}
+          {ahead !== null && ahead > 0 ? <Drift icon="ArrowUp" count={ahead} color={c.successText} /> : null}
+          {behind !== null && behind > 0 ? <Drift icon="ArrowDown" count={behind} color={c.accent} /> : null}
         </>
       )}
-      <MenuButton theme={theme} label={`分支 ${branch.shortName} 的操作`} items={menuItems} size={touch ? 15 : 12} />
+      <MenuButton label={`分支 ${branch.shortName} 的操作`} icon="GitBranch" items={menuItems} />
     </HoverPressable>
   );
 }
 
 function TagRow({
-  theme,
   tag,
   isScope,
   busy,
@@ -754,7 +752,6 @@ function TagRow({
   onCheckout,
   onDelete,
 }: {
-  theme: PanelTheme;
   tag: TagEntry;
   isScope: boolean;
   busy: boolean;
@@ -765,83 +762,84 @@ function TagRow({
   onCheckout: () => void;
   onDelete: () => void;
 }) {
-  const touch = useTouchLayout();
-  const color = hashStringColor(tag.name);
+  const c = useKit();
+  const m = useMetrics();
+  const color = statusText(hashStringColor(tag.name), c.text, c.light);
+  const rowIcon = m.phone ? 32 : 24;
   return (
     <HoverPressable
       accessibilityRole="button"
       accessibilityLabel={`标签 ${tag.shortName}`}
+      aria-pressed={isScope}
       onPress={onSelect}
       style={({ hovered, pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
         gap: 6,
         paddingHorizontal: 8,
-        paddingVertical: touch ? 7 : 4,
-        borderRadius: 4,
+        paddingVertical: Math.max(2, m.padY - 2),
+        borderRadius: radius.control,
         marginLeft: 6,
-        backgroundColor: pressed
-          ? theme.colors.surface2
-          : hovered || isScope
-            ? theme.colors.surface1
-            : "transparent",
+        ...transition,
+        backgroundColor: pressed ? c.press : isScope ? c.selectedWash : hovered ? c.hover : "transparent",
       })}
     >
-      <TriCheckbox
-        theme={theme}
-        state={checked ? "all" : "none"}
-        label={`${checked ? "取消勾选" : "勾选"}标签 ${tag.shortName}`}
-        onPress={onToggle}
-      />
-      <Icon name="Tag" size={touch ? 13 : 11} color={color} />
-      <View style={{ flexDirection: "column", flexShrink: 1, minWidth: 0 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: touch ? 12.5 : 11, fontFamily: MONO_FONT, flexShrink: 1 }}>
+      <TriCheckbox state={checked ? "all" : "none"} label={`${checked ? "取消勾选" : "勾选"}标签 ${tag.shortName}`} onPress={onToggle} />
+      <Icon name="Tag" size={m.icon} color={color} />
+      <View style={{ flexDirection: "column", flexShrink: 1, minWidth: 0, gap: 1 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
+          <Text numberOfLines={1} style={{ ...mono, fontSize: m.mono, lineHeight: type.small.lineHeight, color: c.text, flexShrink: 1 }}>
             {tag.shortName}
           </Text>
-          {tag.annotated ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10 : 8.5 }}>附注</Text> : null}
+          {tag.annotated ? <Tag label="附注" /> : null}
         </View>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9 }} numberOfLines={1}>
+        <SubLine>
           {formatRelativeTime(tag.date)} · {tag.subject}
-        </Text>
+        </SubLine>
       </View>
-      <IconButton icon="LogIn" label={`检出标签 ${tag.shortName}`} theme={theme} size={13} disabled={busy} onPress={onCheckout} />
-      <IconButton icon="Trash2" label={`删除标签 ${tag.shortName}`} theme={theme} size={13} disabled={busy} onPress={onDelete} />
+      <IconButton icon="LogIn" label={`检出标签 ${tag.shortName}`} size={rowIcon} iconSize={m.icon} disabled={busy} onPress={onCheckout} />
+      <IconButton icon="Trash2" label={`删除标签 ${tag.shortName}`} size={rowIcon} iconSize={m.icon} disabled={busy} onPress={onDelete} />
     </HoverPressable>
   );
 }
 
 function WorktreeRow({
-  theme,
   worktree,
   busy,
   onRemove,
 }: {
-  theme: PanelTheme;
   worktree: WorktreeEntry;
   busy: boolean;
   onRemove?: () => void;
 }) {
+  const c = useKit();
+  const m = useMetrics();
   const branchShort = worktree.branch ? worktree.branch.replace(/^refs\/heads\//, "") : null;
-  const touch = useTouchLayout();
   const color = hashStringColor(worktree.branch ?? worktree.path);
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8, paddingVertical: touch ? 7 : 4, marginLeft: 6 }}>
-      <Icon name="Folder" size={touch ? 13 : 11} color={color} />
-      <View style={{ flexDirection: "column", flexShrink: 1, minWidth: 0 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: touch ? 12.5 : 11, fontFamily: MONO_FONT, flexShrink: 1 }}>
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        paddingHorizontal: 8,
+        paddingVertical: Math.max(2, m.padY - 2),
+        marginLeft: 6,
+      }}
+    >
+      <Icon name="Folder" size={m.icon} color={color} />
+      <View style={{ flexDirection: "column", flexShrink: 1, minWidth: 0, gap: 1 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
+          <Text numberOfLines={1} style={{ ...mono, fontSize: m.mono, lineHeight: type.small.lineHeight, color: c.text, flexShrink: 1 }}>
             {basename(worktree.path)}
           </Text>
-          {worktree.isMain ? <Chip label="主" color={theme.colors.accent} theme={theme} fontSize={8.5} /> : null}
-          {worktree.bare ? <Chip label="bare" color={theme.colors.foregroundMuted} theme={theme} fontSize={8.5} /> : null}
+          {worktree.isMain ? <Tag label="主" tone="accent" /> : null}
+          {worktree.bare ? <Tag label="bare" /> : null}
         </View>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9 }} numberOfLines={1}>
-          {worktree.detached || !worktree.branch ? `分离 ${worktree.head.slice(0, 8)}` : branchShort}
-        </Text>
+        <SubLine>{worktree.detached || !worktree.branch ? `分离 ${worktree.head.slice(0, 8)}` : branchShort}</SubLine>
       </View>
       {onRemove ? (
-        <IconButton icon="Trash2" label={`移除 worktree ${basename(worktree.path)}`} theme={theme} size={13} disabled={busy} onPress={onRemove} />
+        <IconButton icon="Trash2" label={`移除 worktree ${basename(worktree.path)}`} size={m.phone ? 32 : 24} iconSize={m.icon} disabled={busy} onPress={onRemove} />
       ) : null}
     </View>
   );

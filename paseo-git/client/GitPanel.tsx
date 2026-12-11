@@ -1,13 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
-import {
-  Icon,
-  Modal,
-  ScrollView,
-  TextInput,
-  useToast,
-} from "@getpaseo/plugin/client/react-native";
-import { useRpc, useWorkspace, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { useRpc, useSettings, useWorkspace, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { BranchPane, type BranchActions } from "./BranchPane";
 import { CommitList, type CommitActions } from "./CommitList";
 import { CommitDetails } from "./CommitDetails";
@@ -24,7 +18,11 @@ import {
   PathDropdown,
 } from "./filters";
 import { collectAuthors, identityKey } from "./identity";
-import { HoverPressable, IconButton, MONO_FONT, TouchContext, useTouchLayout, type PanelTheme } from "./parts";
+import { Button, EmptyState, Icon, Notice, SearchField, radius, transition, type, useKit } from "./kit";
+import { makePalette, paletteKey } from "./kit/palette";
+import { Drift, HoverPressable, InPanel, ToolButton, noteFrame, rowWash, useMetrics, type PanelTheme } from "./parts";
+import { metricsFor } from "./metrics";
+import { gitViewSettings, type Density } from "../shared/view";
 import {
   gitBranchCreateRpc,
   gitBranchDeleteRpc,
@@ -68,7 +66,7 @@ import type {
 
 const PAGE_SIZE = 300;
 const AUTO_REFRESH_MS = 45_000;
-/** Below this the branch pane folds into a modal and filters scroll horizontally. */
+/** Below this the branch pane folds into a modal of its own. */
 const NARROW_WIDTH = 640;
 /** Below this the commit list also drops the author column. */
 const MEDIUM_WIDTH = 860;
@@ -110,6 +108,27 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
   const revertRpc = useRpc(gitRevertRpc);
 
   const [mainTab, setMainTab] = useState<"log" | "changes">("log");
+  const view = useSettings(gitViewSettings);
+  const storedDensity: Density = view.status === "ready" ? view.values.density : "standard";
+  /** Picked and not confirmed by the store yet; shown at once, so the switch never waits for the save. */
+  const [pendingDensity, setPendingDensity] = useState<Density | null>(null);
+  const density = pendingDensity ?? storedDensity;
+  useEffect(() => {
+    if (pendingDensity !== null && storedDensity === pendingDensity) setPendingDensity(null);
+  }, [pendingDensity, storedDensity]);
+  const setDensity = useCallback(
+    (next: Density) => {
+      if (next === density || view.status !== "ready") return;
+      setPendingDensity(next);
+      void view.save({ density: next }, view.revision).then((saved) => {
+        if (!saved) {
+          setPendingDensity(null);
+          toast.error("密度没有保存下来，这个面板之外还是原来的设置");
+        }
+      });
+    },
+    [density, toast, view],
+  );
   const [panelWidth, setPanelWidth] = useState(0);
   const [panelHeight, setPanelHeight] = useState(0);
   /** Commit-details share of the panel height, drag-resizable on its top edge. */
@@ -735,51 +754,36 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
   const branchesInModal = layout.compact || narrow;
   // Until the panel is measured, the host's own idea of a compact layout decides.
   const phone = panelWidth > 0 ? panelWidth < PHONE_WIDTH : layout.compact;
+  // Above its own KitProvider (PanelFrame), so useKit() would hand back the kit's fallback colors,
+  // whatever the host's theme: the palette is made here the way the provider makes it.
+  const c = useMemo(() => makePalette(theme.colors), [paletteKey(theme.colors)]);
+  const metrics = useMemo(() => metricsFor({ phone, density }), [phone, density]);
 
   /** Opens the branch pane where it lives in a modal, labelled with where the branch stands. */
   const branchButton = branchesInModal ? (
-    <HoverPressable
-      accessibilityRole="button"
+    <ToolButton
+      icon="GitBranch"
+      label={status?.currentBranch ?? (status?.detached ? "分离头指针" : "…")}
+      trailing={null}
+      mono
+      maxWidth={phone ? 180 : undefined}
       accessibilityLabel="查看分支"
       onPress={() => setShowBranchesModal(true)}
-      style={({ hovered }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 4,
-        paddingHorizontal: 8,
-        paddingVertical: phone ? 6 : 4,
-        borderRadius: 6,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: hovered ? theme.colors.surface1 : "transparent",
-        // Beside the search on a phone the button yields to long branch names first.
-        alignSelf: phone ? "stretch" : undefined,
-        maxWidth: phone ? 180 : undefined,
-        flexShrink: phone ? 1 : undefined,
-        minWidth: 0,
-      })}
-    >
-      <Icon name="GitBranch" size={12} color={theme.colors.accent} />
-      <Text
-        numberOfLines={1}
-        style={{ color: theme.colors.foreground, fontSize: phone ? 11.5 : 11, fontFamily: MONO_FONT, flexShrink: 1 }}
-      >
-        {status?.currentBranch ?? (status?.detached ? "分离头指针" : "…")}
-      </Text>
-      {status?.ok && status.ahead !== null && status.ahead > 0 ? (
-        <Text style={{ color: theme.colors.statusSuccess, fontSize: 10, fontFamily: MONO_FONT }}>↑{status.ahead}</Text>
-      ) : null}
-      {status?.ok && status.behind !== null && status.behind > 0 ? (
-        <Text style={{ color: theme.colors.accent, fontSize: 10, fontFamily: MONO_FONT }}>↓{status.behind}</Text>
-      ) : null}
-    </HoverPressable>
+      after={
+        status?.ok ? (
+          <>
+            {status.ahead !== null && status.ahead > 0 ? <Drift icon="ArrowUp" count={status.ahead} color={c.successText} /> : null}
+            {status.behind !== null && status.behind > 0 ? <Drift icon="ArrowDown" count={status.behind} color={c.accent} /> : null}
+          </>
+        ) : null
+      }
+    />
   ) : null;
 
-  /** Narrow layouts keep the switcher in the tab bar; while a sequence banner fills that row it moves into the branch pane's header. */
-  const pickerInTabBar = branchesInModal && !sequenceActive;
+  /** Narrow layouts keep the repository switcher in the tab bar; wide ones have it in the branch pane's header. */
+  const pickerInTabBar = branchesInModal;
   const repoPicker = nestedRepos.length > 0 && repoPath ? (
     <RepoPicker
-      theme={theme}
       repos={nestedRepos}
       truncated={reposTruncated}
       value={repoPath}
@@ -792,7 +796,6 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
 
   const branchPane = directory ? (
     <BranchPane
-      theme={theme}
       directory={repoPath ?? directory}
       status={status}
       branches={branches}
@@ -821,73 +824,78 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
     />
   ) : null;
 
+  /** A merge, rebase, cherry-pick or revert in progress, above whatever the tab shows. */
+  const sequenceNotice = sequenceActive ? (
+    <View style={{ paddingHorizontal: 8, paddingTop: 8 }}>
+      <SequenceNotice sequence={sequenceActive} busy={busy !== null} onAction={onSequenceAction} />
+    </View>
+  ) : null;
+
   return (
-    <PanelFrame
-      theme={theme}
-      touch={phone}
-      onLayout={(width, height) => {
-        setPanelWidth(width);
-        setPanelHeight(height);
-      }}
-    >
+    <PanelFrame theme={theme} metrics={metrics} touch={phone} onLayout={(width, height) => {
+      setPanelWidth(width);
+      setPanelHeight(height);
+    }}>
       {/* Top tabs: log / working tree */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: 2,
-          paddingHorizontal: 6,
-          minHeight: phone ? 42 : 30,
+          gap: 4,
+          paddingHorizontal: 8,
+          minHeight: phone ? 44 : 36,
           borderBottomWidth: 1,
-          borderBottomColor: theme.colors.border,
+          borderBottomColor: c.line,
         }}
       >
-        <MainTab theme={theme} label="日志" icon="History" active={mainTab === "log"} onPress={() => setMainTab("log")} />
+        <MainTab label="日志" icon="History" active={mainTab === "log"} onPress={() => setMainTab("log")} />
         <MainTab
-          theme={theme}
           label="改动"
           icon="FileDiff"
           badge={dirtyCount > 0 ? dirtyCount : undefined}
           active={mainTab === "changes"}
           onPress={() => setMainTab("changes")}
         />
-        {sequenceActive ? (
-          <SequenceBanner theme={theme} sequence={sequenceActive} busy={busy !== null} onAction={onSequenceAction} />
-        ) : null}
         {pickerInTabBar && repoPicker ? (
           <View style={{ marginLeft: "auto", flexShrink: 0 }}>{repoPicker}</View>
         ) : null}
-        <View style={{ marginLeft: "auto", minWidth: 20, alignItems: "center", paddingRight: 4 }}>
-          {busy !== null && !sequenceActive ? (
-            <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
-          ) : null}
+        <View style={{ marginLeft: "auto", minWidth: 20, alignItems: "center" }}>
+          {busy !== null ? <ActivityIndicator size="small" color={c.muted} /> : null}
         </View>
       </View>
 
       <View style={{ flex: 1, flexDirection: "row", minWidth: 0 }}>
         {branchesInModal ? (
-          <Modal open={showBranchesModal} onOpenChange={setShowBranchesModal} title="分支" icon={<Icon name="GitBranch" size={16} color={theme.colors.accent} />}>
+          // The host's own modal, not the kit's dialog: on a narrow panel this is the whole branch pane, as tall as there is room.
+          <Modal open={showBranchesModal} onOpenChange={setShowBranchesModal} title="分支" icon={<Icon name="GitBranch" size={16} color={c.accent} />}>
             <Modal.Content scrollable={false} style={{ flex: 1 }}>
-              {branchPane}
+              {/* In the panel's contexts: on a phone the host draws this modal as a sheet, outside the panel's tree. */}
+              <InPanel>{branchPane}</InPanel>
             </Modal.Content>
           </Modal>
         ) : (
-          <View style={{ width: 248, borderRightWidth: 1, borderRightColor: theme.colors.border }}>{branchPane}</View>
+        <View style={{ width: 248, borderRightWidth: 1, borderRightColor: c.line }}>{branchPane}</View>
         )}
 
         <View style={{ flex: 1, flexDirection: "column", minWidth: 0 }}>
           {notARepo ? (
-            <EmptyState theme={theme} directory={directory ?? ""} nothingNested={nothingNested} />
-          ) : mainTab === "changes" ? (
-            <CommitPanel
-              theme={theme}
-              repoPath={repoPath}
-              compact={layout.compact || (panelWidth > 0 && panelWidth < STACK_WIDTH)}
-              refreshKey={commitRefreshKey}
-              sequenceKind={sequenceActive?.kind ?? "none"}
-              onMutated={() => void refresh({ quiet: true })}
-              onCommitAndPush={() => void onPush(false)}
+            <EmptyState
+              icon="Folder"
+              title="当前工作区不是 Git 仓库"
+              detail={`${directory ?? ""}${nothingNested ? "。两层内的子目录中也没有找到 Git 仓库。" : ""}`}
             />
+          ) : mainTab === "changes" ? (
+            <>
+              {sequenceNotice}
+              <CommitPanel
+                repoPath={repoPath}
+                compact={layout.compact || (panelWidth > 0 && panelWidth < STACK_WIDTH)}
+                refreshKey={commitRefreshKey}
+                sequenceKind={sequenceActive?.kind ?? "none"}
+                onMutated={() => void refresh({ quiet: true })}
+                onCommitAndPush={() => void onPush(false)}
+              />
+            </>
           ) : (
             <>
               {phone ? (
@@ -896,49 +904,26 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
                 <View
                   style={{
                     flexDirection: "column",
-                    gap: 7,
+                    gap: 8,
                     paddingHorizontal: 8,
                     paddingVertical: 8,
                     borderBottomWidth: 1,
-                    borderBottomColor: theme.colors.border,
+                    borderBottomColor: c.line,
                   }}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "stretch", gap: 6 }}>
+                  <View style={{ flexDirection: "row", alignItems: "stretch", gap: 8 }}>
                     {branchButton}
-                    <View
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        paddingLeft: 8,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
-                        borderRadius: 6,
-                        backgroundColor: theme.colors.surface1,
-                      }}
-                    >
-                      <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
-                      <TextInput
-                        value={search}
-                        onChangeText={setSearch}
-                        placeholder="搜索提交 / 作者 / 哈希…"
-                        placeholderTextColor={theme.colors.foregroundMuted}
-                        style={{ color: theme.colors.foreground, fontSize: 13, flex: 1, minWidth: 0, paddingVertical: 8 }}
-                      />
-                      {search.length > 0 ? (
-                        <IconButton icon="X" size={13} label="清除搜索" theme={theme} onPress={() => setSearch("")} />
-                      ) : null}
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <SearchField value={search} onChange={setSearch} placeholder="搜索提交 / 作者 / 哈希…" />
                     </View>
                   </View>
 
                   <ScrollView
                     horizontal
                     showsHorizontalScrollIndicator={false}
-                    contentContainerStyle={{ flexDirection: "row", alignItems: "center", columnGap: 6 }}
+                    contentContainerStyle={{ flexDirection: "row", alignItems: "center", columnGap: 8 }}
                   >
                     <BranchScopeDropdown
-                      theme={theme}
                       branches={branches}
                       tags={tags}
                       status={status}
@@ -947,103 +932,66 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
                     />
 
                     <AuthorDropdown
-                      theme={theme}
                       authors={authors.slice(0, 12)}
                       value={authorFilter}
                       onChange={(value) => setAuthorFilter(value === authorFilter ? "" : value)}
                     />
 
-                    <DateRangeDropdown theme={theme} from={dateFrom} to={dateTo} onFrom={setDateFrom} onTo={setDateTo} />
+                    <DateRangeDropdown from={dateFrom} to={dateTo} onFrom={setDateFrom} onTo={setDateTo} />
 
-                    <PathDropdown theme={theme} repoPath={repoPath} value={pathFilter} onChange={setPathFilter} />
+                    <PathDropdown repoPath={repoPath} value={pathFilter} onChange={setPathFilter} />
                   </ScrollView>
                 </View>
 
               ) : (
-                /* Toolbar — filters sit inline, like IDEA's Git Log filter bar. Narrow panels
-                   keep them on one horizontally scrollable row instead of wrapping into a
-                   second line. */
+                /* Toolbar — filters sit inline, like IDEA's Git Log filter bar. What does not fit
+                   wraps onto a next line: a row that scrolls sideways, without a scrollbar, hid
+                   the search field on panels of a medium width. */
                 <View
                   style={{
                     flexDirection: "row",
+                    flexWrap: "wrap",
                     alignItems: "center",
+                    columnGap: 8,
+                    rowGap: 8,
                     paddingHorizontal: 8,
-                    paddingVertical: 5,
+                    paddingVertical: 8,
                     borderBottomWidth: 1,
-                    borderBottomColor: theme.colors.border,
+                    borderBottomColor: c.line,
                   }}
                 >
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    style={{ flex: 1, minWidth: 0 }}
-                    contentContainerStyle={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      columnGap: 6,
-                      flexGrow: 1,
-                    }}
-                  >
-                    {branchButton}
+                  {branchButton}
 
-                    <BranchScopeDropdown
-                      theme={theme}
-                      branches={branches}
-                      tags={tags}
-                      status={status}
-                      scope={scope}
-                      onChange={(ref) => setScope(ref)}
-                    />
+                  <BranchScopeDropdown
+                    branches={branches}
+                    tags={tags}
+                    status={status}
+                    scope={scope}
+                    onChange={(ref) => setScope(ref)}
+                  />
 
-                    <AuthorDropdown
-                      theme={theme}
-                      authors={authors.slice(0, 12)}
-                      value={authorFilter}
-                      onChange={(value) => setAuthorFilter(value === authorFilter ? "" : value)}
-                    />
+                  <AuthorDropdown
+                    authors={authors.slice(0, 12)}
+                    value={authorFilter}
+                    onChange={(value) => setAuthorFilter(value === authorFilter ? "" : value)}
+                  />
 
-                    <DateRangeDropdown theme={theme} from={dateFrom} to={dateTo} onFrom={setDateFrom} onTo={setDateTo} />
+                  <DateRangeDropdown from={dateFrom} to={dateTo} onFrom={setDateFrom} onTo={setDateTo} />
 
-                    <PathDropdown theme={theme} repoPath={repoPath} value={pathFilter} onChange={setPathFilter} />
+                  <PathDropdown repoPath={repoPath} value={pathFilter} onChange={setPathFilter} />
 
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 4,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
-                        borderRadius: 6,
-                        paddingHorizontal: 6,
-                        paddingVertical: 4,
-                        backgroundColor: theme.colors.surface1,
-                        minWidth: 130,
-                        maxWidth: 230,
-                      }}
-                    >
-                      <Icon name="Search" size={11} color={theme.colors.foregroundMuted} />
-                      <TextInput
-                        value={search}
-                        onChangeText={setSearch}
-                        placeholder="搜索提交 / 作者 / 哈希…"
-                        placeholderTextColor={theme.colors.foregroundMuted}
-                        style={{
-                          color: theme.colors.foreground,
-                          fontSize: 11,
-                          paddingVertical: 1,
-                          width: narrow ? 110 : undefined,
-                          minWidth: 0,
-                        }}
-                      />
-                    </View>
-                  </ScrollView>
+                  <View style={{ flexBasis: 130, flexGrow: 1, flexShrink: 1, minWidth: 130, maxWidth: 230 }}>
+                    <SearchField size="sm" value={search} onChange={setSearch} placeholder="搜索提交 / 作者 / 哈希…" />
+                  </View>
 
                   <View style={{ minWidth: 20, alignItems: "center", marginLeft: 4 }}>
-                    {busy !== null ? <ActivityIndicator size="small" color={theme.colors.foregroundMuted} /> : null}
+                    {busy !== null ? <ActivityIndicator size="small" color={c.muted} /> : null}
                   </View>
                 </View>
 
               )}
+
+              {sequenceNotice}
 
               {/* Main area */}
               <View style={{ flex: 1, flexDirection: "column", minWidth: 0 }}>
@@ -1052,7 +1000,6 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
                   contentContainerStyle={narrow ? undefined : { minWidth: 560 }}
                 >
                   <CommitList
-                    theme={theme}
                     commits={visibleCommits}
                     selectedHash={selectedHash}
                     onSelect={setSelectedHash}
@@ -1064,12 +1011,12 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
                     actions={commitActions}
                     authorLabels={authorLabels}
                     widthMode={widthMode}
-                    phone={phone}
+                    density={density}
+                    onDensityChange={setDensity}
                   />
                 </ScrollView>
                 {selectedHash ? (
                   <CommitDetails
-                    theme={theme}
                     detail={detail}
                     loading={detailLoading}
                     onClose={() => setSelectedHash(null)}
@@ -1086,8 +1033,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
       </View>
 
       <ConfirmDialog
-        theme={theme}
-        open={pushSetupBranch !== null}
+                open={pushSetupBranch !== null}
         onOpenChange={(open) => {
           if (!open) setPushSetupBranch(null);
         }}
@@ -1100,8 +1046,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
       />
 
       <IntegrateDialog
-        theme={theme}
-        open={integrate !== null}
+                open={integrate !== null}
         onOpenChange={(open) => {
           if (!open) setIntegrate(null);
         }}
@@ -1111,8 +1056,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
       />
 
       <ConfirmDialog
-        theme={theme}
-        open={hardResetTarget !== null}
+                open={hardResetTarget !== null}
         onOpenChange={(open) => {
           if (!open) setHardResetTarget(null);
         }}
@@ -1136,8 +1080,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
       />
 
       <BranchCreateDialog
-        theme={theme}
-        open={branchFromCommit !== null}
+                open={branchFromCommit !== null}
         onOpenChange={(open) => {
           if (!open) setBranchFromCommit(null);
         }}
@@ -1146,8 +1089,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
       />
 
       <TagCreateDialog
-        theme={theme}
-        open={tagFromCommit !== null}
+                open={tagFromCommit !== null}
         onOpenChange={(open) => {
           if (!open) setTagFromCommit(null);
         }}
@@ -1160,21 +1102,26 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
 
 /**
  * Root of the panel: it measures itself — the layout follows from its width —
- * and tells everything below whether it is laid out for touch.
+ * and hands down everything below it: the kit's palette, the sizes, and
+ * whether the layout is for touch.
  */
 function PanelFrame({
   theme,
+  metrics,
   touch,
   onLayout,
   children,
 }: {
   theme: PanelTheme;
+  metrics: ReturnType<typeof metricsFor>;
   touch: boolean;
   onLayout: (width: number, height: number) => void;
   children: ReactNode;
 }) {
+  // Said on every render: a dialog the host draws as a sheet, outside this tree, provides the same again (see InPanel).
+  noteFrame(theme, metrics, touch);
   return (
-    <TouchContext.Provider value={touch}>
+    <InPanel>
       <View
         style={{ flex: 1, backgroundColor: theme.colors.surface0, minWidth: 0 }}
         onLayout={(event) => {
@@ -1184,188 +1131,109 @@ function PanelFrame({
       >
         {children}
       </View>
-    </TouchContext.Provider>
+    </InPanel>
   );
 }
 
+/** One of the panel's two tabs, drawn like a segment of the kit's segmented control. */
 function MainTab({
-  theme,
   label,
   icon,
   badge,
   active,
   onPress,
 }: {
-  theme: PanelTheme;
   label: string;
   icon: string;
   badge?: number;
   active: boolean;
   onPress: () => void;
 }) {
-  const touch = useTouchLayout();
+  const c = useKit();
+  const m = useMetrics();
   return (
     <HoverPressable
       accessibilityRole="button"
       accessibilityLabel={label}
+      aria-pressed={active}
       onPress={onPress}
       style={({ hovered }) => ({
         flexDirection: "row",
         alignItems: "center",
-        gap: 5,
+        gap: 6,
         paddingHorizontal: 10,
-        paddingVertical: touch ? 7 : 4,
-        borderRadius: 6,
-        backgroundColor: active ? theme.colors.surface2 : hovered ? theme.colors.surface1 : "transparent",
+        height: m.phone ? 34 : 28,
+        borderRadius: radius.control,
+        borderWidth: 1,
+        ...transition,
+        borderColor: active ? c.line : "transparent",
+        backgroundColor: active ? c.surface : rowWash(c, hovered),
       })}
     >
-      <Icon name={icon} size={12} color={active ? theme.colors.foreground : theme.colors.foregroundMuted} />
-      <Text style={{ color: active ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 11, fontWeight: active ? "600" : "400" }}>
-        {label}
-      </Text>
+      <Icon name={icon} size={m.icon} color={active ? c.text : c.muted} />
+      <Text style={{ ...type.small, fontWeight: active ? "600" : "400", color: active ? c.text : c.muted }}>{label}</Text>
       {typeof badge === "number" ? (
         <View
           style={{
-            backgroundColor: theme.colors.accent,
-            borderRadius: 7,
-            minWidth: 14,
-            paddingHorizontal: 3,
-            height: 14,
+            minWidth: 18,
+            height: 18,
+            paddingHorizontal: 5,
+            borderRadius: radius.pill,
             alignItems: "center",
             justifyContent: "center",
+            backgroundColor: c.brand,
           }}
         >
-          <Text style={{ color: theme.colors.accentForeground, fontSize: 8.5, fontWeight: "700" }}>
-            {badge > 99 ? "99+" : badge}
-          </Text>
+          <Text style={{ ...type.label, lineHeight: 18, color: c.brandText }}>{badge > 99 ? "99+" : badge}</Text>
         </View>
       ) : null}
     </HoverPressable>
   );
 }
 
-function SequenceBanner({
-  theme,
+const SEQUENCE_LABELS: Record<string, string> = {
+  merge: "正在合并",
+  rebase: "正在变基",
+  cherryPick: "正在拣选",
+  revert: "正在还原",
+};
+
+/**
+ * An operation in progress — a merge, a rebase, a cherry-pick, a revert —
+ * stopped or not, as a notice over the list it concerns. With conflicts it is
+ * an alert: the changes tab has the files to settle before anything goes on.
+ */
+function SequenceNotice({
   sequence,
   busy,
   onAction,
 }: {
-  theme: PanelTheme;
   sequence: SequenceState;
   busy: boolean;
   onAction: (action: "continue" | "skip" | "abort") => void;
 }) {
-  const labels: Record<string, string> = {
-    merge: "正在合并",
-    rebase: "正在变基",
-    cherryPick: "正在拣选",
-    revert: "正在还原",
-  };
-  const kinds: Record<string, "merge" | "rebase" | "cherryPick" | "revert"> = {
-    merge: "merge",
-    rebase: "rebase",
-    cherryPick: "cherryPick",
-    revert: "revert",
-  };
-  const kind = kinds[sequence.kind] ?? "merge";
-  let text = labels[sequence.kind] ?? "操作进行中";
+  const conflicts = sequence.conflicts.length > 0;
+  let text = SEQUENCE_LABELS[sequence.kind] ?? "操作进行中";
   if (sequence.branch) text += ` ${sequence.branch}`;
   if (sequence.kind === "rebase" && sequence.step !== null && sequence.total !== null) {
     text += `（${sequence.step}/${sequence.total}）`;
   }
-  if (sequence.conflicts.length > 0) text += ` · ${sequence.conflicts.length} 个未解决冲突`;
+  if (conflicts) text += ` · ${sequence.conflicts.length} 个未解决冲突，在「改动」里逐个解决后继续`;
   return (
-    <View
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 6,
-        marginLeft: 8,
-        paddingHorizontal: 8,
-        paddingVertical: 3,
-        borderRadius: 6,
-        backgroundColor: mixAccent(theme),
-        borderWidth: 1,
-        borderColor: theme.colors.statusWarning,
-        maxWidth: 380,
-        flexShrink: 1,
-      }}
+    <Notice
+      tone={conflicts ? "danger" : "warning"}
+      icon="TriangleAlert"
+      action={
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          {sequence.kind !== "merge" ? (
+            <Button size="sm" tone="secondary" label="跳过" icon="SkipForward" disabled={busy} onPress={() => onAction("skip")} />
+          ) : null}
+          <Button size="sm" tone="danger" label="中止" icon="Square" disabled={busy} onPress={() => onAction("abort")} />
+          <Button size="sm" tone="primary" label="继续" icon="Play" disabled={busy} onPress={() => onAction("continue")} />
+        </View>
+      }
     >
-      <Icon name="TriangleAlert" size={12} color={theme.colors.statusWarning} />
-      <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 10.5, flexShrink: 1 }}>
-        {text}
-      </Text>
-      <BannerButton theme={theme} label="继续" icon="Play" color={theme.colors.statusSuccess} disabled={busy} onPress={() => onAction("continue")} />
-      {kind !== "merge" ? (
-        <BannerButton theme={theme} label="跳过" icon="SkipForward" color={theme.colors.statusWarning} disabled={busy} onPress={() => onAction("skip")} />
-      ) : null}
-      <BannerButton theme={theme} label="中止" icon="Square" color={theme.colors.statusDanger} disabled={busy} onPress={() => onAction("abort")} />
-    </View>
-  );
-}
-
-function mixAccent(theme: PanelTheme): string {
-  const hex = (n: number) => n.toString(16).padStart(2, "0");
-  const a = theme.colors.statusWarning.replace("#", "");
-  const s = theme.colors.surface0.replace("#", "");
-  const mix = (i: number) => Math.round(Number.parseInt(a.slice(i, i + 2), 16) * 0.12 + Number.parseInt(s.slice(i, i + 2), 16) * 0.88);
-  return `#${hex(mix(0))}${hex(mix(2))}${hex(mix(4))}`;
-}
-
-function BannerButton({
-  theme,
-  label,
-  icon,
-  color,
-  disabled,
-  onPress,
-}: {
-  theme: PanelTheme;
-  label: string;
-  icon: string;
-  color: string;
-  disabled: boolean;
-  onPress: () => void;
-}) {
-  return (
-    <HoverPressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      disabled={disabled}
-      onPress={onPress}
-      style={({ hovered }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 3,
-        paddingHorizontal: 6,
-        paddingVertical: 2,
-        borderRadius: 5,
-        opacity: disabled ? 0.5 : hovered ? 0.85 : 1,
-        borderWidth: 1,
-        borderColor: color,
-      })}
-    >
-      <Icon name={icon} size={10} color={color} />
-      <Text style={{ color, fontSize: 10, fontWeight: "600" }}>{label}</Text>
-    </HoverPressable>
-  );
-}
-
-function EmptyState({ theme, directory, nothingNested }: { theme: PanelTheme; directory: string; nothingNested: boolean }) {
-  return (
-    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 8 }}>
-      <Icon name="Folder" size={22} color={theme.colors.foregroundMuted} />
-      <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
-        当前工作区不是 Git 仓库
-      </Text>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: MONO_FONT }}>
-        {directory}
-      </Text>
-      {nothingNested ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, paddingHorizontal: 24, textAlign: "center" }}>
-          两层内的子目录中也没有找到 Git 仓库
-        </Text>
-      ) : null}
-    </View>
+      {text}
+    </Notice>
   );
 }

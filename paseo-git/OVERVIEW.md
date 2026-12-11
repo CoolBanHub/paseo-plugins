@@ -14,7 +14,7 @@ merge/rebase/cherry-pick banners.
   切段建目录树（单链目录压缩显示 `src/git`），当前分支固定在本地组首行；
   每条本地分支显示与**上游**（upstream）的领先/落后计数（↑绿 ↓蓝），
   按名称筛选；点分支名把提交历史过滤到该分支。
-- **分支 ⋯ 菜单**（替代 IDEA 的右键菜单）— 检出、从此分支新建、合并到
+- **分支菜单**（每行末尾的分支图标按钮，替代 IDEA 的右键菜单）— 检出、从此分支新建、合并到
   当前分支、将当前分支变基到它、重命名、删除（未合并需勾选强制）、
   更新（拉取）与推送（仅当前分支）。与标签同名的分支在树里显示为
   `heads/名字`，菜单和确认框用的是分支自己的名字；检出、重命名、删除
@@ -31,21 +31,34 @@ merge/rebase/cherry-pick banners.
 - **Worktree 管理** — 添加（目录名解析到仓库同级，可选新分支/检出既有）、
   移除（可勾选强制）、一键 `prune`；路径经 realpath 归一化。
 - **提交历史** — IDEA 三段折线图谱（车道着色、merge 同心圆节点、HEAD
-  光环、未加载历史的悬空箭头）、列宽拖拽与列显隐（时间/哈希/作者）、
-  本地与远程同名分支合并显示的 ref 徽章（绿本地/紫远程/金标签/红 HEAD，
-  多于 2 个分支或 1 个标签时折叠为「+N」，悬停徽章弹出完整引用列表；
-  手机布局只放 1 个分支徽章，改为点按弹出）、
+  光环、未加载历史的悬空箭头）、列宽拖拽与列显隐（时间/哈希/作者，列头
+  右端的「显示选项」里切换，密度也在这里选）；哈希列的宽度跟着已加载
+  提交里最长的缩写走，哈希始终一行、不折行；
+  本地与远程同名分支合并显示的 ref 徽章（绿本地/紫远程/金标签/红 HEAD）：
+  徽章最多占它和提交信息这一行的 45%，放得下的整块显示，放不下的从末尾
+  折成「+N」（另有多于 2 个分支或 1 个标签的也折进去），不会被裁掉半块；
+  悬停徽章、或用键盘把焦点移到徽章上，都会弹出完整引用列表。手机行的
+  第二行里哈希、作者、时间先各占自己的宽度，徽章用剩下的：长名字的徽章
+  再缩短一点；本来放得下的徽章放不下时，改为整段不显示时间（时间要么
+  完整要么不出现，作者名始终完整）；
+  手机布局只放 1 个分支徽章，改为点按弹出、
   作者列（身份按「名字 + 邮箱」识别：已加载历史里同一个名字对应多个
   邮箱时显示 `名字 <邮箱>`，否则只显示名字；提交者与作者身份不同的提交
   在作者列前带 ↻ 标记）；客户端搜索（信息/作者/提交者名字与邮箱/哈希
   前缀）；分页加载（每页 300 条）。
-- **提交 ⋯ 菜单** — 复制哈希、cherry-pick 到当前分支、检出此提交
+- **提交菜单**（每行末尾的提交图标按钮）— 复制哈希、cherry-pick 到当前分支、检出此提交
   （分离头指针）、重置到此处（soft/mixed/hard，hard 需二次确认）、
   revert、在此提交新建分支/标签。复制类操作（哈希、文件路径）成功时
   提示「已复制…」，剪贴板不可用或被拒绝时提示失败原因。
-- **筛选条**（工具栏内联下拉）— 分支（搜索 + 本地/远程/标签）、作者
+- **筛选条**（工具栏内联下拉）— 放不下时整条折行，搜索框不会被挤到
+  视野之外；分支（搜索 + 本地/远程/标签）、作者
   （按「名字 + 邮箱」聚合提交数，同名不同邮箱是各自独立的选项，可按
   名字或邮箱搜索）、日期范围月历、路径（目录树浏览 + 手动输入）、文本搜索。
+- **密度** — 「标准」和「紧凑」两档，管列表的字号和行高（标准正文 13、
+  行高 36；紧凑正文 12、行高 28，辅助字最低 11）。在列头的「显示选项」
+  或设置里的「Git 面板」里选，点了就生效，打开着的面板随之变化；这是
+  本机的偏好，按设备保存，不跟仓库走，换一台设备还是标准。手机宽度没有
+  列头，只在设置里选；手机上两档的字号相同。
 - **提交详情** — 完整哈希（点击复制）、父提交、作者与邮箱、作者/提交
   时间（提交者与作者身份不同时另起一行显示提交者）、正文；
   改动文件按目录分组，点击任一文件弹出该提交中此文件的行内 diff。
@@ -84,12 +97,14 @@ merge/rebase/cherry-pick banners.
   暂存原样保留（`git commit --only`）；提交信息多行输入、amend
   （自动回填上一条信息）、最近 10 条提交信息下拉回填；提交 /
   提交并推送。
-- **文件 ⋯ 菜单** — 查看差异（工作区/暂存/HEAD 对应模式）、暂存/取消
+- **文件菜单**（每行末尾的文件图标按钮）— 查看差异（工作区/暂存/HEAD 对应模式）、暂存/取消
   暂存、回滚改动（未跟踪与已暂存新增文件均明确提示将从磁盘删除，需确认）、复制路径。
 - **冲突解决** — 冲突组内每文件可「采用本方/采用对方」（变基期间自动按
   用户视角翻转 git 的 ours/theirs，使本方始终指向当前分支改动）并自动 stage；
-  面板顶部出现 merge/rebase（step/total）/cherry-pick/revert 状态横幅，提供继续（绿）/
-  跳过（橙）/中止（红）。文件里仍有冲突标记时，「继续」和「提交」都会
+  「日志」「改动」两个标签上方出现提示条，写着进行中的是哪种操作、所在
+  分支（变基带 step/total）；有未解决冲突时是警示色、读屏会播报，并写明
+  「N 个未解决冲突，在「改动」里逐个解决后继续」。右侧三个按钮：「跳过」
+  （合并没有这一项）、「中止」、「继续」。文件里仍有冲突标记时，「继续」和「提交」都会
   拒绝并点名列出，不会把标记提交进去；手工处理掉标记后可直接提交，或用
   「采用本方/对方」选边。没有进行中的合并/变基时（如恢复贮藏、拉取后
   自动贮藏的改动发生冲突）同样如此。
@@ -114,10 +129,24 @@ merge/rebase/cherry-pick banners.
   不受影响：提交列表每行两行（第一行提交信息，第二行引用徽章、哈希、
   作者与相对时间），不再显示哈希列与列头，图谱车道收窄；工具栏第一行是
   带领先/落后计数的分支按钮和常驻的搜索框，四个筛选在第二行横向滚动；
-  ⋯ 菜单、勾选框、图标按钮、弹窗选项、输入框和对话框按钮都放大到手指
-  可点；改动页的文件行改为两行（文件名 / 所在目录）；提交详情的关闭、
-  复制按钮加大。手机没有悬停，点提交行里的引用徽章会弹出该提交的全部
-  引用。
+  各行末尾的菜单按钮、勾选框、图标按钮、弹窗选项、输入框和对话框按钮都
+  放大到手指可点（菜单行 44 高）；改动页的文件行改为两行（文件名 / 所在
+  目录）；提交详情的关闭、复制按钮加大。手机没有悬停，点提交行里的引用
+  徽章会弹出该提交的全部引用。这个宽度下宿主把对话框画成从底部升起的
+  抽屉，分支栏、文件差异、各个筛选对话框都在其中。
+- **窄面板** — 以上按手机排的布局认的是面板宽度（不足 480），不是设备：
+  把面板拖到侧边这么窄时也是这样。
+- **键盘与读屏** — 面板里的控件都有名称；提交行、文件行、菜单行按回车
+  触发，Esc 关掉对话框和菜单；勾选框和三态框认空格也认回车（三态框的
+  「半选」状态会报给读屏）；「日志 / 改动」「改动 / 贮藏」两组标签是单选
+  组，Tab 移到哪一个、回车或空格就选它（方向键不在标签之间移动）；冲突
+  提示条是警示（alert），出现时读屏会播报。浅色、深色两套主题下，1280、860、400 三个宽度的文字都在
+  4.5:1 以上、图标在 3:1 以上（按实际背景逐项量过）。
+- **提示** — 分支栏顶部只有图标的四个操作按钮（获取、拉取、推送、刷新）
+  悬停片刻后出提示，键盘把焦点移上去时同样显示。
+- **对话框与菜单** — 对话框按内容收高，最高到窗口的 85%；菜单和选项行
+  32 高，标题前带一个说明用途的图标。确认框的主操作在右下，「取消」在
+  它左边，危险操作是红色描边。
 - **网络代理** — 设置页（Paseo 设置 > Git 代理）填写代理地址，
   拉取/推送时注入 `HTTP(S)_PROXY`/`ALL_PROXY`；`git@` SSH 远端可选经
   `nc` 走代理。
@@ -188,10 +217,38 @@ merge/rebase/cherry-pick banners.
   Host-scoped proxy settings (`shared/settings.ts`,
   `server/proxy-env.ts`).
 - The layout follows the measured panel width, not the window: below
-  `PHONE_WIDTH` (480) GitPanel lays the log out for a phone and provides
-  the flag through `TouchContext` (`client/parts.tsx`). Controls ask
-  `useTouchLayout()` whether to grow to finger size and text inputs take
-  their metrics from `useInputMetrics()`, so nothing above 480 changes.
+  `PHONE_WIDTH` (480) GitPanel lays the log out for a phone, below
+  `NARROW_WIDTH` (640) the branch pane moves into a modal, below
+  `STACK_WIDTH` (760) the working-tree tab stacks, below `MEDIUM_WIDTH`
+  (860) the author column goes. GitPanel decides and hands one `Metrics`
+  down (`client/metrics.ts`, `metricsFor({ phone, density })`, pure and
+  tested) through `MetricsContext` and the phone flag through
+  `TouchContext` (`client/parts.tsx`); every view takes its type, row and
+  icon sizes from `useMetrics()`, so nothing has a size of its own and the
+  density switch reaches the whole panel.
+- The parts come from the repository's `ui-kit/` (buttons, tags, notices,
+  dialogs, fields), copied verbatim into `client/kit/`: change `ui-kit/`
+  and run `node scripts/sync-ui-kit.mjs --write`, never the copy. Colours
+  are derived from the host theme only. Two places are the panel's own:
+  `PanelFrame` provides the kit's theme and `GitPanel`, which sits above
+  it, makes its palette with `makePalette(theme.colors)` — `useKit()`
+  there would return the kit's fallback colours whatever the theme. And a
+  dialog on a phone is drawn by the host as a sheet outside the panel's
+  React tree, where those contexts are gone: `Dialog` in
+  `client/parts.tsx` wraps what it shows in `InPanel` to give them back, so
+  a dialog of this panel is that `Dialog`, never the kit's own.
+- The density is a device-scoped setting (`shared/view.ts`,
+  `defineSettings`): the panel and the settings screen read and write it
+  through `useSettings`, and the server does not register it. A save that
+  fails is said under the row in the settings and in a toast in the panel.
+- How many reference chips a row shows is decided from what laid out:
+  each chip reports its full width once, the row reports the width of the
+  line, and `chipsThatFit` (`client/metrics.ts`, pure and tested) folds
+  from the end until they fit the room `chipRoom` gives them: their share
+  (`CHIP_SHARE`) of the line beside the subject; on a phone's second line,
+  what the hash, the author and the time leave once whole (`chipFit` says
+  whether a chip then shortens, being cut short already, or asks for room
+  by `onCrowded`, and the row drops the time).
 - Safe by construction: names typed to be created (branch, tag and worktree
   branch names) are regex-validated before being passed to git, paths always
   travel after `--`, and `execCommand` spawns without a shell. A ref that
@@ -311,7 +368,12 @@ reason), pull with rebase/merge (autostash, conflict pauses, a conflicting
 autostash restore), a fast-forward pull that parks uncommitted changes
 (clean and conflicting restore, a git without `--autostash`), the pull
 refusals put in the panel's words, a commit that refuses files still
-carrying conflict markers, and the integrate dialog's wording).
+carrying conflict markers, and the integrate dialog's wording), and the
+panel's own maths, loaded straight into Node: the sizes of the two
+densities and the hash column (`tests/metrics.test.mts`, with the folding
+of reference chips), the status letter's ink against every status colour
+(`tests/colors.test.mts`), and the density setting's schema
+(`tests/view.test.mts`).
 After editing, `paseo plugin reload git-manager` picks up server changes.
 
 ## 参数校验（2026-11 加固）

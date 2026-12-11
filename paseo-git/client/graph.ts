@@ -20,7 +20,9 @@ export interface GraphGeometry {
   maxWidth: number;
 }
 
-/** The desktop graph: one text line per row. */
+/** The graph at the standard density: one text line per row, with room for the kit's type. */
+export const ROOMY_GRAPH: GraphGeometry = { rowHeight: 36, laneWidth: 12, pad: 8, maxWidth: 200 };
+/** The graph at the compact density: one text line per row. */
 export const DESKTOP_GRAPH: GraphGeometry = { rowHeight: ROW_H, laneWidth: LANE_W, pad: GRAPH_PAD, maxWidth: 180 };
 /** The phone graph: two text lines per row, lanes packed tighter to leave the message its width. */
 export const PHONE_GRAPH: GraphGeometry = { rowHeight: 46, laneWidth: 8, pad: 5, maxWidth: 96 };

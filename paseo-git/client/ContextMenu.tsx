@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
-import { Icon, Modal } from "@getpaseo/plugin/client/react-native";
-import { dialogWidth } from "./filters";
-import { HoverPressable, useTouchLayout, type PanelTheme } from "./parts";
+import { Divider, Icon, useKit, radius, transition, type } from "./kit";
+import { Dialog, HoverPressable, rowWash, useMetrics } from "./parts";
 
 /**
  * The ⋯ button + modal menu pair that stands in for JGC's right-click
  * context menus (RN panels have no contextmenu event).
  */
+
+/** Size of a menu row's icon; the menu is a dialog, so it keeps one size at every density. */
+const MENU_ICON = 15;
 
 export interface MenuItem {
   key: string;
@@ -15,62 +17,70 @@ export interface MenuItem {
   icon?: string;
   danger?: boolean;
   disabled?: boolean;
+  /** Whether the option the item stands for is on; drawn as a tick before the label. */
+  checked?: boolean;
   onPress: () => void;
 }
 
 export function MenuButton({
-  theme,
   label,
   items,
-  size = 14,
+  icon,
+  iconSize,
 }: {
-  theme: PanelTheme;
   /** Accessibility label, e.g. "分支 main 的操作". */
   label: string;
   items: MenuItem[];
-  size?: number;
+  /** The Lucide icon the menu's title shows, for what the menu is about. */
+  icon?: string;
+  iconSize?: number;
 }) {
+  const c = useKit();
+  const m = useMetrics();
   const [open, setOpen] = useState(false);
-  // A finger needs more than the 22px the dot itself takes.
-  const box = useTouchLayout() ? 32 : 22;
+  // A finger needs more than the icon itself takes.
+  const box = m.phone ? 32 : 24;
   return (
     <>
       <HoverPressable
         accessibilityRole="button"
         accessibilityLabel={label}
-        hitSlop={4}
+        hitSlop={m.phone ? 8 : 4}
         onPress={() => setOpen(true)}
         style={({ hovered }) => ({
           width: box,
           height: box,
-          borderRadius: 5,
+          borderRadius: radius.control,
           alignItems: "center",
           justifyContent: "center",
-          backgroundColor: hovered ? theme.colors.surface2 : "transparent",
+          backgroundColor: rowWash(c, hovered),
+          ...transition,
         })}
       >
-        <Icon name="MoreHorizontal" size={size} color={theme.colors.foregroundMuted} />
+        <Icon name="MoreHorizontal" size={iconSize ?? m.icon} color={c.muted} />
       </HoverPressable>
-      <ContextMenuModal theme={theme} open={open} onOpenChange={setOpen} title={label} items={items} />
+      <ContextMenuModal open={open} onOpenChange={setOpen} title={label} icon={icon} items={items} />
     </>
   );
 }
 
 export function ContextMenuModal({
-  theme,
   open,
   onOpenChange,
   title,
+  icon,
   items,
 }: {
-  theme: PanelTheme;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
+  /** The Lucide icon the title shows. */
+  icon?: string;
   items: MenuItem[];
 }) {
+  const c = useKit();
+  const m = useMetrics();
   const [pendingKey, setPendingKey] = useState<string | null>(null);
-  const touch = useTouchLayout();
 
   useEffect(() => {
     if (!open) setPendingKey(null);
@@ -96,40 +106,50 @@ export function ContextMenuModal({
   }
 
   return (
-    <Modal open={open} onOpenChange={onOpenChange} title={title} icon={<Icon name="MoreHorizontal" size={16} color={theme.colors.accent} />}>
-      <Modal.Content scrollable={false}>
-        <View style={{ paddingVertical: 4, gap: 2, width: dialogWidth(320) }}>
-          {sections.map((section, sectionIndex) => (
-            <View key={sectionIndex} style={sectionIndex > 0 ? { borderTopWidth: 1, borderTopColor: theme.colors.border, paddingTop: 4, marginTop: 2 } : undefined}>
-              {section.map((item) => {
-                const tint = item.danger ? theme.colors.statusDanger : theme.colors.foreground;
-                return (
-                  <HoverPressable
-                    key={item.key}
-                    accessibilityRole="button"
-                    accessibilityLabel={item.label}
-                    disabled={item.disabled || pendingKey !== null}
-                    onPress={() => run(item)}
-                    style={({ hovered }) => ({
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 8,
-                      paddingHorizontal: 8,
-                      paddingVertical: touch ? 11 : 6,
-                      borderRadius: 6,
-                      opacity: item.disabled ? 0.45 : 1,
-                      backgroundColor: hovered && !item.disabled ? theme.colors.surface1 : "transparent",
-                    })}
-                  >
-                    {item.icon ? <Icon name={item.icon} size={touch ? 15 : 13} color={item.danger ? theme.colors.statusDanger : theme.colors.foregroundMuted} /> : <View style={{ width: touch ? 15 : 13 }} />}
-                    <Text style={{ color: tint, fontSize: touch ? 12.5 : 11.5, flex: 1 }}>{item.label}</Text>
-                  </HoverPressable>
-                );
-              })}
-            </View>
-          ))}
-        </View>
-      </Modal.Content>
-    </Modal>
+    <Dialog open={open} onOpenChange={onOpenChange} title={title} icon={icon} footer={() => null}>
+      <View style={{ gap: 2 }}>
+        {sections.map((section, sectionIndex) => (
+          <View key={sectionIndex} style={{ gap: 2 }}>
+            {sectionIndex > 0 ? <Divider /> : null}
+            {section.map((item) => {
+              const off = item.disabled || pendingKey !== null;
+              return (
+                <HoverPressable
+                  key={item.key}
+                  accessibilityRole="button"
+                  accessibilityLabel={item.label}
+                  aria-checked={item.checked}
+                  disabled={off}
+                  onPress={() => run(item)}
+                  style={({ hovered }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 10,
+                    // A row of the menu: a control's height, or a finger's on a phone.
+                    minHeight: m.phone ? 44 : 32,
+                    paddingHorizontal: 10,
+                    borderRadius: radius.control,
+                    ...transition,
+                    backgroundColor: rowWash(c, hovered && !item.disabled),
+                  })}
+                >
+                  {item.checked !== undefined ? (
+                    // A tick for what is on, the space it takes for what is off.
+                    <Icon name="Check" size={MENU_ICON} color={item.checked ? c.accent : "transparent"} />
+                  ) : item.icon ? (
+                    <Icon name={item.icon} size={MENU_ICON} color={item.danger ? c.dangerText : c.muted} />
+                  ) : (
+                    <View style={{ width: MENU_ICON }} />
+                  )}
+                  <Text numberOfLines={2} style={{ ...type.body, flex: 1, opacity: off ? 0.55 : 1, color: item.danger ? c.dangerText : c.text }}>
+                    {item.label}
+                  </Text>
+                </HoverPressable>
+              );
+            })}
+          </View>
+        ))}
+      </View>
+    </Dialog>
   );
 }

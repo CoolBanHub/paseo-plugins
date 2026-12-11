@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
-import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
+import { ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useRpc } from "@getpaseo/plugin/client";
-import { mixWithBackground, statusColorOf } from "./colors";
+import { statusColorOf } from "./colors";
 import { ContextMenuModal, MenuButton, type MenuItem } from "./ContextMenu";
+import { StatusBadge } from "./CommitDetails";
 import { DiffView, type DiffRequest } from "./DiffView";
 import { ConfirmDialog } from "./dialogs";
 import { basename, dirname, formatRelativeTime, formatRollbackPrompt } from "./format";
 import { buildDirTree, collectAllPaths, type TreeDir } from "./filetree";
-import { HoverPressable, IconButton, MONO_FONT, type PanelTheme, TriCheckbox, useCopy, useTouchLayout } from "./parts";
+import { Button, EmptyState, Icon, IconButton, Segmented, TextField, mono, nums, radius, transition, type, useKit } from "./kit";
+import { CheckRow, HoverPressable, TriCheckbox, rowFrame, rowWash, useCopy, useMetrics } from "./parts";
 import {
   gitChangesRpc,
   gitCommitCreateRpc,
@@ -32,6 +34,9 @@ import type { ChangeEntry, ChangesResult, SequenceKind, StashEntry, StashListRes
  */
 
 const entryKey = (entry: ChangeEntry): string => `${entry.staged ? "s" : "w"}:${entry.path}`;
+
+/** Width of the message column beside the files: the message, and the two commit buttons under it. */
+const MESSAGE_WIDTH = 288;
 
 function statusLetter(entry: ChangeEntry): string {
   if (entry.untracked) return "U";
@@ -75,7 +80,6 @@ function conflictSideLabels(kind: SequenceKind): { ours: string; theirs: string 
 }
 
 export function CommitPanel({
-  theme,
   repoPath,
   compact,
   refreshKey,
@@ -83,8 +87,8 @@ export function CommitPanel({
   onMutated,
   onCommitAndPush,
 }: {
-  theme: PanelTheme;
   repoPath: string | null;
+  /** Files above the message area instead of beside it, on a panel too narrow for both. */
   compact: boolean;
   /** Bumped by the parent whenever the repo state may have moved. */
   refreshKey: number;
@@ -94,10 +98,10 @@ export function CommitPanel({
   onMutated: () => void;
   onCommitAndPush: () => void;
 }) {
+  const c = useKit();
+  const m = useMetrics();
   const toast = useToast();
   const copy = useCopy();
-  // Phone-width panels get finger-sized controls and roomier rows.
-  const touch = useTouchLayout();
   const changesRpc = useRpc(gitChangesRpc);
   const stageRpc = useRpc(gitStageRpc);
   const unstageRpc = useRpc(gitUnstageRpc);
@@ -134,7 +138,10 @@ export function CommitPanel({
   const [rollbackTarget, setRollbackTarget] = useState<ChangeEntry | null>(null);
   const [stashConfirm, setStashConfirm] = useState<null | { kind: "drop"; stash: StashEntry }>(null);
 
-  /** Repository whose changes are loaded (or loading); a response for any other one is dropped. */
+  /** Width of the message column beside the files: the message, and the two commit buttons under it. */
+const MESSAGE_WIDTH = 288;
+
+/** Repository whose changes are loaded (or loading); a response for any other one is dropped. */
   const loadedRepoRef = useRef<string | null>(null);
 
   const load = useCallback(
@@ -402,57 +409,106 @@ export function CommitPanel({
     ? formatRollbackPrompt(rollbackTarget, changes?.ok ? changes.entries : [])
     : null;
 
+  /** Ticking amend brings the last message back into an empty message box. */
+  const toggleAmend = () => {
+    const next = !amend;
+    setAmend(next);
+    if (next && message.trim().length === 0) {
+      if (recentMessages[0]) {
+        setMessage(recentMessages[0]);
+      } else if (repoPath) {
+        recentRpc({ repoPath })
+          .then((result) => {
+            if (result.ok && result.messages[0]) {
+              setRecentMessages(result.messages);
+              setMessage((cur) => (cur.trim().length === 0 ? result.messages[0]! : cur));
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
+  };
+
+  const rowIcon = m.phone ? 34 : 28;
+  const stashCount = stashes?.ok && stashes.stashes.length > 0 ? stashes.stashes.length : 0;
+
   return (
-    <View style={{ flex: 1, flexDirection: compact ? "column" : "row", backgroundColor: theme.colors.surface0, minWidth: 0 }}>
-      {/* File list */}
-      <View style={{ flex: compact ? 1 : 2, minWidth: 0, borderRightWidth: compact ? 0 : 1, borderRightColor: theme.colors.border, borderBottomWidth: compact ? 1 : 0, borderBottomColor: theme.colors.border }}>
+    <View style={{ flex: 1, flexDirection: compact ? "column" : "row", backgroundColor: c.bg, minWidth: 0 }}>
+      {/* File list. Stacked, it is the part that scrolls: it gives up height and
+          the message area below it keeps its own. */}
+      <View
+        style={{
+          flex: 1,
+          minHeight: 0,
+          minWidth: 0,
+          borderRightWidth: compact ? 0 : 1,
+          borderRightColor: c.line,
+          borderBottomWidth: compact ? 1 : 0,
+          borderBottomColor: c.line,
+        }}
+      >
         {/* Sub-tab + toolbar — wraps instead of overflowing on narrow panels */}
         <View
           style={{
             flexDirection: "row",
             flexWrap: "wrap",
             alignItems: "center",
-            columnGap: 4,
-            rowGap: touch ? 4 : 2,
-            paddingHorizontal: 6,
-            paddingVertical: touch ? 4 : 3,
+            columnGap: 8,
+            rowGap: 8,
+            paddingHorizontal: 8,
+            paddingVertical: 8,
             borderBottomWidth: 1,
-            borderBottomColor: theme.colors.border,
+            borderBottomColor: c.line,
           }}
         >
-          <SubTab theme={theme} label="改动" active={subTab === "changes"} onPress={() => setSubTab("changes")} />
-          <SubTab theme={theme} label={`贮藏${stashes?.ok && stashes.stashes.length > 0 ? ` ${stashes.stashes.length}` : ""}`} active={subTab === "stash"} onPress={() => setSubTab("stash")} />
-          <View style={{ marginLeft: "auto", flexDirection: "row", gap: 0 }}>
+          <Segmented
+            value={subTab}
+            onChange={setSubTab}
+            accessibilityLabel="工作区里的内容"
+            options={[
+              { value: "changes", label: "改动" },
+              { value: "stash", label: stashCount > 0 ? `贮藏 ${stashCount}` : "贮藏" },
+            ]}
+          />
+          <View style={{ marginLeft: "auto", flexDirection: "row", alignItems: "center" }}>
             {subTab === "changes" ? (
               <>
-                <IconButton icon="ListTree" label="按目录分组" theme={theme} size={13} active={groupByDir} onPress={() => setGroupByDir((v) => !v)} />
-                <IconButton icon="Eye" label="显示未跟踪文件" theme={theme} size={13} active={showUntracked} onPress={() => setShowUntracked((v) => !v)} />
-                <IconButton icon="CirclePlus" label="全部暂存" theme={theme} size={13} disabled={busy !== null} onPress={() => stage([], true)} />
-                <IconButton icon="CircleDashed" label="全部取消暂存" theme={theme} size={13} disabled={busy !== null} onPress={() => unstage([], true)} />
+                <IconButton icon="ListTree" label="按目录分组" size={rowIcon} iconSize={m.icon} active={groupByDir} onPress={() => setGroupByDir((v) => !v)} />
+                <IconButton icon="Eye" label="显示未跟踪文件" size={rowIcon} iconSize={m.icon} active={showUntracked} onPress={() => setShowUntracked((v) => !v)} />
+                <IconButton icon="CirclePlus" label="全部暂存" size={rowIcon} iconSize={m.icon} disabled={busy !== null} onPress={() => stage([], true)} />
+                <IconButton icon="CircleDashed" label="全部取消暂存" size={rowIcon} iconSize={m.icon} disabled={busy !== null} onPress={() => unstage([], true)} />
               </>
             ) : (
               <>
-                <IconButton icon="Package" label="贮藏勾选文件" theme={theme} size={13} disabled={busy !== null || checkedPaths.length === 0} onPress={stashChecked} />
-                <IconButton icon="PackageOpen" label="贮藏全部改动" theme={theme} size={13} disabled={busy !== null} onPress={stashAll} />
+                <IconButton
+                  icon="Package"
+                  label="贮藏勾选文件"
+                  size={rowIcon}
+                  iconSize={m.icon}
+                  disabled={busy !== null || checkedPaths.length === 0}
+                  onPress={stashChecked}
+                />
+                <IconButton icon="PackageOpen" label="贮藏全部改动" size={rowIcon} iconSize={m.icon} disabled={busy !== null} onPress={stashAll} />
               </>
             )}
-            <IconButton icon="RotateCw" label="刷新" theme={theme} size={13} disabled={busy !== null} onPress={() => void load()} />
-            {busy !== null ? <ActivityIndicator size="small" color={theme.colors.foregroundMuted} /> : null}
+            <IconButton icon="RotateCw" label="刷新" size={rowIcon} iconSize={m.icon} disabled={busy !== null} onPress={() => void load()} />
+            {busy !== null ? (
+              <View style={{ width: 20, alignItems: "center" }}>
+                <ActivityIndicator size="small" color={c.muted} />
+              </View>
+            ) : null}
           </View>
         </View>
 
         {subTab === "changes" ? (
           <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 10 }}>
             {loading && changes === null ? (
-              <View style={{ padding: 16, alignItems: "center" }}>
-                <ActivityIndicator color={theme.colors.foregroundMuted} />
+              <View style={{ padding: 24, alignItems: "center" }}>
+                <ActivityIndicator color={c.muted} />
               </View>
             ) : null}
             {nothingToShow ? (
-              <View style={{ padding: 18, alignItems: "center", gap: 6 }}>
-                <Icon name="CheckCircle2" size={18} color={theme.colors.statusSuccess} />
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 12.5 : 11 }}>工作区干净，没有待提交的改动</Text>
-              </View>
+              <EmptyState icon="CircleCheck" title="工作区干净" detail="没有待提交的改动" />
             ) : null}
             {visibleGroups.map((group) => {
               const collapsed = collapsedGroups.has(group.key);
@@ -460,23 +516,36 @@ export function CommitPanel({
               return (
                 <View key={group.key}>
                   <GroupHeader
-                    theme={theme}
                     title={group.title}
                     count={group.entries.length}
                     checked={checkedCount}
+                    expanded={!collapsed}
                     onToggle={() => toggleGroup(group.key)}
                     onSelectAll={() => selectMany(group.entries, checkedCount < group.entries.length)}
                     action={
                       group.key === "staged" ? (
-                        <IconButton icon="CircleDashed" label="取消整组暂存" theme={theme} size={12} disabled={busy !== null} onPress={() => unstage(group.entries.map((entry) => entry.path))} />
+                        <IconButton
+                          icon="CircleDashed"
+                          label="取消整组暂存"
+                          size={m.phone ? 32 : 24}
+                          iconSize={m.icon}
+                          disabled={busy !== null}
+                          onPress={() => unstage(group.entries.map((entry) => entry.path))}
+                        />
                       ) : group.key !== "conflicts" ? (
-                        <IconButton icon="CirclePlus" label="暂存整组" theme={theme} size={12} disabled={busy !== null} onPress={() => stage(group.entries.map((entry) => entry.path))} />
+                        <IconButton
+                          icon="CirclePlus"
+                          label="暂存整组"
+                          size={m.phone ? 32 : 24}
+                          iconSize={m.icon}
+                          disabled={busy !== null}
+                          onPress={() => stage(group.entries.map((entry) => entry.path))}
+                        />
                       ) : undefined
                     }
                   />
                   {!collapsed ? (
                     <ChangeGroupBody
-                      theme={theme}
                       group={group}
                       selected={selected}
                       groupByDir={groupByDir}
@@ -494,49 +563,53 @@ export function CommitPanel({
         ) : (
           <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 10 }}>
             {stashes?.ok && stashes.stashes.length === 0 ? (
-              <View style={{ padding: 18, alignItems: "center", gap: 6 }}>
-                <Icon name="PackageOpen" size={18} color={theme.colors.foregroundMuted} />
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>没有贮藏条目</Text>
-              </View>
+              <EmptyState icon="PackageOpen" title="没有贮藏" detail="贮藏勾选的文件或全部改动后，会列在这里" />
             ) : null}
             {stashes?.ok
               ? stashes.stashes.map((stash) => {
                   const expanded = expandedStashes.has(stash.index);
                   return (
-                    <View key={stash.label} style={{ marginHorizontal: 6, marginTop: 6, borderRadius: 6, borderWidth: 1, borderColor: theme.colors.border, overflow: "hidden" }}>
+                    <View
+                      key={stash.label}
+                      style={{ marginHorizontal: 8, marginTop: 8, borderRadius: radius.card, borderWidth: 1, borderColor: c.line, overflow: "hidden" }}
+                    >
                       <HoverPressable
                         accessibilityRole="button"
                         accessibilityLabel={`贮藏 ${stash.subject}`}
+                        aria-expanded={expanded}
                         onPress={() => toggleStash(stash.index)}
                         style={({ hovered }) => ({
                           flexDirection: "row",
                           alignItems: "center",
-                          gap: 6,
-                          paddingHorizontal: 8,
-                          paddingVertical: touch ? 9 : 6,
-                          backgroundColor: hovered ? theme.colors.surface1 : theme.colors.surface0,
+                          gap: 8,
+                          paddingLeft: 12,
+                          paddingRight: 4,
+                          paddingVertical: m.phone ? 10 : 6,
+                          ...transition,
+                          backgroundColor: rowWash(c, hovered),
                         })}
                       >
-                        <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={touch ? 14 : 12} color={theme.colors.foregroundMuted} />
-                        <Icon name="Package" size={touch ? 14 : 12} color={theme.colors.accent} />
-                        <View style={{ flex: 1, minWidth: 0 }}>
-                          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: touch ? 12.5 : 11 }}>
+                        <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={m.icon} color={c.muted} />
+                        <Icon name="Package" size={m.icon} color={c.accent} />
+                        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                          <Text numberOfLines={1} style={{ ...type.body, color: c.text }}>
                             {stash.subject}
                           </Text>
-                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9 }}>
+                          <SubLine>
                             {stash.label} · {formatRelativeTime(stash.date)} · {stash.files.length} 个文件
-                          </Text>
+                          </SubLine>
                         </View>
-                        <MenuButton theme={theme} label={`贮藏 ${stash.label} 的操作`} items={stashMenu(stash)} size={touch ? 15 : 12} />
+                        <MenuButton label={`贮藏 ${stash.label} 的操作`} icon="Archive" items={stashMenu(stash)} />
                       </HoverPressable>
                       {expanded ? (
-                        <View style={{ borderTopWidth: 1, borderTopColor: theme.colors.border, paddingVertical: 2 }}>
+                        <View style={{ borderTopWidth: 1, borderTopColor: c.line, paddingVertical: 4, gap: 2 }}>
                           {stash.files.map((file) => (
-                            <View key={file.path} style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, paddingVertical: touch ? 6 : 3 }}>
-                              <View style={{ width: touch ? 16 : 12, height: touch ? 16 : 12, borderRadius: 3, backgroundColor: statusColorOf(file.status), alignItems: "center", justifyContent: "center" }}>
-                                <Text style={{ color: theme.colors.surface0, fontSize: touch ? 9.5 : 8, fontWeight: "700" }}>{file.status}</Text>
-                              </View>
-                              <Text numberOfLines={1} ellipsizeMode="middle" style={{ color: theme.colors.foreground, fontSize: touch ? 12 : 10.5, fontFamily: MONO_FONT, flex: 1 }}>
+                            <View
+                              key={file.path}
+                              style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: m.phone ? 6 : 3 }}
+                            >
+                              <StatusBadge status={file.status} />
+                              <Text numberOfLines={1} ellipsizeMode="middle" style={{ ...mono, fontSize: m.mono, lineHeight: type.small.lineHeight, color: c.text, flex: 1 }}>
                                 {file.path}
                               </Text>
                             </View>
@@ -551,136 +624,71 @@ export function CommitPanel({
         )}
       </View>
 
-      {/* Message area: side column when wide, compact footer when stacked. */}
+      {/* Message area: side column when wide, a footer of its own height when stacked. */}
       <View
         style={{
-          flex: compact ? 0 : 1,
-          flexShrink: compact ? 0 : undefined,
-          minWidth: compact ? undefined : 260,
-          maxWidth: compact ? undefined : 340,
+          // Stacked, no `flex`: a basis of 0 would give it no height and push it out of the panel.
+          // Beside the files it has a width of its own, so the files keep the rest of the panel.
+          width: compact ? undefined : MESSAGE_WIDTH,
+          flexShrink: 0,
           padding: 8,
-          gap: compact ? 6 : 8,
+          gap: 8,
           justifyContent: "flex-start",
-          backgroundColor: compact ? theme.colors.surface1 : "transparent",
+          backgroundColor: compact ? c.surface : "transparent",
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <HoverPressable
-            accessibilityRole="button"
-            accessibilityLabel="修正上一提交（amend）"
-            onPress={() => {
-              const next = !amend;
-              setAmend(next);
-              if (next && message.trim().length === 0) {
-                if (recentMessages[0]) {
-                  setMessage(recentMessages[0]);
-                } else if (repoPath) {
-                  recentRpc({ repoPath })
-                    .then((result) => {
-                      if (result.ok && result.messages[0]) {
-                        setRecentMessages(result.messages);
-                        setMessage((cur) => (cur.trim().length === 0 ? result.messages[0]! : cur));
-                      }
-                    })
-                    .catch(() => undefined);
-                }
-              }
-            }}
-            style={({ hovered }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 5,
-              paddingHorizontal: 6,
-              paddingVertical: touch ? 6 : 3,
-              borderRadius: 6,
-              borderWidth: 1,
-              borderColor: amend ? theme.colors.accent : theme.colors.border,
-              backgroundColor: amend ? mixWithBackground(theme.colors.accent, theme.colors.surface0, 0.85) : hovered ? theme.colors.surface1 : "transparent",
-            })}
-          >
-            <View
-              style={{
-                width: touch ? 16 : 12,
-                height: touch ? 16 : 12,
-                borderRadius: 3,
-                borderWidth: 1,
-                borderColor: amend ? theme.colors.accent : theme.colors.border,
-                backgroundColor: amend ? theme.colors.accent : "transparent",
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              {amend ? <Icon name="Check" size={touch ? 11 : 8} color={theme.colors.accentForeground} /> : null}
-            </View>
-            <Text style={{ color: theme.colors.foreground, fontSize: touch ? 12 : 10.5 }}>修正上一提交</Text>
-          </HoverPressable>
-          <HoverPressable
-            accessibilityRole="button"
-            accessibilityLabel="最近提交信息"
-            onPress={() => setRecentOpen(true)}
-            style={({ hovered }) => ({
-              paddingHorizontal: touch ? 8 : 6,
-              paddingVertical: touch ? 8 : 3,
-              borderRadius: 6,
-              backgroundColor: hovered ? theme.colors.surface1 : "transparent",
-            })}
-          >
-            <Icon name="History" size={touch ? 16 : 13} color={theme.colors.foregroundMuted} />
-          </HoverPressable>
-          <Text style={{ marginLeft: "auto", color: theme.colors.foregroundMuted, fontSize: touch ? 11 : 9.5 }}>
-            勾选 {checkedPaths.length} 个文件
-          </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          {/* Out to the column's edge, so the box lines up with the field under it. */}
+          <View style={{ marginHorizontal: -8, flexShrink: 1 }}>
+            <CheckRow label="修正上一提交" checked={amend} onChange={() => toggleAmend()} />
+          </View>
+          <IconButton icon="History" label="最近提交信息" onPress={() => setRecentOpen(true)} />
+          <Text style={{ marginLeft: "auto", ...type.small, ...nums, color: c.muted }}>勾选 {checkedPaths.length} 个文件</Text>
         </View>
 
-        <TextInput
+        <TextField
+          accessibilityLabel="提交信息"
+          mono
           value={message}
           onChangeText={setMessage}
           placeholder="提交信息…"
-          placeholderTextColor={theme.colors.foregroundMuted}
           multiline
+          textAlignVertical="top"
+          wrapStyle={{ flexShrink: 0 }}
           style={{
-            color: theme.colors.foreground,
-            fontSize: touch ? 13.5 : 11.5,
-            fontFamily: MONO_FONT,
-            backgroundColor: theme.colors.surface1,
-            borderRadius: 6,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            paddingHorizontal: 8,
-            paddingVertical: touch ? 8 : 6,
-            minHeight: compact ? (touch ? 64 : 56) : 96,
-            maxHeight: compact ? 120 : undefined,
-            textAlignVertical: "top",
-            flex: compact ? 0 : undefined,
+            // Of its own height, growing with the message: the buttons stay right under it.
+            minHeight: m.phone ? 72 : compact ? 64 : 96,
+            maxHeight: compact ? 140 : undefined,
           }}
         />
 
-        <View style={{ flexDirection: "row", gap: 8 }}>
-          <CommitButton
-            theme={theme}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          <Button
+            tone="primary"
+            size={compact ? "sm" : "md"}
             label={amend ? "修正提交" : "提交"}
             icon="Check"
             disabled={busy !== null || (!amend && checkedPaths.length === 0)}
             onPress={() => void doCommit(false)}
           />
-          <CommitButton
-            theme={theme}
+          <Button
+            tone="secondary"
+            size={compact ? "sm" : "md"}
             label="提交并推送"
             icon="CloudUpload"
-            ghost
             disabled={busy !== null || (!amend && checkedPaths.length === 0)}
             onPress={() => void doCommit(true)}
           />
         </View>
       </View>
 
-      <DiffView theme={theme} open={diffOpen} onOpenChange={setDiffOpen} repoPath={repoPath} request={diffRequest} />
+      <DiffView open={diffOpen} onOpenChange={setDiffOpen} repoPath={repoPath} request={diffRequest} />
 
       <ContextMenuModal
-        theme={theme}
         open={recentOpen}
         onOpenChange={setRecentOpen}
         title="最近提交信息"
+        icon="History"
         items={recentMessages.slice(0, 10).map((text, index) => ({
           key: `msg-${index}`,
           label: text.split("\n")[0] ?? text,
@@ -690,7 +698,6 @@ export function CommitPanel({
       />
 
       <ConfirmDialog
-        theme={theme}
         open={rollbackTarget !== null}
         onOpenChange={(open) => {
           if (!open) setRollbackTarget(null);
@@ -707,7 +714,6 @@ export function CommitPanel({
       />
 
       <ConfirmDialog
-        theme={theme}
         open={stashConfirm !== null}
         onOpenChange={(open) => {
           if (!open) setStashConfirm(null);
@@ -727,67 +733,61 @@ export function CommitPanel({
   );
 }
 
-function SubTab({ theme, label, active, onPress }: { theme: PanelTheme; label: string; active: boolean; onPress: () => void }) {
-  const touch = useTouchLayout();
+/** The smaller line under a row's name. */
+function SubLine({ children }: { children: React.ReactNode }) {
+  const c = useKit();
   return (
-    <HoverPressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      onPress={onPress}
-      style={({ hovered }) => ({
-        paddingHorizontal: 10,
-        paddingVertical: touch ? 8 : 4,
-        borderRadius: 6,
-        backgroundColor: active ? theme.colors.surface2 : hovered ? theme.colors.surface1 : "transparent",
-      })}
-    >
-      <Text style={{ color: active ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: touch ? 12.5 : 11, fontWeight: active ? "600" : "400" }}>
-        {label}
-      </Text>
-    </HoverPressable>
+    <Text numberOfLines={1} style={{ ...type.small, color: c.muted }}>
+      {children}
+    </Text>
   );
 }
 
 function GroupHeader({
-  theme,
   title,
   count,
   checked,
+  expanded,
   onToggle,
   onSelectAll,
   action,
 }: {
-  theme: PanelTheme;
   title: string;
   count: number;
   checked: number;
+  expanded: boolean;
   onToggle: () => void;
   onSelectAll: () => void;
   action?: React.ReactNode;
 }) {
-  const touch = useTouchLayout();
+  const c = useKit();
+  const m = useMetrics();
   const state = checked === 0 ? "none" : checked === count ? "all" : "some";
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 6, paddingVertical: touch ? 3 : 2, marginTop: 4 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 6, paddingTop: 8, paddingBottom: 2 }}>
       <HoverPressable
         accessibilityRole="button"
         accessibilityLabel={`${title}（${count}）`}
+        aria-expanded={expanded}
         onPress={onToggle}
         style={({ hovered }) => ({
           flexDirection: "row",
           alignItems: "center",
-          gap: 3,
+          gap: 6,
           flex: 1,
           minWidth: 0,
-          paddingVertical: touch ? 6 : 3,
-          borderRadius: 4,
-          backgroundColor: hovered ? theme.colors.surface1 : "transparent",
+          paddingVertical: 4,
+          paddingHorizontal: 4,
+          borderRadius: radius.control,
+          ...transition,
+          backgroundColor: rowWash(c, hovered),
         })}
       >
-        <Icon name="ChevronDown" size={touch ? 14 : 12} color={theme.colors.foregroundMuted} />
-        <TriCheckbox theme={theme} state={state} onPress={onSelectAll} />
-        <Text style={{ color: theme.colors.foreground, fontSize: touch ? 12 : 11, fontWeight: "600" }}>{title}</Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 11 : 10 }}>{count}</Text>
+        <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={m.icon} color={c.muted} />
+        {/* Named after its group, as the tags pane names its boxes: three boxes all called 「全选」 tell nobody which is which. */}
+        <TriCheckbox state={state} label={`${state === "all" ? "取消全选" : "全选"} ${title}`} onPress={onSelectAll} />
+        <Text style={{ ...type.label, color: c.text }}>{title}</Text>
+        <Text style={{ ...type.label, fontWeight: "400", ...nums, color: c.muted }}>{count}</Text>
       </HoverPressable>
       {action}
     </View>
@@ -795,7 +795,6 @@ function GroupHeader({
 }
 
 function ChangeGroupBody({
-  theme,
   group,
   selected,
   groupByDir,
@@ -805,7 +804,6 @@ function ChangeGroupBody({
   onOpenDiff,
   menuFor,
 }: {
-  theme: PanelTheme;
   group: { key: string; title: string; entries: ChangeEntry[] };
   selected: Set<string>;
   groupByDir: boolean;
@@ -815,14 +813,14 @@ function ChangeGroupBody({
   onOpenDiff: (entry: ChangeEntry) => void;
   menuFor: (entry: ChangeEntry) => MenuItem[];
 }) {
-  const touch = useTouchLayout();
+  const c = useKit();
+  const m = useMetrics();
   if (!groupByDir) {
     return (
       <View>
         {group.entries.map((entry) => (
           <ChangeFileRow
             key={entryKey(entry)}
-            theme={theme}
             entry={entry}
             checked={selected.has(entryKey(entry))}
             onToggle={() => onToggle(entryKey(entry))}
@@ -845,24 +843,23 @@ function ChangeGroupBody({
         <HoverPressable
           accessibilityRole="button"
           accessibilityLabel={`目录 ${dir.name}`}
+          aria-expanded={expanded}
           onPress={() => onToggleDir(dir.path)}
           style={({ hovered }) => ({
             flexDirection: "row",
             alignItems: "center",
-            gap: 6,
-            paddingHorizontal: 8,
-            paddingVertical: touch ? 7 : 3,
-            marginLeft: 8 + depth * (touch ? 14 : 12),
-            borderRadius: 4,
-            backgroundColor: hovered ? theme.colors.surface1 : "transparent",
+            gap: 4,
+            ...rowFrame(m),
+            marginLeft: 8 + depth * 12,
+            backgroundColor: rowWash(c, hovered),
           })}
         >
-          <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={touch ? 13 : 11} color={theme.colors.foregroundMuted} />
-          <Icon name="Folder" size={touch ? 13 : 11} color={theme.colors.foregroundMuted} />
-          <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 12 : 10.5, fontFamily: MONO_FONT, flexShrink: 1 }}>
+          <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={m.icon} color={c.muted} />
+          <Icon name="Folder" size={m.icon} color={c.muted} />
+          <Text numberOfLines={1} style={{ ...mono, fontSize: m.meta, lineHeight: type.small.lineHeight, color: c.muted, flexShrink: 1 }}>
             {dir.name}
           </Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: touch ? 10.5 : 9, opacity: 0.7 }}>
+          <Text style={{ ...type.label, fontWeight: "400", ...nums, color: c.muted }}>
             {dirChecked}/{dirEntries.length}
           </Text>
         </HoverPressable>
@@ -871,7 +868,6 @@ function ChangeGroupBody({
             {dir.files.map((file) => (
               <ChangeFileRow
                 key={entryKey(file.value)}
-                theme={theme}
                 entry={file.value}
                 checked={selected.has(entryKey(file.value))}
                 onToggle={() => onToggle(entryKey(file.value))}
@@ -891,7 +887,6 @@ function ChangeGroupBody({
       {tree.rootFiles.map((file) => (
         <ChangeFileRow
           key={entryKey(file.value)}
-          theme={theme}
           entry={file.value}
           checked={selected.has(entryKey(file.value))}
           onToggle={() => onToggle(entryKey(file.value))}
@@ -905,7 +900,6 @@ function ChangeGroupBody({
 }
 
 function ChangeFileRow({
-  theme,
   entry,
   checked,
   onToggle,
@@ -913,7 +907,6 @@ function ChangeFileRow({
   menu,
   depth = 0,
 }: {
-  theme: PanelTheme;
   entry: ChangeEntry;
   checked: boolean;
   onToggle: () => void;
@@ -921,12 +914,13 @@ function ChangeFileRow({
   menu: MenuItem[];
   depth?: number;
 }) {
-  const touch = useTouchLayout();
+  const c = useKit();
+  const m = useMetrics();
   const color = statusColorOf(entry.status);
-  const letter = statusLetter(entry);
-  // Where the file sits, and what a rename moved it from; empty for a file at the repository root.
+  // Where the file sits, and for a rename what it was called; empty for a file at the repository root.
   const dir = dirname(entry.path);
-  const where = `${dir !== "." ? dir : ""}${entry.oldPath ? ` ← ${entry.oldPath}` : ""}`;
+  const where = [dir !== "." ? dir : "", entry.oldPath ? `原 ${entry.oldPath}` : ""].filter(Boolean).join(" · ");
+  const name = { ...mono, fontSize: m.phone ? type.body.fontSize : m.mono, lineHeight: type.small.lineHeight, color: c.text } as const;
   return (
     <HoverPressable
       accessibilityRole="button"
@@ -935,119 +929,39 @@ function ChangeFileRow({
       style={({ hovered }) => ({
         flexDirection: "row",
         alignItems: "center",
-        gap: 6,
-        paddingHorizontal: 8,
-        paddingVertical: touch ? 6 : 3,
-        marginLeft: 20 + depth * (touch ? 14 : 12),
+        gap: 8,
         marginRight: 6,
-        borderRadius: 4,
-        backgroundColor: hovered ? theme.colors.surface1 : "transparent",
+        marginLeft: 12 + depth * 12,
+        ...rowFrame(m),
+        ...transition,
+        backgroundColor: rowWash(c, hovered),
       })}
     >
-      <HoverPressable
-        accessibilityRole="button"
-        accessibilityLabel={checked ? "取消勾选" : "勾选"}
-        onPress={onToggle}
-        hitSlop={touch ? 8 : 4}
-        style={() => ({
-          width: touch ? 18 : 13,
-          height: touch ? 18 : 13,
-          borderRadius: 3,
-          borderWidth: 1,
-          borderColor: checked ? theme.colors.accent : theme.colors.border,
-          backgroundColor: checked ? theme.colors.accent : "transparent",
-          alignItems: "center",
-          justifyContent: "center",
-        })}
-      >
-        {checked ? <Icon name="Check" size={touch ? 12 : 9} color={theme.colors.accentForeground} /> : null}
-      </HoverPressable>
-      <View
-        style={{
-          width: touch ? 18 : 14,
-          height: touch ? 18 : 14,
-          borderRadius: 3,
-          alignItems: "center",
-          justifyContent: "center",
-          backgroundColor: color,
-        }}
-      >
-        <Text style={{ color: theme.colors.surface0, fontSize: touch ? 10 : 8.5, fontWeight: "700" }}>{letter}</Text>
-      </View>
-      {touch ? (
+      {/* The panel's own box, not the kit's checkbox: this one answers Space. */}
+      <TriCheckbox state={checked ? "all" : "none"} label={`${checked ? "取消勾选" : "勾选"} ${entry.path}`} onPress={onToggle} />
+      <StatusBadge status={entry.status} letter={statusLetter(entry)} />
+      {m.phone ? (
         /* Two lines: the name keeps its width, the folder goes below. */
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12.5, fontFamily: MONO_FONT }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+          <Text numberOfLines={1} style={name}>
             {basename(entry.path)}
           </Text>
-          {where.length > 0 ? (
-            <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, opacity: 0.8 }}>
-              {where}
-            </Text>
-          ) : null}
+          {where.length > 0 ? <SubLine>{where}</SubLine> : null}
         </View>
       ) : (
-        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6, flex: 1, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 10.5, fontFamily: MONO_FONT }}>
+        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, flex: 1, minWidth: 0 }}>
+          {/* The name keeps its width, short of three fifths of the line: the folder and the earlier
+              name of a rename give way first, being read after it. */}
+          <Text numberOfLines={1} style={{ ...name, flexShrink: 0, maxWidth: "60%" }}>
             {basename(entry.path)}
           </Text>
-          <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 9.5, flexShrink: 1, opacity: 0.8 }}>
+          <Text numberOfLines={1} style={{ ...type.small, color: c.muted, flexShrink: 1, minWidth: 0 }}>
             {where}
           </Text>
         </View>
       )}
-      {entry.conflict ? <Icon name="TriangleAlert" size={touch ? 13 : 11} color={color} /> : null}
-      <MenuButton theme={theme} label={`文件 ${basename(entry.path)} 的操作`} items={menu} size={touch ? 15 : 12} />
-    </HoverPressable>
-  );
-}
-
-function CommitButton({
-  theme,
-  label,
-  icon,
-  ghost = false,
-  disabled = false,
-  onPress,
-}: {
-  theme: PanelTheme;
-  label: string;
-  icon: string;
-  ghost?: boolean;
-  disabled?: boolean;
-  onPress: () => void;
-}) {
-  const touch = useTouchLayout();
-  return (
-    <HoverPressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      disabled={disabled}
-      onPress={onPress}
-      style={({ hovered }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "center",
-        gap: 6,
-        flex: 1,
-        paddingVertical: touch ? 10 : 7,
-        borderRadius: 6,
-        opacity: disabled ? 0.5 : hovered ? 0.88 : 1,
-        backgroundColor: ghost ? "transparent" : theme.colors.accent,
-        borderWidth: ghost ? 1 : 0,
-        borderColor: theme.colors.border,
-      })}
-    >
-      <Icon name={icon} size={touch ? 15 : 13} color={ghost ? theme.colors.foreground : theme.colors.accentForeground} />
-      <Text
-        style={{
-          color: ghost ? theme.colors.foreground : theme.colors.accentForeground,
-          fontSize: touch ? 13 : 11.5,
-          fontWeight: "600",
-        }}
-      >
-        {label}
-      </Text>
+      {entry.conflict ? <Icon name="TriangleAlert" size={m.icon} color={statusColorOf("UU")} /> : null}
+      <MenuButton label={`文件 ${basename(entry.path)} 的操作`} icon="FileDiff" items={menu} />
     </HoverPressable>
   );
 }

@@ -1,15 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Text, View, type ScrollView as RNScrollView } from "react-native";
-import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/react-native";
+import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { useRpc } from "@getpaseo/plugin/client";
 import { gitDiffRpc } from "../shared/contracts";
 import { basename } from "./format";
-import { IconButton, MONO_FONT, type PanelTheme } from "./parts";
+import { STATUS_COLORS, statusText } from "./colors";
+import { IconButton, Notice, alpha, mono, nums, radius, type, useKit } from "./kit";
+import { Dialog, useMetrics } from "./parts";
 import type { DiffResult } from "../shared/types";
 
 /**
- * Inline unified-diff viewer shown in a modal — Paseo has no diff editor API,
+ * Inline unified-diff viewer shown in a dialog — Paseo has no diff editor API,
  * so the panel renders the patch itself (IDEA's diff minus the side-by-side).
+ * The dialog hugs the patch: a two-line change gets two lines, not a window.
  */
 
 type DiffLine =
@@ -54,18 +57,18 @@ export interface DiffRequest {
 }
 
 export function DiffView({
-  theme,
   open,
   onOpenChange,
   repoPath,
   request,
 }: {
-  theme: PanelTheme;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   repoPath: string | null;
   request: DiffRequest | null;
 }) {
+  const c = useKit();
+  const m = useMetrics();
   const diffRpc = useRpc(gitDiffRpc);
   const [result, setResult] = useState<DiffResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -112,126 +115,104 @@ export function DiffView({
   const lines = useMemo(() => (result?.ok ? parseUnifiedDiff(result.text) : []), [result]);
   const title = request ? basename(request.path) : "差异";
 
+  const idle = !loading && result?.ok && !result.binary;
+
   return (
-    <Modal
-      open={open}
-      onOpenChange={onOpenChange}
-      title={`差异 · ${title}`}
-      icon={<Icon name="FileDiff" size={16} color={theme.colors.accent} />}
-    >
-      <Modal.Content scrollable={false}>
-        <View style={{ gap: 6 }}>
-          {request ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 26 }}>
-              <Text
-                numberOfLines={1}
-                style={{ flex: 1, minWidth: 0, color: theme.colors.foregroundMuted, fontSize: 10, fontFamily: MONO_FONT }}
-              >
-                {request.path}
-              </Text>
-              {canScrollX ? (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9 }}>左右滑动</Text>
-                  <IconButton
-                    icon="ChevronLeft"
-                    label="向左滚动差异"
-                    theme={theme}
-                    size={12}
-                    disabled={scrollX <= 1}
-                    onPress={() => scrollDiffBy(-scrollStep)}
-                  />
-                  <IconButton
-                    icon="ChevronRight"
-                    label="向右滚动差异"
-                    theme={theme}
-                    size={12}
-                    disabled={scrollX >= maxScrollX - 1}
-                    onPress={() => scrollDiffBy(scrollStep)}
-                  />
-                </View>
-              ) : null}
-            </View>
-          ) : null}
-          {loading ? (
-            <View style={{ paddingVertical: 24, alignItems: "center", gap: 8 }}>
-              <ActivityIndicator color={theme.colors.foregroundMuted} />
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>加载差异…</Text>
-            </View>
-          ) : null}
-          {!loading && result && !result.ok ? (
-            <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
-              {result.error ?? "无法读取差异"}
-            </Text>
-          ) : null}
-          {!loading && result?.ok && result.binary ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, paddingVertical: 16, textAlign: "center" }}>
-              二进制文件，无法展示文本差异
-            </Text>
-          ) : null}
-          {!loading && result?.ok && !result.binary && lines.length === 0 ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, paddingVertical: 16, textAlign: "center" }}>
-              没有文本差异（未跟踪文件需先暂存）
-            </Text>
-          ) : null}
-          {!loading && result?.ok && !result.binary && lines.length > 0 ? (
-            <View
-              style={{
-                height: 420,
-                alignSelf: "stretch",
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                overflow: "hidden",
-              }}
-            >
-              {/* The host modal caps its width (~520px), so the diff must fit
-                  the dialog instead of using a window-derived width. Code lines
-                  keep their natural width and scroll horizontally; the arrow
-                  controls next to the path make that gesture discoverable. */}
-              <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 8 }} nestedScrollEnabled>
-                <ScrollView
-                  ref={hScrollRef}
-                  horizontal
-                  nestedScrollEnabled
-                  scrollEventThrottle={16}
-                  onScroll={(event) => setScrollX(event.nativeEvent.contentOffset.x)}
-                  onContentSizeChange={(width) => setContentWidth(width)}
-                  onLayout={(event) => setViewportWidth(event.nativeEvent.layout.width)}
-                  contentContainerStyle={{ minWidth: "100%", alignItems: "flex-start" }}
-                >
-                  <View style={{ minWidth: "100%" }}>
-                    {lines.map((line, index) => (
-                      <DiffRow key={index} line={line} theme={theme} />
-                    ))}
-                  </View>
-                </ScrollView>
-                {result.truncated ? (
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, paddingVertical: 8, textAlign: "center" }}>
-                    差异过长，已截断显示
-                  </Text>
-                ) : null}
-              </ScrollView>
+    <Dialog open={open} onOpenChange={onOpenChange} title={`差异 · ${title}`} icon="FileDiff" footer={() => null}>
+      {request ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 28 }}>
+          <Text numberOfLines={1} ellipsizeMode="middle" style={{ ...type.small, ...mono, flex: 1, minWidth: 0, color: c.muted }}>
+            {request.path}
+          </Text>
+          {canScrollX ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+              <Text style={{ ...type.small, color: c.muted }}>左右滑动</Text>
+              <IconButton
+                icon="ChevronLeft"
+                label="向左滚动差异"
+                size={20}
+                iconSize={14}
+                disabled={scrollX <= 1}
+                onPress={() => scrollDiffBy(-scrollStep)}
+              />
+              <IconButton
+                icon="ChevronRight"
+                label="向右滚动差异"
+                size={20}
+                iconSize={14}
+                disabled={scrollX >= maxScrollX - 1}
+                onPress={() => scrollDiffBy(scrollStep)}
+              />
             </View>
           ) : null}
         </View>
-      </Modal.Content>
-    </Modal>
+      ) : null}
+      {loading ? (
+        <View style={{ paddingVertical: 32, alignItems: "center", gap: 8 }}>
+          <ActivityIndicator color={c.muted} />
+          <Text style={{ ...type.small, color: c.muted }}>加载差异…</Text>
+        </View>
+      ) : null}
+      {!loading && result && !result.ok ? <Notice tone="danger">{result.error ?? "无法读取差异"}</Notice> : null}
+      {!loading && result?.ok && result.binary ? (
+        <Text style={{ ...type.body, color: c.muted, paddingVertical: 16, textAlign: "center" }}>二进制文件，无法展示文本差异</Text>
+      ) : null}
+      {idle && lines.length === 0 ? (
+        <Text style={{ ...type.body, color: c.muted, paddingVertical: 16, textAlign: "center" }}>没有文本差异（未跟踪文件需先暂存）</Text>
+      ) : null}
+      {idle && lines.length > 0 ? (
+        <View
+          style={{
+            alignSelf: "stretch",
+            borderRadius: radius.control,
+            borderWidth: 1,
+            borderColor: c.line,
+            backgroundColor: c.sunken,
+            paddingVertical: 4,
+            overflow: "hidden",
+          }}
+        >
+          {/* The host's dialog is at most ~520px wide, so the diff fits the dialog instead of
+              taking a window-derived width. Code lines keep their natural width and scroll
+              horizontally; the arrows next to the path make that gesture discoverable. */}
+          <ScrollView
+            ref={hScrollRef}
+            horizontal
+            nestedScrollEnabled
+            scrollEventThrottle={16}
+            onScroll={(event) => setScrollX(event.nativeEvent.contentOffset.x)}
+            onContentSizeChange={(width) => setContentWidth(width)}
+            onLayout={(event) => setViewportWidth(event.nativeEvent.layout.width)}
+            contentContainerStyle={{ minWidth: "100%", alignItems: "flex-start" }}
+          >
+            <View style={{ minWidth: "100%" }}>
+              {lines.map((line, index) => (
+                <DiffRow key={index} line={line} />
+              ))}
+            </View>
+          </ScrollView>
+          {result.truncated ? (
+            <Text style={{ ...type.small, color: c.muted, paddingVertical: 8, textAlign: "center" }}>差异过长，已截断显示</Text>
+          ) : null}
+        </View>
+      ) : null}
+    </Dialog>
   );
 }
 
-function DiffRow({ line, theme }: { line: DiffLine; theme: PanelTheme }) {
+function DiffRow({ line }: { line: DiffLine }) {
+  const c = useKit();
+  const m = useMetrics();
+  const code = { ...mono, fontSize: m.mono, lineHeight: Math.round(m.mono * 1.45) } as const;
   if (line.kind === "hunk") {
     return (
       <Text
         numberOfLines={1}
         style={{
+          ...code,
           alignSelf: "stretch",
-          color: theme.colors.foregroundMuted,
-          fontSize: 10,
-          lineHeight: 15,
-          fontFamily: MONO_FONT,
-          backgroundColor: theme.colors.surface2,
+          color: c.muted,
+          backgroundColor: c.raised,
           paddingVertical: 2,
           paddingHorizontal: 8,
         }}
@@ -242,29 +223,21 @@ function DiffRow({ line, theme }: { line: DiffLine; theme: PanelTheme }) {
   }
   const oldNo = line.kind === "add" ? "" : String(line.oldLine);
   const newNo = line.kind === "del" ? "" : String(line.newLine);
+  // IDEA's colors for added and removed lines; heavier on a light theme where they are text.
+  const added = statusText(STATUS_COLORS.added, c.text, c.light);
+  const removed = statusText(STATUS_COLORS.conflict, c.text, c.light);
   const background =
-    line.kind === "add"
-      ? "rgba(106, 135, 89, 0.18)"
-      : line.kind === "del"
-        ? "rgba(193, 84, 80, 0.16)"
-        : "transparent";
-  const tint =
-    line.kind === "add" ? "#7fb069" : line.kind === "del" ? "#d1675a" : theme.colors.foreground;
+    line.kind === "add" ? alpha(STATUS_COLORS.added, c.light ? 0.18 : 0.24) : line.kind === "del" ? alpha(STATUS_COLORS.conflict, c.light ? 0.14 : 0.22) : "transparent";
+  const tint = line.kind === "add" ? added : line.kind === "del" ? removed : c.text;
+  const number = { ...code, ...nums, width: Math.round(m.mono * 3.6) + 14, textAlign: "right" as const, color: c.muted };
   return (
     <View style={{ flexDirection: "row", alignSelf: "stretch", backgroundColor: background }}>
-      <Text style={{ width: 44, textAlign: "right", paddingRight: 6, color: theme.colors.foregroundMuted, fontSize: 10, lineHeight: 15, fontFamily: MONO_FONT, opacity: 0.7 }}>
-        {oldNo}
-      </Text>
-      <Text style={{ width: 44, textAlign: "right", paddingRight: 8, color: theme.colors.foregroundMuted, fontSize: 10, lineHeight: 15, fontFamily: MONO_FONT, opacity: 0.7 }}>
-        {newNo}
-      </Text>
-      <Text style={{ width: 12, textAlign: "center", color: tint, fontSize: 10.5, lineHeight: 15, fontFamily: MONO_FONT }}>
+      <Text style={{ ...number, paddingRight: 6 }}>{oldNo}</Text>
+      <Text style={{ ...number, paddingRight: 8 }}>{newNo}</Text>
+      <Text style={{ ...code, width: 14, textAlign: "center", color: tint }}>
         {line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}
       </Text>
-      <Text
-        numberOfLines={1}
-        style={{ flexShrink: 0, color: tint, fontSize: 10.5, lineHeight: 15, fontFamily: MONO_FONT, paddingRight: 8 }}
-      >
+      <Text numberOfLines={1} style={{ ...code, flexShrink: 0, color: tint, paddingRight: 8 }}>
         {line.text}
       </Text>
     </View>
