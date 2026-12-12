@@ -69,7 +69,7 @@
 
 | 组件 | 用在 | 规则 |
 | --- | --- | --- |
-| `Button` | 一切文字按钮 | `primary` 一个区域最多一个；`secondary` 是普通操作；`ghost` 给放弃、返回这类退让动作；`danger` 给撤销、删除这类会拿走东西的操作 |
+| `Button` | 一切文字按钮 | 同一组里最多一个 `primary`，其余是 `secondary` 或 `ghost`；`ghost` 给放弃、返回这类退让动作；`danger` 给撤销、删除这类会拿走东西的操作。同组大小一致（见下面的「按钮组」） |
 | `ConfirmButton` | 所有难撤销的操作 | 第一次点变红并换成后果文字，4 秒内再点才执行。全仓库只有这一种确认方式 |
 | `IconButton` | 只有图标的按钮 | 必须给 `label`，读屏软件靠它 |
 | `Tag` | 状态和分类 | 高 20，语义色浅底加同色字 |
@@ -86,6 +86,11 @@
 | `Dialog`、`DialogFooter` | 对话框 | 标题栏和关闭按钮是宿主的；底部操作行是自己的：危险操作在左下，主操作在右下，「取消」在它左边。表单不加 `fill`，对话框随内容收高；长得放不下的列表才加 `fill`，对话框撑到最高、正文滚动、操作行不动（短列表加了会空出半截）。带未保存修改的对话框传 `guard`，关闭前底部换成「有未保存的修改 / 继续编辑 / 放弃修改」 |
 | `Disclosure` | 表单里不常用的一部分 | 标题一行，点开才显示内容；折叠着也照样随表单保存 |
 | `Icon` | 页面自己画的一个图标 | 组件库的部件各画各的；页面要单独放一个图标时从这里取，不在页面里直接引宿主 |
+
+**按钮组**：直接并排放着的按钮算一组——同一个行容器里、`DialogFooter` 里、`PaneHeader` 的 `actions` 这类属性里的。
+
+- 一组里最多一个 `primary`。二选一的两边各算各的：`{editing ? <Button tone="primary" label="保存" /> : <Button tone="primary" label="创建" />}` 没问题，同一行里常在的主按钮再放一个就是两个。
+- 同组大小一致：工具条里都写 `size="sm"`，对话框和页面主操作都不写。`IconButton` 的 `size` 是数字，和文字按钮并排时取 28（`height.sm`，也是它的默认值）或 32（`height.md`），跟旁边的一致。
 
 ## 交互与文案
 
@@ -115,7 +120,10 @@
 - 写死的字号数字；
 - 单独出现或领着标签的文字字符（`‹`、`▾`、`✕`、`＋` 这类），它们应当是图标；
 - 从已弃用的 `@getpaseo/plugin/client/react-native` 导入（改用 `@getpaseo/plugin/client/ui` 或 `react-native`）；
-- `accessibilityState`（宿主不读它；选中、勾选、忙碌改写 `aria-checked` / `aria-pressed` / `aria-busy`）。
+- `accessibilityState`（宿主不读它；选中、勾选、忙碌改写 `aria-checked` / `aria-pressed` / `aria-busy`）；
+- 同一组按钮里不止一个 `primary`，或者 `Button`、`ConfirmButton` 的大小不一。
+
+最后一条要读 JSX 的结构（`scripts/jsx-tree.mjs`），只看 `.tsx`。「一组」按上面说的算，容器是不是行只认它自己写出来的 `flexDirection: "row"`；`tone` 和 `size` 写成表达式的（`tone={danger ? "danger" : "primary"}`）不下结论，`IconButton` 的大小不比。一个文件读不平时，这一条对它不查——所有已接入插件的前端文件都读得平，这件事由测试守着。
 
 还没接入的插件不受检查。确有例外，在那一行末尾写注释说明原因：
 
