@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { FIXTURES, baseline, fails, fixturesOf, parseArgs, repoRoot, seed, sizesOf, themesOf, verdict, viewsOf } from "./ui-shots/cli.mjs";
-import { addEnv, clearFakes, configFor, descendsFrom, extraEnv, init, isolatedEnv, layout, pluginId, pluginsOf, status, withPlugins } from "./ui-shots/instance.mjs";
+import { addEnv, clearFakes, configFor, descendsFrom, extraEnv, init, isolatedEnv, layout, linkTools, pluginId, pluginsOf, status, withPlugins } from "./ui-shots/instance.mjs";
 import { pageCode } from "./ui-shots/driver.mjs";
 import { HOST, OVERLAYS, PANEL, SETTINGS, SETTINGS_MARK, SURFACE, settingsUrl } from "./ui-shots/host.mjs";
 import { compareHtml, compareMd, galleryHtml, indexMd, introduced, pairsOf, totals } from "./ui-shots/report.mjs";
@@ -101,7 +101,7 @@ test("换插件时配置里别的设置留着；init 写出来的配置读得回
   assert.match(readFileSync(place.sandbox, "utf8"), /\(deny network\*\)/);
 });
 
-test("隔离的环境里只有实例自己的：假的 HOME、隔离的 PASEO_HOME、不读系统配置也不问密码的 git，没有这个 shell 的任何东西；放假程序的目录排在 PATH 最前", (t) => {
+test("隔离的环境里只有实例自己的：假的 HOME、隔离的 PASEO_HOME、不读系统配置也不问密码的 git，没有这个 shell 的任何东西；PATH 上只有实例的 bin 和系统目录", (t) => {
   // An instance directory of this test's own: the default one may hold an instance that is up, with the environment its fixtures asked for.
   const place = instance(t);
   const env = isolatedEnv(place, { paseo: "/tools", node: "/node/bin" });
@@ -111,8 +111,37 @@ test("隔离的环境里只有实例自己的：假的 HOME、隔离的 PASEO_HO
   assert.equal(env.GIT_ASKPASS, "/usr/bin/false");
   assert.equal(env.TMPDIR, place.tmp);
   assert.equal(place.bin, join(place.dir, "bin"));
-  assert.equal(env.PATH, `${place.bin}:/tools:/node/bin:/usr/bin:/bin:/usr/sbin:/sbin`);
+  // Not the directories paseo and node were found in: on a developer's machine they hold its other programs too.
+  assert.equal(env.PATH, `${place.bin}:/usr/bin:/bin:/usr/sbin:/sbin`);
+  // The environment is handed out with the two links in place: there is no step to forget between seeding and starting.
+  assert.equal(readlinkSync(join(place.bin, "paseo")), "/tools");
+  assert.equal(readlinkSync(join(place.bin, "node")), "/node/bin/node");
   assert.deepEqual(Object.keys(env).sort(), ["GIT_ASKPASS", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "HOME", "LANG", "PASEO_HOME", "PATH", "SHELL", "TMPDIR"]);
+});
+
+test("paseo 和 node 按名字链进实例的 bin：清空假程序之后，下一次拿到环境时链接就回来了，指向变了也跟着变，别的名字不链", (t) => {
+  const place = instance(t);
+  const found = { paseo: "/tools/paseo", node: "/node/bin", chrome: "/nowhere/Chrome" };
+  linkTools(place, found);
+  assert.equal(readlinkSync(join(place.bin, "paseo")), "/tools/paseo");
+  assert.equal(readlinkSync(join(place.bin, "node")), "/node/bin/node");
+  // The links are made again rather than trusted: a stale one — to a program that moved — would be run all the same.
+  rmSync(join(place.bin, "paseo"));
+  rmSync(join(place.bin, "node"));
+  writeFileSync(join(place.bin, "node"), "not a link");
+  linkTools(place, { ...found, paseo: "/elsewhere/paseo" });
+  assert.equal(readlinkSync(join(place.bin, "paseo")), "/elsewhere/paseo");
+  assert.equal(readlinkSync(join(place.bin, "node")), "/node/bin/node");
+  // Seeding empties bin, links included: the next environment handed out puts them back.
+  seed(place, ["dsh"]);
+  assert.deepEqual(readdirSync(place.bin), []);
+  isolatedEnv(place, { ...found, paseo: "/moved/paseo" });
+  assert.equal(readlinkSync(join(place.bin, "paseo")), "/moved/paseo");
+  assert.equal(readlinkSync(join(place.bin, "node")), "/node/bin/node");
+  // The fake a fixture put there is left alone: the two names are the instance's, the rest is the fixtures'.
+  seed(place, ["lark-bot"]);
+  isolatedEnv(place, found);
+  assert.deepEqual(readdirSync(place.bin).sort(), ["lark-cli", "node", "paseo"]);
 });
 
 /** An instance directory of this test's own, under the one prefix layout() accepts; removed afterwards. */
@@ -147,9 +176,13 @@ test("夹具可以给实例加环境变量，隔离靠的那几个不行：值�
   assert.throws(() => isolatedEnv(place, { paseo: "/tools", node: "/node/bin" }), /env\.json 要是一个对象/);
 });
 
-test("假数据：点名的才建，建不出某个就说出有哪些；上一轮留下的假程序和环境变量先清掉，这一轮没点名的不留给实例", (t) => {
+test("假数据：点名的才建，叫不上名字的就拒绝，拒绝在清掉和动手之前；上一轮留下的假程序和环境变量先清掉，这一轮没点名的不留给实例", (t) => {
   const place = instance(t);
+  // Refused before anything is cleared or built: what was there still is, and nothing new is.
+  writeFileSync(join(place.bin, "earlier"), "");
   assert.throws(() => seed(place, ["demo-shop", "nope"]), /没有叫 nope 的假数据（有：demo-shop、dsh、lark-bot、zcode）/);
+  assert.deepEqual(readdirSync(place.bin), ["earlier"]);
+  assert.equal(existsSync(join(place.fakeHome, "Projects")), false);
   assert.deepEqual(fixturesOf([{ fixtures: ["dsh", "zcode"] }, { fixtures: ["zcode"] }, {}]), ["dsh", "zcode"]);
   // Earlier fixtures left a program and a variable; this round names none that writes them.
   writeFileSync(join(place.bin, "left-over"), "#!/bin/sh\n");
@@ -169,7 +202,7 @@ test("三个插件的假数据各建各的，都在实例目录里：飞书有�
   const place = instance(t);
   seed(place, ["lark-bot", "dsh", "zcode"]);
   const env = isolatedEnv(place, { paseo: "/tools", node: "/node/bin" });
-  // The lark-bot plugin finds its program on the PATH; the fake is first there.
+  // The lark-bot plugin finds its program on the PATH; the fake is the only lark-cli that PATH can reach.
   assert.equal(env.PATH.split(":")[0], place.bin);
   assert.equal(existsSync(join(place.bin, "lark-cli")), true);
   const settings = JSON.parse(readFileSync(join(place.home, "plugin-settings", "lark-bot", "lark_bot.json"), "utf8"));

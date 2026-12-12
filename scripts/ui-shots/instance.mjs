@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { accessSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -8,8 +8,11 @@ import { fileURLToPath } from "node:url";
 //   another home and port      <dir>/home, and a port of its own
 //   an empty environment       isolatedEnv(): the fake HOME, PASEO_HOME, git that reads no system
 //                              configuration and never asks for a password, and nothing of the shell's
+//   no program of the machine  the PATH holds <dir>/bin and the system's directories, nothing else:
+//                              paseo and node are linked into bin by name (linkTools), the fake
+//                              programs the fixtures put there stand beside them
 //   no way out to the network  sandbox.sb: the loopback interface and unix sockets only
-//   fake data only             the fixtures — and fake programs, in <dir>/bin, ahead of everything else on the PATH
+//   fake data only             the fixtures
 //
 // The daemon in real use is never named: it could only be reached by a call that lost its
 // `--home`, or through what this process carries in its environment. So every call goes out with
@@ -24,8 +27,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
  * Where everything of an instance lives. `dir` is refused unless it is a directory of its own
  * under the system's temporary directory and named for this tool: `teardown` removes it without
- * a further question. `bin` holds the fake programs the fixtures put there, `envFile` what they
- * asked to add to the environment.
+ * a further question. `bin` is the only directory of its PATH: the links to `paseo` and `node`
+ * and the fake programs the fixtures put there. `envFile` holds what they asked to add to the
+ * environment.
  */
 export function layout({ dir = DEFAULTS.dir, port = DEFAULTS.port, debugPort = DEFAULTS.debugPort } = {}) {
   if (!/^\/(?:private\/)?tmp\/paseo-ui-shots[A-Za-z0-9._-]*$/.test(dir) || !Number.isInteger(port) || !Number.isInteger(debugPort)) {
@@ -141,13 +145,35 @@ export function clearFakes(place) {
 }
 
 /**
+ * Links `paseo` and `node` into `bin` by the names they are called by. The directories the two
+ * were found in are not put on the PATH: on a developer's machine they hold its other programs
+ * too — other agents' command lines among them — and a plugin that goes looking for its program
+ * on the PATH would find and run the real one.
+ *
+ * Made afresh every time: seeding empties `bin`, links included.
+ */
+export function linkTools(place, { paseo, node }) {
+  mkdirSync(place.bin, { recursive: true });
+  for (const [name, file] of [
+    ["paseo", paseo],
+    ["node", join(node, "node")],
+  ]) {
+    rmSync(join(place.bin, name), { force: true });
+    symlinkSync(file, join(place.bin, name));
+  }
+}
+
+/**
  * The environment of everything that talks to the isolated instance: empty, then only what it
  * needs. `paseo` and `node` are the directories the two were found in; the rest is said in the
- * README. `<dir>/bin` comes first, so a program the fixtures put there is found before a real one.
+ * README. The PATH is `bin` and the system's directories, so the two links `linkTools` makes —
+ * made here, whenever an environment is handed out, for there to be no step to forget — and the
+ * fixtures' fake programs are all that can be run.
  */
 export function isolatedEnv(place, { paseo, node }) {
+  linkTools(place, { paseo, node });
   const own = {
-    PATH: [place.bin, paseo, node, ...SYSTEM_PATH].join(":"),
+    PATH: [place.bin, ...SYSTEM_PATH].join(":"),
     // Paseo looks for its projects below HOME, and git reads its identity from it. It has to be set:
     // with HOME unset, Node's homedir() answers with the real home directory.
     HOME: place.fakeHome,
