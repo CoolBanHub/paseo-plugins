@@ -1,5 +1,6 @@
 // The Git panel in a workspace of the demo-shop fixture (see ../fixtures/demo-shop.mjs): the
-// commits, dates and authors are fixed, so the hash a step names is the same on every run.
+// commits, dates and authors are fixed, so the hash a step names is the same on every run. Its two
+// pages in the host's Settings close the tour.
 //
 // Measured on Paseo 0.21.1: at 400 wide the window has no sidebar, the panel has no column header
 // and so no view menu, and the host draws a dialog as a sheet.
@@ -27,5 +28,9 @@ export default {
     { name: "file-menu", title: "文件的菜单", run: `${CHANGES} await press('文件 client.ts 的操作', 1000);` },
     // The diff of a changed file, opened by pressing its row on the changes tab.
     { name: "diff", title: "差异", run: `${CHANGES} await press('文件 src/components/Header.tsx', 2000);` },
+    // The plugin's two pages in the host's Settings, each opened by its address: a view that names a `screen` starts there,
+    // and says itself what that page says once drawn.
+    { name: "settings-view", title: "设置：Git 面板", screen: "git-manager-view", ready: "密度", run: "" },
+    { name: "settings-proxy", title: "设置：Git 代理", screen: "git-manager-proxy", ready: "代理地址", run: "" },
   ],
 };
