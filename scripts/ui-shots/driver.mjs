@@ -108,16 +108,26 @@ const openSettingsCode = ({ plugin, ready }) => `
   const openSettings = async () => {
     const here = () => location.pathname.includes('/settings/hosts/') && location.pathname.includes('/plugins/${plugin}/');
     const said = /${ready}/;
-    // The plugin's part of a settings page (measured on 0.21.1): the block that holds the row of the page's own title — the one
-    // with the button "关于 <title>" — and what the plugin draws under it. It has no test id of its own, a plugin with a single
-    // page gets no strip of tabs to tell it by, and how deep the button sits differs between the two. So it is told by what
-    // it says: up from that button, the first block that says what a drawn page says — and never above the plugin's name.
+    // The plugin's part of a settings page (measured on 0.21.1, at 1280 and at 400): the block that holds the row of the page's
+    // own title — a small wrapper in it carries the title and the button "关于 <title>" — and what the plugin draws under it.
+    // It has no test id of its own, and a plugin with a single page gets no strip of tabs to tell it by. So it is found by its
+    // shape, not by what it says: up from the button, the first of its rows that something follows — the row itself, should
+    // the button sit in it directly, or the one above it — and the parent of that row is the page. What the page says only
+    // tells whether it has drawn: the strip of tabs and the host's own details sit round the page, and may say the same.
+    // Only a button under the plugin's own name counts: the ancestors of that name, five up and no further, are the plugin's
+    // column (it is the fourth; the settings sidebar first appears ten up), and a "关于 …" anywhere else on the page is
+    // about something else.
     const settingsPage = () => {
       const name = document.querySelector('[data-testid="plugin-page-name"]');
       if (!name) return null;
+      const column = [];
+      for (let above = name.parentElement, levels = 0; above && levels < 5; above = above.parentElement, levels += 1) column.push(above);
       for (const about of document.querySelectorAll('[aria-label^="关于 "]')) {
-        for (let block = about.parentElement, levels = 0; block && levels < 6 && !block.contains(name); block = block.parentElement, levels += 1) {
-          if (said.test(block.innerText || '')) return block;
+        if (!column.some((above) => above.contains(about))) continue;
+        for (let row = about.parentElement, levels = 0; row && levels < 2; row = row.parentElement, levels += 1) {
+          if (!row.nextElementSibling) continue;
+          const page = row.parentElement;
+          return said.test(page.innerText || '') ? page : null;
         }
       }
       return null;

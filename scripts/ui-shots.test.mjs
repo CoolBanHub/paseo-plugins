@@ -12,7 +12,7 @@ import { pageCode } from "./ui-shots/driver.mjs";
 import { HOST, OVERLAYS, PANEL, SETTINGS, SETTINGS_MARK, SURFACE, settingsUrl } from "./ui-shots/host.mjs";
 import { compareHtml, compareMd, galleryHtml, indexMd, introduced, pairsOf, totals } from "./ui-shots/report.mjs";
 import { CONTRAST, collectInPage, contrast, findings, summarize, wordsIn } from "./ui-shots/scan.mjs";
-import { addProjectStep, headOf, readyOf, scopeOf, screenOf, startOf } from "./ui-shots/shoot.mjs";
+import { addressOf, addProjectStep, headOf, readyOf, scopeOf, screenOf, startOf } from "./ui-shots/shoot.mjs";
 import { checkTour, loadTours } from "./ui-shots/tours.mjs";
 
 assert.equal(repoRoot(), fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, ""));
@@ -174,6 +174,18 @@ test("夹具可以给实例加环境变量，隔离靠的那几个不行：值�
   assert.throws(() => extraEnv(place), /env\.json 要是一个对象/);
   // A file that is not right is not ignored either: every call that would start something goes out with this environment.
   assert.throws(() => isolatedEnv(place, { paseo: "/tools", node: "/node/bin" }), /env\.json 要是一个对象/);
+});
+
+test("隔离的环境里，隔离靠的那几个值压在最上面：夹具那边就算带着 HOME、PATH，交出去的还是隔离的", (t) => {
+  const place = instance(t);
+  // The reader refuses these long before they get this far; handed in past it, to see what would stand were it bypassed.
+  const extra = () => ({ HOME: "/Users/someone", PATH: "/usr/local/bin", PASEO_HOME: "/Users/someone/.paseo", ZCODE_CLI_PATH: "/nowhere/zcode.cjs" });
+  const env = isolatedEnv(place, { paseo: "/tools", node: "/node/bin", extra });
+  assert.equal(env.HOME, place.fakeHome);
+  assert.equal(env.PATH, `${place.bin}:/usr/bin:/bin:/usr/sbin:/sbin`);
+  assert.equal(env.PASEO_HOME, place.home);
+  // What is not the isolation's is passed on as it was asked for.
+  assert.equal(env.ZCODE_CLI_PATH, "/nowhere/zcode.cjs");
 });
 
 test("假数据：点名的才建，叫不上名字的就拒绝，拒绝在清掉和动手之前；上一轮留下的假程序和环境变量先清掉，这一轮没点名的不留给实例", (t) => {
@@ -468,6 +480,163 @@ test("设置页的地址按实例、插件、页面拼，是宿主设置的那�
   const place = instance(t);
   writeFileSync(join(place.home, "server-id"), "srv_abc\n");
   assert.equal(settingsUrl(place, "zcode", "zcode-skills"), "http://127.0.0.1:6798/settings/hosts/srv_abc/plugins/zcode/zcode-skills");
+});
+
+test("每个画面打开的地址：点了名就是那一页设置；不然是插件页面自己的地址，或者面板所在的工作区", (t) => {
+  const place = instance(t);
+  writeFileSync(join(place.home, "server-id"), "srv_abc\n");
+  const where = { place, workspaces: { "demo-shop": "wks_1" }, ui: { screenUrl: "http://127.0.0.1:6798/h/srv_abc/plugin/lark-bot/surface/lark-bot" } };
+  const panel = { id: "paseo-git", kind: "panel", workspace: "demo-shop", ready: "perf" };
+  assert.equal(addressOf(panel, where, "git-manager", VIEW), "http://127.0.0.1:6798/h/srv_abc/workspace/wks_1");
+  assert.equal(addressOf(panel, where, "git-manager", { name: "settings", screen: "git-manager-view", ready: "密度", run: "" }), "http://127.0.0.1:6798/settings/hosts/srv_abc/plugins/git-manager/git-manager-view");
+  const settings = { id: "paseo-zcode", kind: "settings", screen: "zcode-skills", ready: "共" };
+  assert.equal(addressOf(settings, where, "zcode", VIEW), "http://127.0.0.1:6798/settings/hosts/srv_abc/plugins/zcode/zcode-skills");
+  assert.equal(addressOf(settings, where, "zcode", { name: "usage", screen: "zcode-usage", ready: "套餐", run: "" }), "http://127.0.0.1:6798/settings/hosts/srv_abc/plugins/zcode/zcode-usage");
+  assert.equal(addressOf({ id: "paseo-lark-bot", kind: "screen", entry: "飞书机器人", ready: "x" }, where, "lark-bot", VIEW), where.ui.screenUrl);
+});
+
+/**
+ * A settings page as the host draws it on 0.21.1, as plain objects — enough of an element for
+ * `openSettings` to find its way: text that runs down from the children, a parent, what follows,
+ * `contains`, attributes, and the mark the tool leaves.
+ *
+ * `content` is what the plugin's page says; `null` when the host has drawn no place for it yet.
+ * `tabbed` is a plugin with several pages, whose pages sit under a strip of tabs; `flat` the row
+ * of the title without the wrapper the button was measured in.
+ */
+function settingsDom({ tabbed, flat = false, content = "密度 标准", sidebar = false, hostSaid = "详情 git-manager" }) {
+  const element = (own, attrs = {}) => ({
+    own,
+    attrs,
+    marks: {},
+    children: [],
+    parentElement: null,
+    get innerText() {
+      return [this.own, ...this.children.map((child) => child.innerText)].filter(Boolean).join(" ");
+    },
+    get nextElementSibling() {
+      const siblings = this.parentElement?.children ?? [];
+      return siblings[siblings.indexOf(this) + 1] ?? null;
+    },
+    contains(other) {
+      for (let node = other; node; node = node.parentElement) if (node === this) return true;
+      return false;
+    },
+    setAttribute(name, value) {
+      this.marks[name] = value;
+    },
+  });
+  const under = (parent, ...children) => {
+    for (const child of children) {
+      child.parentElement = parent;
+      parent.children.push(child);
+    }
+    return parent;
+  };
+  const name = element("Git 管理", { "data-testid": "plugin-page-name" });
+  const title = element("Git 面板");
+  const about = element("", { "aria-label": "关于 Git 面板" });
+  const drawn = content === null ? null : element(content);
+  // Measured on every plugin, at 1280 and at 400: the button and the title sit together in a small wrapper inside the row
+  // of the title, and what the plugin draws follows that row.
+  const pair = flat ? [title, about] : [under(element(""), title, about)];
+  const row = under(element(""), ...pair);
+  const screen = under(element(""), row, ...(drawn ? [drawn] : []));
+  // What the host draws round the plugin's page, under the plugin's name: the strip of tabs above it when the plugin has
+  // several pages, and its own block of details after it — other words than the plugin's, which may say what a drawn page
+  // says all the same.
+  const details = element(hostSaid);
+  const wrapper = tabbed ? under(element(""), under(element(""), element("Git 代理 Git 面板"), screen), details) : under(element(""), screen, details);
+  // Up from the plugin's name: its two lines, the row with the icon, then the column its pages are in.
+  const column = under(element(""), under(element(""), under(element(""), under(element(""), name))), under(element(""), wrapper));
+  const page = { name, title, about, drawn, row, screen, wrapper, details, column, all: [] };
+  // The page without its settings sidebar: the column alone.
+  const roots = [column];
+  if (sidebar) {
+    // Another "关于 …" elsewhere on the page, before the plugin's part, as the host's settings sidebar is — over a part of
+    // the same shape (a row, and what follows it) that says what a drawn page says, whether or not the page has drawn.
+    // Between it and the column, as measured, three wrappers: the detail pane, what scrolls in it, and what is scrolled.
+    page.decoyButton = element("", { "aria-label": "关于 此设备" });
+    page.decoy = under(element(""), under(element(""), page.decoyButton), element("密度 标准"));
+    page.shell = under(element(""), under(element(""), under(element(""), under(element(""), page.decoy))), under(element(""), under(element(""), under(element(""), column))));
+    roots.splice(0, 1, page.shell);
+  }
+  const walk = function* (node) {
+    yield node;
+    for (const child of node.children) yield* walk(child);
+  };
+  for (const root of roots) for (const node of walk(root)) page.all.push(node);
+  return page;
+}
+
+/**
+ * Runs `openSettings` from the page code over such a page, with time passing at once: what it
+ * settled on. With `drawsAfter`, the page says what a drawn page says only once that many waits
+ * have gone by — the second attempt's, at 60.
+ */
+const openSettingsOver = async (page, { plugin = "git-manager", ready = "密度", drawsAfter = 0, path = `/settings/hosts/srv_abc/plugins/${plugin}/git-manager-view` } = {}) => {
+  const by = (selector) => {
+    const [, attr, how, value] = /^\[([\w-]+)(\^?=)"(.*)"\]$/.exec(selector) ?? [];
+    if (!attr) return [];
+    return page.all.filter((node) => (how === "=" ? node.attrs[attr] === value : (node.attrs[attr] ?? "").startsWith(value)));
+  };
+  let waits = 0;
+  const settled = await vm.runInNewContext(pageCode({ plugin, entry: plugin, ready }, "return await openSettings();"), {
+    location: { pathname: path },
+    document: { querySelector: (selector) => by(selector)[0] ?? null, querySelectorAll: (selector) => by(selector), body: { innerText: "整页的文字" } },
+    setTimeout: (run) => {
+      waits += 1;
+      if (drawsAfter && waits === drawsAfter) page.drawn.own = "密度 标准";
+      queueMicrotask(run);
+      return 0;
+    },
+  });
+  // What came back was made in the page's own world: brought over as plain values.
+  return JSON.parse(JSON.stringify(settled));
+};
+
+test("在假的设置页上走一遍「等它画好」：有页签条的、只有一个页面的、按钮直接在标题行里的，都认出插件那一块并做上标记；别处的「关于」不认；没画出来就说没画出来", async () => {
+  for (const [shape, of] of [
+    ["有页签条的插件", { tabbed: true }],
+    ["只有一个页面的插件", { tabbed: false }],
+    ["按钮直接在标题行里", { tabbed: true, flat: true }],
+  ]) {
+    const page = settingsDom({ ...of, sidebar: true });
+    assert.deepEqual(await openSettingsOver(page), { url: "/settings/hosts/srv_abc/plugins/git-manager/git-manager-view" }, shape);
+    // The block that holds the row of the title and what the plugin draws: not the row alone, not the whole column, nor
+    // what the host draws round it.
+    assert.deepEqual(page.screen.marks, { "data-ui-shots-root": SETTINGS_MARK }, shape);
+    assert.deepEqual(page.row.marks, {}, shape);
+    assert.deepEqual(page.wrapper.marks, {}, shape);
+    assert.deepEqual(page.column.marks, {}, shape);
+    // The same words elsewhere on the page, under another "关于 …", are not the plugin's.
+    assert.deepEqual(page.decoy.marks, {}, shape);
+    assert.deepEqual(page.shell.marks, {}, shape);
+  }
+  // A page that takes a moment to draw is asked again, not given up on: this one draws on the second attempt.
+  const slow = settingsDom({ tabbed: true, content: "" });
+  assert.deepEqual(await openSettingsOver(slow, { drawsAfter: 60 }), { url: "/settings/hosts/srv_abc/plugins/git-manager/git-manager-view" });
+  assert.deepEqual(slow.screen.marks, { "data-ui-shots-root": SETTINGS_MARK });
+  // Not drawn yet, however long it is asked: it says so, and where it was.
+  await assert.rejects(openSettingsOver(settingsDom({ tabbed: true, content: "" })), /the settings page of git-manager did not draw; at \/settings\/hosts\/srv_abc\/plugins\/git-manager\/git-manager-view; it says: 整页的文字/);
+  // Nor do the host's own words round the plugin's page, though they say what a drawn page says — while the page is blank,
+  // and when no place for it has been drawn at all: what is marked is never a block of the host's.
+  for (const tabbed of [true, false]) {
+    for (const content of ["", null]) {
+      const page = settingsDom({ tabbed, content, hostSaid: "详情 密度 标准" });
+      await assert.rejects(openSettingsOver(page), /did not draw/);
+      const shape = `${tabbed ? "有页签条的插件" : "只有一个页面的插件"}，${content === null ? "还没画出放内容的地方" : "内容还空着"}`;
+      assert.deepEqual(page.screen.marks, {}, shape);
+      assert.deepEqual(page.wrapper.marks, {}, shape);
+      assert.deepEqual(page.details.marks, {}, shape);
+    }
+  }
+  // Nor does the same words somewhere else on the page make it drawn: the search stops where the plugin's part ends.
+  await assert.rejects(openSettingsOver(settingsDom({ tabbed: true, content: "", sidebar: true })), /did not draw/);
+  // Another plugin's page is not this one's, whatever it says.
+  await assert.rejects(openSettingsOver(settingsDom({ tabbed: true }), { path: "/settings/hosts/srv_abc/plugins/other/some-page" }), /did not draw/);
+  // A page that says something else than what was waited for is not drawn yet either: the sentence is the view's.
+  await assert.rejects(openSettingsOver(settingsDom({ tabbed: true }), { ready: "代理地址" }), /did not draw/);
 });
 
 test("等设置页画好的那段页面代码：认这一页的地址、认插件自己那一块、等的就是那句话，画面自带的 ready 用画面的", () => {

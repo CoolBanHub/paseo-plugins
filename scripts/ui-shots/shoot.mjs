@@ -35,8 +35,8 @@ export const readyOf = (tour, view = {}) => view.ready ?? tour.ready;
 /** What every step of a view is run with over the page: the plugin, and what it says once drawn. */
 export const headOf = (tour, plugin, view = {}) => ({ plugin, entry: tour.entry ?? plugin, ready: readyOf(tour, view) });
 
-/** The page every view of a tour starts from — unless the view names a settings page of the plugin, which is a page of its own. */
-const addressOf = (tour, { place, workspaces, ui }, plugin, view) => {
+/** The page a view starts from: its own settings page when it names one; else the tour's — a screen's address, or the workspace a panel is shown in. */
+export const addressOf = (tour, { place, workspaces = {}, ui }, plugin, view = {}) => {
   const screen = screenOf(tour, view);
   if (screen) return settingsUrl(place, plugin, screen);
   return tour.kind === "screen" ? ui.screenUrl : workspaceUrl(place, workspaces[tour.workspace]);

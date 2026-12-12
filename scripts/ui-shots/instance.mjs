@@ -169,8 +169,11 @@ export function linkTools(place, { paseo, node }) {
  * README. The PATH is `bin` and the system's directories, so the two links `linkTools` makes —
  * made here, whenever an environment is handed out, for there to be no step to forget — and the
  * fixtures' fake programs are all that can be run.
+ *
+ * `extra` reads what the fixtures asked for. It is a parameter only so that a test can hand in
+ * what the reader refuses, and see that the isolation's own values stand all the same.
  */
-export function isolatedEnv(place, { paseo, node }) {
+export function isolatedEnv(place, { paseo, node, extra = extraEnv }) {
   linkTools(place, { paseo, node });
   const own = {
     PATH: [place.bin, ...SYSTEM_PATH].join(":"),
@@ -185,8 +188,9 @@ export function isolatedEnv(place, { paseo, node }) {
     LANG: "en_US.UTF-8",
     TMPDIR: place.tmp,
   };
-  // Read after the isolation's own values are set: one of those asked for again is refused, never replaced.
-  return { ...own, ...extraEnv(place) };
+  // What the fixtures asked for is refused when it names one of these, and set first all the same: were it to get past
+  // the reader, the isolation's own value is the one that stands.
+  return { ...extra(place), ...own };
 }
 
 /** What is given to `paseo` on every call: the isolated home first, so a call cannot reach another daemon. */
