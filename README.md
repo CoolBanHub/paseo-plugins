@@ -51,7 +51,7 @@ npm run typecheck # TypeScript 检查
 
 在根目录运行 `node scripts/check-metadata.mjs` 可检查插件 ID、显示名称、版本与锁文件声明、打包入口以及 OVERVIEW 环境要求；修改元数据后运行 `node scripts/check-metadata.mjs --write` 更新上面的环境表。校验器的回归测试通过 `node --test scripts/*.test.mjs` 执行。
 
-插件界面的字号、尺寸、颜色和基础组件共用根目录的 `ui-kit/`（规范见 [`ui-kit/README.md`](ui-kit/README.md)）。每个插件目录里的 `client/kit/` 是它的原样拷贝：改组件改 `ui-kit/`，再运行 `node scripts/sync-ui-kit.mjs --write` 同步；`--check` 发现拷贝与源不一致会报错，`node scripts/check-ui-rules.mjs` 检查已接入的插件有没有绕开组件库自己写颜色、字号和图标。这两条 CI 都会跑。一个插件是否已接入，看它目录下有没有 `client/kit/`。
+插件界面的字号、尺寸、颜色和基础组件共用根目录的 `ui-kit/`（规范见 [`ui-kit/README.md`](ui-kit/README.md)）。每个插件目录里的 `client/kit/` 是它的原样拷贝：改组件改 `ui-kit/`，再运行 `node scripts/sync-ui-kit.mjs --write` 同步；`--check` 发现拷贝与源不一致会报错，`node scripts/check-ui-rules.mjs` 检查已接入的插件有没有绕开组件库自己写颜色、字号和图标，以及同一组按钮是不是最多一个主按钮、大小一致。这两条 CI 都会跑。一个插件是否已接入，看它目录下有没有 `client/kit/`。
 
 插件界面的验收截图用共用的截图工具：`node scripts/ui-shots.mjs run --base main` 会在一个隔离的 Paseo 实例里把各插件的画面在多种宽度和主题下各拍一遍（改动前后各一次），读页面文字找问题，并生成左右并排的对比页；在用的 Paseo 不受影响。怎么用、怎么给插件写导览见 [`scripts/ui-shots/README.md`](scripts/ui-shots/README.md)。
 
