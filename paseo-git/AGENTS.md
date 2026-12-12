@@ -34,13 +34,17 @@
   (`inkOn`, `statusText`).
 - `GitPanel` sits above its own `KitProvider` (in `PanelFrame`), where
   `useKit()` would return the kit's fallback palette: it makes its palette
-  with `makePalette(theme.colors)`. Nothing below the frame needs to.
+  with `makePalette(theme.colors)`. Nothing below the frame needs to. The
+  frame's is the panel's only `KitProvider`: `InPanel` gives the metrics
+  back, not the theme.
 - A dialog opens through `Dialog` from `client/parts.tsx`, never the kit's
   own. On a phone the host draws a dialog as a sheet outside the panel's
-  React tree, where the kit's theme and the metrics are gone; the panel's
-  `Dialog` gives them back (`InPanel`). Content put into the host's own
-  `Modal` needs that wrapper too.
-- The selection boxes are the panel's own (`TriCheckbox`, `CheckRow`):
-  they answer Space, which the kit's `Checkbox` does not.
+  React tree, where the metrics are gone (the kit's colors hold there by
+  themselves: `useKit()` falls back to the palette of the provider rendered
+  last); the panel's `Dialog` gives the metrics back (`InPanel`). Content
+  put into the host's own `Modal` needs that wrapper too.
+- The selection boxes are the panel's own (`TriCheckbox`, `CheckRow`): a
+  box with three states, and a box on a row that toggles whole, neither of
+  which the kit has. They answer Space, as the kit's `Checkbox` does.
 - A phone has no hover: anything that is only reachable by hovering needs
   a tap equivalent (see `RefSheet`).

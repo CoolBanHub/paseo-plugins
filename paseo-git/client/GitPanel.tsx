@@ -18,7 +18,7 @@ import {
   PathDropdown,
 } from "./filters";
 import { collectAuthors, identityKey } from "./identity";
-import { Button, EmptyState, Icon, Notice, SearchField, radius, transition, type, useKit } from "./kit";
+import { Button, EmptyState, Icon, KitProvider, Notice, SearchField, radius, transition, type, useKit } from "./kit";
 import { makePalette, paletteKey } from "./kit/palette";
 import { Drift, HoverPressable, InPanel, ToolButton, noteFrame, rowWash, useMetrics, type PanelTheme } from "./parts";
 import { metricsFor } from "./metrics";
@@ -1118,20 +1118,24 @@ function PanelFrame({
   onLayout: (width: number, height: number) => void;
   children: ReactNode;
 }) {
-  // Said on every render: a dialog the host draws as a sheet, outside this tree, provides the same again (see InPanel).
-  noteFrame(theme, metrics, touch);
+  // Said on every render: a dialog the host draws as a sheet, outside this tree, provides the metrics again (see InPanel).
+  noteFrame(metrics, touch);
   return (
-    <InPanel>
-      <View
-        style={{ flex: 1, backgroundColor: theme.colors.surface0, minWidth: 0 }}
-        onLayout={(event) => {
-          const { width, height } = event.nativeEvent.layout;
-          onLayout(width, height);
-        }}
-      >
-        {children}
-      </View>
-    </InPanel>
+    // The panel's own provider: everything below the frame takes the kit's colors from it, and the kit
+    // remembers its palette for a sheet the host draws outside this tree (see useKit).
+    <KitProvider theme={theme}>
+      <InPanel>
+        <View
+          style={{ flex: 1, backgroundColor: theme.colors.surface0, minWidth: 0 }}
+          onLayout={(event) => {
+            const { width, height } = event.nativeEvent.layout;
+            onLayout(width, height);
+          }}
+        >
+          {children}
+        </View>
+      </InPanel>
+    </KitProvider>
   );
 }
 

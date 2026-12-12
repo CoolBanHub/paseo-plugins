@@ -6,7 +6,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
 import { copyText, useToast } from "@getpaseo/plugin/client/ui";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
-import { Dialog as KitDialog, Hoverable, Icon, KitProvider, type Palette, useKit } from "./kit";
+import { Dialog as KitDialog, Hoverable, Icon, type Palette, useKit } from "./kit";
 import { height, mono, nums, radius, space, transition, type } from "./kit";
 import { metricsFor, type Metrics } from "./metrics";
 
@@ -32,28 +32,25 @@ export function useMetrics(): Metrics {
 /**
  * What the panel's frame last provided. On a phone the host draws a dialog
  * as a sheet, in a tree of its own, which does not hang below the frame: the
- * kit's parts in it would fall back to the kit's default — its light colors,
- * on a dark host — and the panel's sizes to the desktop's. (Measured: the
- * rows of a filter sheet on a dark phone were dark on dark, its search box
- * white.) So a dialog provides the three contexts again around what it
- * holds; the frame says here on every render what they were.
+ * panel's sizes in it would fall back to the desktop's. (The kit's colors
+ * hold there by themselves: `useKit()` falls back to the palette of the
+ * provider rendered last.) So a dialog provides the two contexts again
+ * around what it holds; the frame says here on every render what they were.
  */
-let frame: { theme: PanelTheme; metrics: Metrics; touch: boolean } | null = null;
+let frame: { metrics: Metrics; touch: boolean } | null = null;
 
 /** Said by the panel's frame on every render; see `InPanel`. */
-export function noteFrame(theme: PanelTheme, metrics: Metrics, touch: boolean): void {
-  frame = { theme, metrics, touch };
+export function noteFrame(metrics: Metrics, touch: boolean): void {
+  frame = { metrics, touch };
 }
 
 /** The panel's contexts again, around content the host draws outside the panel's tree. */
 export function InPanel({ children }: { children: ReactNode }) {
   if (!frame) return <>{children}</>;
   return (
-    <KitProvider theme={frame.theme}>
-      <MetricsContext.Provider value={frame.metrics}>
-        <TouchContext.Provider value={frame.touch}>{children}</TouchContext.Provider>
-      </MetricsContext.Provider>
-    </KitProvider>
+    <MetricsContext.Provider value={frame.metrics}>
+      <TouchContext.Provider value={frame.touch}>{children}</TouchContext.Provider>
+    </MetricsContext.Provider>
   );
 }
 

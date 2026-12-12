@@ -132,8 +132,9 @@ merge/rebase/cherry-pick banners.
   各行末尾的菜单按钮、勾选框、图标按钮、弹窗选项、输入框和对话框按钮都
   放大到手指可点（菜单行 44 高）；改动页的文件行改为两行（文件名 / 所在
   目录）；提交详情的关闭、复制按钮加大。手机没有悬停，点提交行里的引用
-  徽章会弹出该提交的全部引用。这个宽度下宿主把对话框画成从底部升起的
-  抽屉，分支栏、文件差异、各个筛选对话框都在其中。
+  徽章会弹出该提交的全部引用。窗口本身窄到 560 以下时，宿主把对话框画成
+  从底部升起的抽屉，分支栏、文件差异、各个筛选对话框都在其中，里面照常
+  是面板的尺寸和主题。
 - **窄面板** — 以上按手机排的布局认的是面板宽度（不足 480），不是设备：
   把面板拖到侧边这么窄时也是这样。
 - **键盘与读屏** — 面板里的控件都有名称；提交行、文件行、菜单行按回车
@@ -234,9 +235,10 @@ merge/rebase/cherry-pick banners.
   it, makes its palette with `makePalette(theme.colors)` — `useKit()`
   there would return the kit's fallback colours whatever the theme. And a
   dialog on a phone is drawn by the host as a sheet outside the panel's
-  React tree, where those contexts are gone: `Dialog` in
-  `client/parts.tsx` wraps what it shows in `InPanel` to give them back, so
-  a dialog of this panel is that `Dialog`, never the kit's own.
+  React tree, where the panel's metrics are gone (the kit's colours hold
+  there by themselves): `Dialog` in `client/parts.tsx` wraps what it shows
+  in `InPanel` to give them back, so a dialog of this panel is that
+  `Dialog`, never the kit's own.
 - The density is a device-scoped setting (`shared/view.ts`,
   `defineSettings`): the panel and the settings screen read and write it
   through `useSettings`, and the server does not register it. A save that
