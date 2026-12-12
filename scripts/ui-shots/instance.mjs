@@ -246,8 +246,8 @@ function recordedSupervisor(place) {
  * The daemon on the instance's port, if one is there — and only if it is this instance's own:
  * the process on the port is the supervisor the home's pid file names, or descends from it.
  */
-function ownDaemon(place) {
-  const onPort = listeners(place.port);
+function ownDaemon(place, listening = listeners) {
+  const onPort = listening(place.port);
   if (!onPort.length) return null;
   const recorded = recordedSupervisor(place);
   for (const pid of onPort) {
@@ -266,8 +266,8 @@ export function daemonChildren(place) {
 }
 
 /** The Chrome on the instance's debugging port, if one is there — and only if it is the one this instance started: its command names this port and this profile. */
-function ownChrome(place) {
-  const onPort = listeners(place.debugPort);
+function ownChrome(place, listening = listeners) {
+  const onPort = listening(place.debugPort);
   for (const pid of onPort) {
     const command = commandOf(pid);
     if (!command.includes(`--remote-debugging-port=${place.debugPort}`) || !command.includes(`--user-data-dir=${place.profile}`)) {
@@ -388,20 +388,28 @@ export async function teardown(place, found) {
   console.log(`已删除：${place.dir}`);
 }
 
-/** What is up: the daemon, Chrome, and where each plugin is loaded from. */
-export function status(place) {
-  const up = ownDaemon(place);
-  let chrome = [], said = null;
-  try {
-    chrome = ownChrome(place);
-  } catch (error) {
-    said = error.message;
-  }
+/**
+ * What is up: the daemon, Chrome, and where each plugin is loaded from. Only looked at, so what is
+ * someone else's on a port is said in `notes` — the commands that touch anything refuse instead.
+ * `listening` answers which processes listen on a port.
+ */
+export function status(place, { listening = listeners } = {}) {
+  const notes = [];
+  const looked = (port, own) => {
+    try {
+      return own(place, listening);
+    } catch (error) {
+      notes.push(error.message);
+      return null;
+    }
+  };
+  const daemon = looked(place.port, ownDaemon);
+  const chrome = looked(place.debugPort, ownChrome);
   return {
     dir: place.dir,
-    daemon: up ? up.onPort : [],
-    chrome,
-    ...(said ? { note: said } : {}),
+    daemon: daemon ? daemon.onPort : [],
+    chrome: chrome ?? [],
+    ...(notes.length ? { notes } : {}),
     plugins: Object.entries(pluginsOf(place)).map(([id, plugin]) => ({ id, path: plugin.path, exists: existsSync(plugin.path ?? "") })),
   };
 }

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { baseline, fails, parseArgs, repoRoot, sizesOf, themesOf, verdict, viewsOf } from "./ui-shots/cli.mjs";
-import { configFor, descendsFrom, init, isolatedEnv, layout, pluginsOf, withPlugins } from "./ui-shots/instance.mjs";
+import { configFor, descendsFrom, init, isolatedEnv, layout, pluginsOf, status, withPlugins } from "./ui-shots/instance.mjs";
 import { pageCode } from "./ui-shots/driver.mjs";
 import { HOST, OVERLAYS } from "./ui-shots/host.mjs";
 import { compareHtml, compareMd, galleryHtml, indexMd, introduced, pairsOf, totals } from "./ui-shots/report.mjs";
@@ -110,6 +110,16 @@ test("隔离的环境里只有实例自己的：假的 HOME、隔离的 PASEO_HO
   assert.equal(env.TMPDIR, place.tmp);
   assert.equal(env.PATH, "/tools:/node/bin:/usr/bin:/bin:/usr/sbin:/sbin");
   assert.deepEqual(Object.keys(env).sort(), ["GIT_ASKPASS", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "HOME", "LANG", "PASEO_HOME", "PATH", "SHELL", "TMPDIR"]);
+});
+
+test("status 只看不动：端口被别的进程占着时写进 notes，不抛错（会动手的命令才拒绝）", () => {
+  const place = layout({ port: 6798, debugPort: 9334 });
+  assert.deepEqual(status(place, { listening: () => [] }), { dir: place.dir, daemon: [], chrome: [], plugins: [] });
+  // Another instance's daemon on the port, and no pid file of this one's: said, and nothing else.
+  const taken = status(place, { listening: (port) => (port === 6798 ? ["4242"] : ["4243"]) });
+  assert.deepEqual(taken.daemon, []);
+  assert.deepEqual(taken.chrome, []);
+  assert.deepEqual(taken.notes, ["端口 6798 被 4242 占着，它不是这个隔离实例的守护进程（pid 文件记的是 null）：什么都不动", "端口 9334 被 4243 占着，它不是这个实例的无头 Chrome（profile 不是 /tmp/paseo-ui-shots/chrome-profile）：什么都不动"]);
 });
 
 test("是不是这次启动的进程：本身，或者最多往上三代；再远或者 pid 文件没记，就不算", () => {
