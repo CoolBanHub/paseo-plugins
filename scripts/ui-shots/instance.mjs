@@ -100,6 +100,26 @@ export function pluginsOf(place) {
   }
 }
 
+/**
+ * The plugins that reach a program of the machine from where the fake HOME does not reach — by an
+ * absolute path — and the variable their fixture leaves that points them at a fake instead. Such
+ * a plugin is loaded the moment the daemon starts, and would start the real program then.
+ */
+export const OUT_OF_REACH = { zcode: "ZCODE_CLI_PATH" };
+
+/**
+ * Why the instance must not start yet: a plugin that reaches past the fake HOME is to be loaded,
+ * and what points it at a fake is not there — never named, or naming nothing. Null when all is.
+ */
+export function missingFake(place) {
+  const plugins = pluginsOf(place);
+  const env = extraEnv(place);
+  const missing = Object.keys(OUT_OF_REACH).filter((id) => id in plugins).filter((id) => !env[OUT_OF_REACH[id]] || !existsSync(env[OUT_OF_REACH[id]]));
+  return missing.length
+    ? `config.json 里加载着 ${missing.join("、")}，实例里却没有它的假程序：一启动，这个插件就会去启动这台机器上真的程序。先建假数据：seed ${missing.map((id) => `--fixture ${id}`).join(" ")}（run 会自己建）`
+    : null;
+}
+
 /** What the isolation rests on: no fixture may give any of these another value. */
 export const OWN_ENV = ["HOME", "PASEO_HOME", "PATH", "TMPDIR", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "SHELL", "LANG"];
 
@@ -371,6 +391,9 @@ export async function start(place, found) {
   if (!named.length || named.some((plugin) => !plugin.path || !existsSync(plugin.path))) {
     throw new Error("config.json 还没有指到各个插件的目录（或者目录不在了）：先运行 use");
   }
+  // Before anything is started: a plugin that would reach past the fake HOME is loaded the moment the daemon is.
+  const missing = missingFake(place);
+  if (missing) throw new Error(missing);
   mkdirSync(place.fakeHome, { recursive: true });
   mkdirSync(place.tmp, { recursive: true });
 

@@ -135,9 +135,9 @@ export default {
 
 - **PATH 上只有 `<目录>/bin` 和系统目录。** `bin` 里是 `paseo`、`node` 两个链接（工具每次交出实例的环境时都确保它们在）和夹具放的假程序。`paseo`、`node` 所在的那两个目录不放进 PATH：开发机上它们里面还有别的程序（别的智能体的命令行就在其中），插件按 PATH 找就会找到真的。所以假程序的名字别取 `paseo`、`node`。
 - **`<目录>/env.json`。** 夹具用它给实例加环境变量（`addEnv`），比如插件自己认的那个「程序在哪」的变量。隔离靠的那几个（`HOME`、`PASEO_HOME`、`PATH`、`TMPDIR` 等）不能给，名字要像环境变量，值只能是文字。
-- **两者都在守护进程启动时才生效。** `run` 本来就是先 `seed` 再 `start`；手动走 `init`、`seed`、`use`、`start` 时别忘了 `seed`。
+- **两者都在守护进程启动时才生效。** `run` 本来就是先 `seed` 再 `start`；手动走 `init`、`seed`、`use`、`start` 时别忘了 `seed`。忘了的后果分两种：别的插件只是页面和有假数据时不一样；像 zcode 这样会到假的 HOME 外面去找程序的，`start` 直接拒绝（见下面）。
 
-**给 zcode 写导览一定要经过 `zcode` 这份假数据。** 这个插件找它的程序时，除了环境变量还会去 `/Applications/ZCode.app/…` 这个假 HOME 管不到的绝对路径；装了 ZCode 桌面版的机器上，插件一加载、界面一连上就会去启动真的，Skills 页更是每读一次启动一次。`ZCODE_CLI_PATH` 指到一个存在的文件，它才不再往下找。没 `seed` 就 `start`，实例里就没有这道隔离。
+**给 zcode 写导览一定要经过 `zcode` 这份假数据。** 这个插件找它的程序时，除了环境变量还会去 `/Applications/ZCode.app/…` 这个假 HOME 管不到的绝对路径；装了 ZCode 桌面版的机器上，插件一加载、界面一连上就会去启动真的，Skills 页更是每读一次启动一次。`ZCODE_CLI_PATH` 指到一个存在的文件，它才不再往下找。所以 `start` 先看一眼：加载着 zcode，`ZCODE_CLI_PATH` 却没设、或者指的文件不在，就不启动，并说该建哪份假数据。哪些插件要这样看着，记在 `instance.mjs` 的 `OUT_OF_REACH` 里。
 
 假的程序只回答「看页面」用得上的那几条，其余一律报错：
 

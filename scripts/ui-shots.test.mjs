@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { FIXTURES, baseline, fails, fixturesOf, parseArgs, repoRoot, seed, sizesOf, themesOf, verdict, viewsOf } from "./ui-shots/cli.mjs";
-import { addEnv, clearFakes, configFor, descendsFrom, extraEnv, init, isolatedEnv, layout, linkTools, pluginId, pluginsOf, status, withPlugins } from "./ui-shots/instance.mjs";
+import { addEnv, clearFakes, configFor, descendsFrom, extraEnv, init, isolatedEnv, layout, linkTools, missingFake, pluginId, pluginsOf, start, status, withPlugins } from "./ui-shots/instance.mjs";
 import { pageCode } from "./ui-shots/driver.mjs";
 import { HOST, OVERLAYS, PANEL, SETTINGS, SETTINGS_MARK, SURFACE, settingsUrl } from "./ui-shots/host.mjs";
 import { compareHtml, compareMd, galleryHtml, indexMd, introduced, pairsOf, totals } from "./ui-shots/report.mjs";
@@ -186,6 +186,28 @@ test("隔离的环境里，隔离靠的那几个值压在最上面：夹具那�
   assert.equal(env.PASEO_HOME, place.home);
   // What is not the isolation's is passed on as it was asked for.
   assert.equal(env.ZCODE_CLI_PATH, "/nowhere/zcode.cjs");
+});
+
+test("加载着 zcode 的实例没有它的假程序就不启动：一启动，这个插件就会去启动这台机器上真的 ZCode", async (t) => {
+  const place = instance(t);
+  mkdirSync(join(place.dir, "paseo-dsh"));
+  mkdirSync(join(place.dir, "paseo-zcode"));
+  // A plugin that finds its program under the fake HOME, or on the instance's PATH, needs nothing left for it.
+  init(place, [{ id: "dsh", path: join(place.dir, "paseo-dsh") }]);
+  assert.equal(missingFake(place), null);
+  init(place, [{ id: "dsh", path: join(place.dir, "paseo-dsh") }, { id: "zcode", path: join(place.dir, "paseo-zcode") }]);
+  assert.match(missingFake(place), /config\.json 里加载着 zcode，实例里却没有它的假程序.*seed --fixture zcode/);
+  // Refused before anything is started, and it says what to do.
+  await assert.rejects(start(place, { paseo: "/tools/paseo", node: "/node/bin", chrome: "/nowhere/Chrome" }), /加载着 zcode.*seed --fixture zcode/);
+  assert.equal(existsSync(place.chromePid), false);
+  // A variable that names nothing is as good as none.
+  addEnv(place, { ZCODE_CLI_PATH: join(place.bin, "nowhere.cjs") });
+  assert.match(missingFake(place), /加载着 zcode/);
+  // Seeded, it may start; seeded over with another fixture, the fake is gone again and it may not.
+  seed(place, ["zcode"]);
+  assert.equal(missingFake(place), null);
+  seed(place, ["dsh"]);
+  assert.match(missingFake(place), /加载着 zcode/);
 });
 
 test("假数据：点名的才建，叫不上名字的就拒绝，拒绝在清掉和动手之前；上一轮留下的假程序和环境变量先清掉，这一轮没点名的不留给实例", (t) => {
