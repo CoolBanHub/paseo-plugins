@@ -1,0 +1,10 @@
+#!/bin/sh
+# pre-push 检查。做什么在 scripts/hooks.mjs 里；这里只是把它交给 Node。
+# 启用（每个仓库一次，各工作树共用）：git config core.hooksPath .githooks
+# 确实要跳过这一次：SKIP_GIT_HOOKS=1
+root=$(git rev-parse --show-toplevel) || exit 1
+if ! command -v node > /dev/null 2>&1 || [ ! -f "$root/scripts/hooks.mjs" ]; then
+  echo "（找不到 node 或 scripts/hooks.mjs，没有做 pre-push 检查）" >&2
+  exit 0
+fi
+exec node "$root/scripts/hooks.mjs" pre-push "$@"

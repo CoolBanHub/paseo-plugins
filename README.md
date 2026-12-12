@@ -57,6 +57,20 @@ npm run typecheck # TypeScript 检查
 
 行为改动的提交或 PR 说明应记录自动检查结果、真实客户端操作和结果，并明确列出尚未验证项；需要截图时可放入已忽略的 `artifacts/acceptance/日期-主题/` 目录。要让 CI 阻止不合格的远端合并，还需在 GitHub 分支规则中将对应检查设为必需。
 
+仓库带了 git 钩子，默认不启用。启用一次即可，各工作树共用（每个工作树用的是它自己检出的那份 `.githooks/`）：
+
+```bash
+git config core.hooksPath .githooks
+```
+
+启用后，提交前会拦下这次提交新加的合并冲突标记和指向国内镜像地址的 `package-lock.json`；推送前对这次推送改到的插件跑 `npm run typecheck` 和 `npm test`，改到 `scripts/` 或 `ui-kit/` 时再跑根目录的检查，有一项没通过推送就不进行。改动的范围按远端现有的内容和推送后的内容比：已有的分支从远端那个分支现有的提交算起，新分支从它和 `origin/main` 的共同祖先算起，所以远端的 `main` 落后很多时，推一个新分支会把落后的那部分一起查。查的始终是要推送的那个提交：工作树正好是它、没有未提交的改动、依赖都装了，就在原地查；否则把它导出到临时目录，装好依赖再查，查完删掉。确实要跳过这一次用 `SKIP_GIT_HOOKS=1`；想不推送先试一遍推送前的检查：
+
+```bash
+echo "refs/heads/main $(git rev-parse HEAD) refs/heads/main $(git rev-parse origin/main)" | node scripts/hooks.mjs pre-push
+```
+
+检查做什么在 `scripts/hooks.mjs` 开头的注释里。没启用钩子时，推送前照样要自己把该跑的检查跑完。
+
 修改插件后，在 Paseo 中执行 `paseo plugin reload <插件ID>` 重新加载：
 
 - `git-manager`：直接 reload 即可；
