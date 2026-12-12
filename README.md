@@ -53,6 +53,8 @@ npm run typecheck # TypeScript 检查
 
 插件界面的字号、尺寸、颜色和基础组件共用根目录的 `ui-kit/`（规范见 [`ui-kit/README.md`](ui-kit/README.md)）。每个插件目录里的 `client/kit/` 是它的原样拷贝：改组件改 `ui-kit/`，再运行 `node scripts/sync-ui-kit.mjs --write` 同步；`--check` 发现拷贝与源不一致会报错，`node scripts/check-ui-rules.mjs` 检查已接入的插件有没有绕开组件库自己写颜色、字号和图标。这两条 CI 都会跑。一个插件是否已接入，看它目录下有没有 `client/kit/`。
 
+插件界面的验收截图用共用的截图工具：`node scripts/ui-shots.mjs run --base main` 会在一个隔离的 Paseo 实例里把各插件的画面在多种宽度和主题下各拍一遍（改动前后各一次），读页面文字找问题，并生成左右并排的对比页；在用的 Paseo 不受影响。怎么用、怎么给插件写导览见 [`scripts/ui-shots/README.md`](scripts/ui-shots/README.md)。
+
 行为改动的提交或 PR 说明应记录自动检查结果、真实客户端操作和结果，并明确列出尚未验证项；需要截图时可放入已忽略的 `artifacts/acceptance/日期-主题/` 目录。要让 CI 阻止不合格的远端合并，还需在 GitHub 分支规则中将对应检查设为必需。
 
 修改插件后，在 Paseo 中执行 `paseo plugin reload <插件ID>` 重新加载：

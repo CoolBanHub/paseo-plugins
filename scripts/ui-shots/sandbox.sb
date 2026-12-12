@@ -1,0 +1,15 @@
+; The isolated verification instance may talk over the loopback interface and
+; unix sockets, and to nothing else. The repository the panel shows has a
+; remote, but it is a directory on disk; were anything to name a host on the
+; network, the connection is refused here. Each kind of network use is named
+; on its own; `network*` with a `local` filter let outbound connections
+; through.
+(version 1)
+(allow default)
+(deny network*)
+(allow network-bind (local ip "localhost:*"))
+(allow network-bind (local unix-socket))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-inbound (local unix-socket))
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote unix-socket))

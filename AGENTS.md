@@ -45,6 +45,7 @@
 - 修改插件清单、依赖或环境要求时，在根目录运行 `node scripts/check-metadata.mjs`；环境表变化后运行 `node scripts/check-metadata.mjs --write` 更新 README。校验器改动还需通过 `node --test scripts/*.test.mjs`。
 - 改动 `ui-kit/` 或已接入插件的 `client/` 时，在根目录运行 `node scripts/sync-ui-kit.mjs --check` 和 `node scripts/check-ui-rules.mjs`。
 - 行为改动的验收说明需记录自动检查结果、真实客户端操作及结果、尚未验证项。截图放入 `artifacts/acceptance/日期-主题/`，该目录不提交。
+- 改动插件界面后，用共用的截图工具出前后对比：`node scripts/ui-shots.mjs run --base main`。它在隔离实例里拍照、读页面文字找问题，不碰在用的 Paseo；插件还没有导览的先写一份，用法和写法见 `scripts/ui-shots/README.md`。
 
 ## 界面
 
