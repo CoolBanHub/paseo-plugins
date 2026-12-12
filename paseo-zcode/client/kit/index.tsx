@@ -61,7 +61,13 @@ export const MONO_FONT = Platform.select({
 /** Hashes, ids and endpoints, with digits that line up. */
 export const mono = { fontFamily: MONO_FONT, ...nums } as const;
 
-const KitContext = createContext<Palette>(makePalette(FALLBACK_COLORS));
+const FALLBACK_PALETTE: Palette = makePalette(FALLBACK_COLORS);
+const KitContext = createContext<Palette>(FALLBACK_PALETTE);
+
+// The palette of the KitProvider rendered last in this bundle. On a phone the host draws a dialog
+// as a sheet, in a React tree of its own: what the sheet holds hangs below no provider, and without
+// this it would be drawn in the fallback's light colors on a dark host.
+let lastPalette: Palette | null = null;
 
 /**
  * Makes the palette available below it. Wrap a screen once with the theme the
@@ -73,12 +79,18 @@ export function KitProvider({ theme, children }: { theme: { colors: ThemeColors 
   // color really changes.
   const key = paletteKey(theme.colors);
   const palette = useMemo(() => makePalette(theme.colors), [key]);
+  lastPalette = palette;
   return <KitContext.Provider value={palette}>{children}</KitContext.Provider>;
 }
 
-/** The palette of the nearest KitProvider. */
+/**
+ * The palette of the nearest KitProvider. Where there is none — in a sheet the
+ * host draws on a phone — that of the provider rendered last in this bundle,
+ * so what the sheet holds keeps the theme.
+ */
 export function useKit(): Palette {
-  return useContext(KitContext);
+  const palette = useContext(KitContext);
+  return palette === FALLBACK_PALETTE && lastPalette ? lastPalette : palette;
 }
 
 /** Colors that go with a tone, for anything that shows a status. */
@@ -136,6 +148,8 @@ type Key = { key: string; preventDefault(): void };
  * Space to the browser, and the browser presses only a real `<button>` —
  * which is what `accessibilityRole="button"` comes out as. A checkbox row
  * drawn as a view would otherwise miss the one key a checkbox is used with.
+ * The handlers given here do not replace the host's own: it calls both, so
+ * Enter still reaches it (measured on Paseo 0.21.1).
  */
 function useSpaceKey(
   role: string | undefined,
@@ -871,7 +885,7 @@ export function CheckMark({ value }: { value: boolean }) {
   );
 }
 
-/** A checkbox with an optional label. */
+/** A checkbox with an optional label. Answers Space as well as Enter. */
 export function Checkbox({
   value,
   onChange,
@@ -886,6 +900,8 @@ export function Checkbox({
   accessibilityLabel?: string;
 }) {
   const c = useKit();
+  // A checkbox is a view to the host, not a button: Enter is answered there, Space is taken here (see useSpaceKey).
+  const space = useSpaceKey("checkbox", disabled, () => {}, () => {}, () => onChange(!value));
   return (
     <Pressable
       accessibilityRole="checkbox"
@@ -893,6 +909,7 @@ export function Checkbox({
       aria-checked={value}
       disabled={disabled}
       onPress={() => onChange(!value)}
+      {...space}
       style={{
         flexDirection: "row",
         alignItems: "center",
