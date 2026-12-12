@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { connect } from "./driver.mjs";
-import { HOST, OVERLAYS, PANEL, SURFACE, uiUrl, workspaceUrl } from "./host.mjs";
+import { HOST, OVERLAYS, PANEL, SETTINGS, SURFACE, settingsUrl, uiUrl, workspaceUrl } from "./host.mjs";
 import { pluginId } from "./instance.mjs";
 import { collectInPage, findings, summarize } from "./scan.mjs";
 
@@ -13,14 +13,35 @@ import { collectInPage, findings, summarize } from "./scan.mjs";
 export const DEFAULT_SIZES = [[1280, 860], [400, 860]];
 export const DEFAULT_THEMES = ["light", "dark"];
 
-/** The plugin's own part of the page, and whatever is open on top of it. */
-export const scopeOf = (tour) => `${tour.kind === "screen" ? SURFACE : PANEL}, ${OVERLAYS}`;
+/** The settings page a view starts from: its own, the tour's, or none — then where it starts is said by the tour's kind. */
+export const screenOf = (tour, view = {}) => view.screen ?? tour.screen ?? null;
+
+/** The plugin's own part of the page, and whatever is open on top of it: the panel in front, its screen, or one of its settings pages. */
+export const scopeOf = (tour, view = {}) => `${screenOf(tour, view) ? SETTINGS : tour.kind === "panel" ? PANEL : SURFACE}, ${OVERLAYS}`;
 
 /**
  * The first step of every view: a screen is opened the way a person would (the host lands on its
- * home first); a panel is shown in its workspace and waited for until it says it is drawn.
+ * home first) and a settings page is already there, opened by its address; a panel is shown in its
+ * workspace. Each is waited for until it says it is drawn.
  */
-export const startOf = (tour, plugin) => (tour.kind === "screen" ? "await openScreen();" : `await openPanel(${JSON.stringify(plugin)}, ${JSON.stringify(tour.ready)});`);
+export const startOf = (tour, plugin, view = {}) => {
+  if (screenOf(tour, view)) return "await openSettings();";
+  return tour.kind === "screen" ? "await openScreen();" : `await openPanel(${JSON.stringify(plugin)}, ${JSON.stringify(tour.ready)});`;
+};
+
+/** What a view says once it is drawn: its own sentence, or the tour's. */
+export const readyOf = (tour, view = {}) => view.ready ?? tour.ready;
+
+/** What every step of a view is run with over the page: the plugin, and what it says once drawn. */
+export const headOf = (tour, plugin, view = {}) => ({ plugin, entry: tour.entry ?? plugin, ready: readyOf(tour, view) });
+
+/** The page every view of a tour starts from — unless the view names a settings page of the plugin, which is a page of its own. */
+const addressOf = (tour, { place, workspaces, ui }, plugin, view) => {
+  const screen = screenOf(tour, view);
+  if (screen) return settingsUrl(place, plugin, screen);
+  return tour.kind === "screen" ? ui.screenUrl : workspaceUrl(place, workspaces[tour.workspace]);
+};
+
 /** The step that makes a workspace for a project folder, the way a person would. */
 export const addProjectStep = (folder) => `await sleep(2500); await dismissOnboarding(); return addProject(${JSON.stringify(folder)});`;
 
@@ -37,24 +58,23 @@ export async function shoot(tour, { place, root, out, tag, workspaces = {}, size
   if (!plugin) throw new Error(`${tour.id} 里没有插件的 id`);
   const directory = join(out, tag, tour.id);
   mkdirSync(directory, { recursive: true });
-  const ui = await connect({ plugin, entry: tour.entry ?? plugin, ready: tour.ready, shots: directory, home: place.home, port: place.debugPort, ui: uiUrl(place) });
-  const start = `${HOST} ${tour.page ?? ""} ${startOf(tour, plugin)}`;
-  const address = tour.kind === "screen" ? ui.screenUrl : workspaceUrl(place, workspaces[tour.workspace]);
+  const ui = await connect({ ...headOf(tour, plugin), shots: directory, home: place.home, port: place.debugPort, ui: uiUrl(place) });
+  const page = `${HOST} ${tour.page ?? ""}`;
   const rows = [];
   for (const [width, height] of sizes ?? tour.sizes ?? DEFAULT_SIZES) {
     for (const theme of themes ?? tour.themes ?? DEFAULT_THEMES) {
       for (const view of views ?? tour.views) {
         await ui.viewport(width, height);
         await ui.dark(theme === "dark");
-        await ui.navigate(address);
+        await ui.navigate(addressOf(tour, { place, workspaces, ui }, plugin, view));
         const still = stillOf(view.name, theme, width);
         const row = { tour: tour.id, plugin, view: view.name, title: view.title ?? view.name, theme, width, height, still: `${tour.id}/${still}.png`, text: `${tour.id}/${still}.txt` };
         try {
-          await ui.act(`${start} ${view.run}`);
+          await ui.act(`${page} ${startOf(tour, plugin, view)} ${view.run}`, { ready: readyOf(tour, view) });
           await ui.sleep(300);
           await ui.shot(still);
-          const read = await ui.act(`return (${collectInPage.toString()})(${JSON.stringify(scopeOf(tour))}, ${JSON.stringify(OVERLAYS)});`);
-          if (!read.roots) throw new Error("页面上没有找到插件自己的那一块（面板或页面）：这一张不算");
+          const read = await ui.act(`return (${collectInPage.toString()})(${JSON.stringify(scopeOf(tour, view))}, ${JSON.stringify(OVERLAYS)});`);
+          if (!read.roots) throw new Error("页面上没有找到插件自己的那一块（面板、页面或设置页）：这一张不算");
           writeFileSync(join(directory, `${still}.txt`), `${read.said}\n`);
           row.findings = findings(read, scan);
           row.notices = read.notices;

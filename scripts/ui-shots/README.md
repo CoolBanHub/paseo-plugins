@@ -25,7 +25,7 @@ node scripts/ui-shots.mjs run --base main
 
 | 文件 | 内容 |
 | --- | --- |
-| `before/`、`after/` | 每张截图（`<插件>/<画面>-<主题>-<宽度>.png`），旁边一份它自己的文字（`.txt`：面板或页面说了什么，打开着的对话框在最后） |
+| `before/`、`after/` | 每张截图（`<插件>/<画面>-<主题>-<宽度>.png`），旁边一份它自己的文字（`.txt`：面板、页面或设置页说了什么，打开着的对话框在最后） |
 | `results.json` | 每张截图找到的问题，给别的脚本读 |
 | `index.md`、`index.html` | 一轮的索引；`index.html` 是图册，有问题的截图描红 |
 | `after/compare.html` | 左改前、右改后，同一张并排 |
@@ -42,7 +42,7 @@ node scripts/ui-shots.mjs run --base main
 | `shoot` | 拍当前加载着的插件，写到 `--tag` 指的目录（默认 `latest`）；有问题或出错时以 1 退出 |
 | `start`、`stop`、`status` | 隔离实例和无头 Chrome：起、停、看 |
 | `init` | 建实例的目录和配置 |
-| `seed` | 建假数据：`--fixture demo-shop,lark-bot`，`--conflict` 留一个没解决的合并 |
+| `seed` | 建假数据：导览点名的那几份，或 `--fixture demo-shop,lark-bot`；`--conflict` 留一个没解决的合并。先清掉上一轮留下的假程序和环境变量 |
 | `use` | 把配置指到插件的目录：`--plugin paseo-git`（本检出的）或 `--plugin paseo-git=/别处的/paseo-git` |
 | `workspace` | 给面板导览建工作区（面板所在的那个）；有了就不重做 |
 | `reload <插件 id>` | 插件代码改了之后，在隔离实例里 reload 它 |
@@ -70,15 +70,18 @@ node scripts/ui-shots.mjs run --base main
 ```js
 export default {
   id: "paseo-git",
-  kind: "panel",                 // "panel"：工作区里的面板；"screen"：插件自己的页面
+  kind: "panel",                 // "panel"：工作区里的面板；"screen"：插件自己的页面；"settings"：宿主「设置」里插件的一页
   workspace: "demo-shop",        // panel 必填：面板所在工作区的文件夹（假 HOME 的 Projects 下）
-  fixtures: ["demo-shop"],       // 要先建的假数据，可用 demo-shop、lark-bot
+  fixtures: ["demo-shop"],       // 要先建的假数据，可用 demo-shop、lark-bot、dsh、zcode
   ready: /perf: 首屏只加载当前路由的代码|…/.source,   // 画出来之后它说的话：正则的 source（/…/.source，不带两头的斜杠）
   // kind: "screen" 的导览用 entry 代替 workspace：侧栏里入口的名字。
+  // kind: "settings" 的导览用 screen 代替 workspace：这一页的 id（插件 addSettingsScreen 时给的那个）。
   // sizes: [[1280, 860], [400, 860]]、themes: ["light", "dark"] 可以不写。
   views: [
     { name: "log", title: "日志", run: "" },
     { name: "diff", title: "差异", run: "await press('改动', 1800); await press('文件 src/components/Header.tsx', 2000);" },
+    // 从设置页开始的画面：写 screen（和 ready，另一页画完说的话不一样）。哪种导览里都能写。
+    { name: "settings-view", title: "设置：Git 面板", screen: "git-manager-view", ready: "密度", run: "" },
   ],
 };
 ```
@@ -86,17 +89,20 @@ export default {
 规则：
 
 - **`ready` 写数据到了之后才有的那一句**，别写标题：标题在加载前就在，写了它拍到的就是「加载中」。它是正则的 source（`/…/.source`），不要写 `String(/…/)`——带着两头的斜杠，拼进页面代码会把一行变成注释。
-- **每个画面都从新页面开始。** `run` 是一段页面代码，从打开插件之后的页面出发，走到要拍的样子。
+- **每个画面都从新页面开始。** `run` 是一段页面代码，从打开插件之后的页面出发，走到要拍的样子。写了 `screen` 的画面从那一页开始。
 - **按宿主说的找，不按长相找。** 控件用无障碍名称找（`press('所有分支')`），面板和页签用宿主的 test id 找。不要按位置、颜色、字号找：那些正是改动要变的东西。
 - **名字是契约。** 导览里写了哪个按钮的名字，改名就要同步改导览——这也是在提醒：改名会让依赖读屏软件的人找不到它。
+- **会存下来的操作别做，或者在同一段 `run` 里改回去。** 这些页面上的开关、选项点了就保存，存在实例里；改前、改后两次拍摄之间不会重置，上一步留下的会带进下一张。
 - **手机宽度下有的入口不在。** 400 宽时窗口没有侧栏、面板没有列头；宿主把对话框画成抽屉。只在该有的宽度下按它。
 - **一步出错不挡住后面的。** 出错的那张记下错误，接着拍下一张。
 
 `run` 里能用的页面代码，除了驱动的几个（`click`、`has`、`typeLabel`、`type`、`waitFor`、`scrollBy`、`line`，见 `driver.mjs`），还有 `host.mjs` 里的一组：`press`（在插件自己的范围里、打开着的对话框里、然后才在整个页面里找）、`pressAny`（几个名字里先有的那个）、`boxOf`（对话框，或者手机上的抽屉）、`saidInDialog`。
 
+设置页是按地址打开的（`/settings/hosts/<实例>/plugins/<插件>/<页面>`），不用点。插件自己那一块在页面上没有自己的 test id，只有一个设置页的插件连页签条都没有：工具从宿主标的「关于 <标题>」按钮往上找，第一块说着 `ready` 那句话的就是它，找到后做上标记，扫描按标记读。所以 `ready` 更不能写成标题本身。
+
 ## 扫描找什么
 
-每张截图拍完，在插件自己的范围里（面板或页面，加上打开着的对话框）读一遍：
+每张截图拍完，在插件自己的范围里（面板、页面或设置页，加上打开着的对话框）读一遍：
 
 | 规则 | 找什么 |
 | --- | --- |
@@ -112,14 +118,38 @@ export default {
 
 误报会有。它找的是「要人看一眼」的地方，不是判决；`run` 退出时看的是改后**新出现**的问题，改前就有的不算在这次改动头上。
 
+## 假数据与假程序
+
+`fixtures/` 里一份文件就是一份假数据，导览用 `fixtures` 点名。每次 `seed` 先清掉上一轮留下的假程序和环境变量，再只建这次点名的；每份只动自己写的那几个文件，别的夹具建的不碰（假 HOME 是几份共用的）。每次建出来的都一样，改前、改后两次拍摄看到的是同一批数据。
+
+| 名字 | 给谁 | 建了什么 |
+| --- | --- | --- |
+| `demo-shop` | Git 面板 | 假 HOME 里的 git 身份和几个仓库（见 `fixtures/demo-shop.mjs`） |
+| `lark-bot` | 飞书机器人中心 | 设置里开着监听、绑了两个群；假的 `lark-cli` |
+| `dsh` | dsh 的 Skills 页 | 实例里的一份 `skills.json`：会话上报过的技能和开关位置。不需要 dsh 程序 |
+| `zcode` | zcode 的三个设置页 | 假 HOME 里的技能目录、三个套餐账号；假的 app-server |
+
+插件要跟外面的程序打交道时，给它一个假的，不让它跑到真的：
+
+- **放在 PATH 最前的 `<目录>/bin`。** 夹具把假程序拷进去，插件按 PATH 找到的就是它。
+- **`<目录>/env.json`。** 夹具用它给实例加环境变量（`addEnv`），比如插件自己认的那个「程序在哪」的变量。隔离靠的那几个（`HOME`、`PASEO_HOME`、`PATH`、`TMPDIR` 等）不能给，名字要像环境变量，值只能是文字。
+- **两者都在守护进程启动时才生效。** `run` 本来就是先 `seed` 再 `start`；手动走 `init`、`seed`、`use`、`start` 时别忘了 `seed`。
+
+**给 zcode 写导览一定要经过 `zcode` 这份假数据。** 这个插件找它的程序时，除了环境变量还会去 `/Applications/ZCode.app/…` 这个假 HOME 管不到的绝对路径；装了 ZCode 桌面版的机器上，插件一加载、界面一连上就会去启动真的，Skills 页更是每读一次启动一次。`ZCODE_CLI_PATH` 指到一个存在的文件，它才不再往下找。没 `seed` 就 `start`，实例里就没有这道隔离。
+
+假的程序只回答「看页面」用得上的那几条，其余一律报错：
+
+- `lark-cli`（`fixtures/bin/lark-cli.mjs`）：版本、当前应用、群列表、群成员；`event consume` 说一声就绪然后干等，事件永远不来。发消息、建应用、登录都做不到。
+- `zcode app-server`（`fixtures/bin/zcode-app-server.cjs`）：只答应 `skills/referenceCatalog`，读旁边的 `zcode-catalog.json`；别的都说没这个方法。每次启动和每个请求记在 `<目录>/bin/zcode-app-server.log`。
+
 ## 隔离实例
 
 在用的 Paseo 从头到尾不会被碰到：
 
 - **另一个 home、另一个端口。** 实例的一切都在 `--dir` 下，守护进程听 `--port`，网页界面由它自己提供。
-- **空的环境。** 每一次调用 `paseo` 都带 `--home`，环境变量只有实例需要的那几个：假的 `HOME`、隔离的 `PASEO_HOME`、不读系统配置也不问密码的 git。这个 shell 里的令牌和密钥不会带进去。
+- **空的环境。** 每一次调用 `paseo` 都带 `--home`，环境变量只有实例需要的那几个：假的 `HOME`、隔离的 `PASEO_HOME`、不读系统配置也不问密码的 git，加上夹具点名要加的。这个 shell 里的令牌和密钥不会带进去。
 - **出不了网。** 守护进程在 `sandbox.sb` 下启动，只许回环地址和 unix socket。仓库的远端是磁盘上的目录。
-- **只有假数据。** 假仓库从零重建，作者和日期写死，每次一样。
+- **只有假数据。** 假仓库从零重建，作者和日期写死，每次一样；插件要用的外部程序是夹具放的假的。
 - **无头 Chrome 只开这个实例的页面。** 它不在沙盒里，但关了自己的后台联网（更新、同步、组件下载），profile 放在实例的目录下，不动你自己的 Chrome。
 - **停之前先认。** 要停的进程得是这个实例自己的：守护进程端口上的进程得是 home 的 pid 文件记的那个 supervisor 或者它的后代，调试端口上的 Chrome 得带着这个实例的调试端口和 profile 目录。不是就什么都不动——两个实例并用时（比如默认的 6799 或 9333 被另一个占着），`start`、`stop` 会停下来说明白，`status` 把它写在 `notes` 里，换一组端口就行。
 - **`teardown` 只删 `/tmp/paseo-ui-shots…`。** 别的路径它拒绝。
@@ -131,8 +161,10 @@ export default {
 - **不比像素。** 两次拍摄的差异靠人看对比页，靠扫描读文字。
 - **不发真实的鼠标事件。** 点控件用的是 DOM 的 `click()`。宿主里个别只认真实鼠标的地方（比如溢出菜单）要另想办法。
 - **只在 macOS 上跑。** 用了 `sandbox-exec`、`lsof`、`ps`，和默认位置的 Chrome。
-- **宿主的结构是 0.21.1 上量的。** 面板的 test id、插件页签只在「新建标签页」菜单里、对话框 560 以下变抽屉。换版本后导览走不通，先核对这里。
+- **宿主的结构是 0.21.1 上量的。** 面板的 test id、设置页的地址和「关于 <标题>」那个按钮、插件页签只在「新建标签页」菜单里、对话框 560 以下变抽屉。换版本后导览走不通，先核对这里。
 - **面板的页签要在桌面宽度下先有。** 手机宽度的窗口没有「新建标签页」按钮，所以工作区和页签是 `workspace` 在 1280 宽下建的。
+- **拍不到要开着会话才有的东西。** dsh、zcode 在输入框里的 Skills 按钮、时间线里的图片行，都要一个跑着的智能体会话。
+- **失败的样子要有另一份实例状态。** 「读取失败」「当前版本不支持」这类画面靠改假数据或让假程序出错才能出现，一个实例一次只有一种状态，没有拍。
 
 ## 文件
 
@@ -148,4 +180,4 @@ export default {
 | `scan.mjs` | 扫描的规则。判断的那一半有单测；在页面里读的那一半要有页面，靠真跑一遍验证 |
 | `report.mjs` | 索引、图册、并排对比、新出现的问题 |
 | `tours/` | 每个插件一份导览 |
-| `fixtures/` | 假数据 |
+| `fixtures/` | 假数据，每份一个文件；`fixtures/bin/` 是放假程序的源文件，`seed` 时拷进实例的 `bin/` |

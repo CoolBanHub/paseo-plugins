@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 //   an empty environment       isolatedEnv(): the fake HOME, PASEO_HOME, git that reads no system
 //                              configuration and never asks for a password, and nothing of the shell's
 //   no way out to the network  sandbox.sb: the loopback interface and unix sockets only
-//   fake data only             the fixtures
+//   fake data only             the fixtures — and fake programs, in <dir>/bin, ahead of everything else on the PATH
 //
 // The daemon in real use is never named: it could only be reached by a call that lost its
 // `--home`, or through what this process carries in its environment. So every call goes out with
@@ -24,7 +24,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
  * Where everything of an instance lives. `dir` is refused unless it is a directory of its own
  * under the system's temporary directory and named for this tool: `teardown` removes it without
- * a further question.
+ * a further question. `bin` holds the fake programs the fixtures put there, `envFile` what they
+ * asked to add to the environment.
  */
 export function layout({ dir = DEFAULTS.dir, port = DEFAULTS.port, debugPort = DEFAULTS.debugPort } = {}) {
   if (!/^\/(?:private\/)?tmp\/paseo-ui-shots[A-Za-z0-9._-]*$/.test(dir) || !Number.isInteger(port) || !Number.isInteger(debugPort)) {
@@ -38,6 +39,8 @@ export function layout({ dir = DEFAULTS.dir, port = DEFAULTS.port, debugPort = D
     home: join(dir, "home"),
     fakeHome: join(dir, "fakehome"),
     tmp: join(dir, "tmp"),
+    bin: join(dir, "bin"),
+    envFile: join(dir, "env.json"),
     profile: join(dir, "chrome-profile"),
     chromePid: join(dir, "chrome.pid"),
     sandbox: join(dir, "sandbox.sb"),
@@ -93,13 +96,58 @@ export function pluginsOf(place) {
   }
 }
 
+/** What the isolation rests on: no fixture may give any of these another value. */
+export const OWN_ENV = ["HOME", "PASEO_HOME", "PATH", "TMPDIR", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "SHELL", "LANG"];
+
+/**
+ * What the fixtures asked to add to the environment of everything that talks to the instance: an
+ * object of strings in `envFile`. It is how a plugin that looks for its program somewhere the
+ * fake HOME does not reach — by an absolute path, say — is pointed at a fake instead; what the
+ * isolation rests on cannot be given.
+ */
+export function extraEnv(place) {
+  if (!existsSync(place.envFile)) return {};
+  let extra;
+  try {
+    extra = JSON.parse(readFileSync(place.envFile, "utf8"));
+  } catch (error) {
+    throw new Error(`${place.envFile} 不是一段 JSON：${error.message}`);
+  }
+  if (!extra || typeof extra !== "object" || Array.isArray(extra)) throw new Error(`${place.envFile} 要是一个对象：变量的名字到它的值`);
+  const problems = Object.entries(extra).flatMap(([name, value]) => {
+    if (OWN_ENV.includes(name)) return [`${name} 是隔离靠的，夹具不能给`];
+    if (!/^[A-Z][A-Z0-9_]*$/.test(name)) return [`${name} 不是环境变量的名字`];
+    if (typeof value !== "string") return [`${name} 的值只能是一段文字`];
+    return [];
+  });
+  if (problems.length) throw new Error(`${place.envFile} 写得不对：${problems.join("；")}`);
+  return extra;
+}
+
+/** Adds to what the fixtures asked for the environment; what is there already stays. */
+export function addEnv(place, extra) {
+  writeFileSync(place.envFile, `${JSON.stringify({ ...extraEnv(place), ...extra }, null, 2)}\n`);
+}
+
+/**
+ * Takes away what earlier fixtures left for the instance to run — the programs in `bin`, the
+ * environment they asked for — and leaves both places empty: what is not named this round is not
+ * what the instance is given.
+ */
+export function clearFakes(place) {
+  rmSync(place.envFile, { force: true });
+  rmSync(place.bin, { recursive: true, force: true });
+  mkdirSync(place.bin, { recursive: true });
+}
+
 /**
  * The environment of everything that talks to the isolated instance: empty, then only what it
- * needs. `paseo` and `node` are the directories the two were found in; the rest is said in the README.
+ * needs. `paseo` and `node` are the directories the two were found in; the rest is said in the
+ * README. `<dir>/bin` comes first, so a program the fixtures put there is found before a real one.
  */
 export function isolatedEnv(place, { paseo, node }) {
-  return {
-    PATH: [paseo, node, ...SYSTEM_PATH].join(":"),
+  const own = {
+    PATH: [place.bin, paseo, node, ...SYSTEM_PATH].join(":"),
     // Paseo looks for its projects below HOME, and git reads its identity from it. It has to be set:
     // with HOME unset, Node's homedir() answers with the real home directory.
     HOME: place.fakeHome,
@@ -111,6 +159,8 @@ export function isolatedEnv(place, { paseo, node }) {
     LANG: "en_US.UTF-8",
     TMPDIR: place.tmp,
   };
+  // Read after the isolation's own values are set: one of those asked for again is refused, never replaced.
+  return { ...own, ...extraEnv(place) };
 }
 
 /** What is given to `paseo` on every call: the isolated home first, so a call cannot reach another daemon. */
@@ -118,11 +168,11 @@ export const paseoArgs = (place, args) => ["--home", place.home, ...args];
 
 /**
  * Makes the instance's directory: the home with a config naming the plugins, the fake home, a
- * place for temporary files, and the sandbox profile. A config that is already there keeps all
- * but its plugins.
+ * place for temporary files, the place for fake programs, and the sandbox profile. A config that
+ * is already there keeps all but its plugins.
  */
 export function init(place, plugins) {
-  for (const dir of [place.home, place.fakeHome, place.tmp]) mkdirSync(dir, { recursive: true });
+  for (const dir of [place.home, place.fakeHome, place.tmp, place.bin]) mkdirSync(dir, { recursive: true });
   const file = join(place.home, "config.json");
   const config = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
   writeFileSync(file, `${JSON.stringify(withPlugins(config, place, plugins), null, 2)}\n`);

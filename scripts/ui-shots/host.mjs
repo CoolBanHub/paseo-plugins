@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 // How the tool finds its way around the Paseo host (measured on 0.21.1): the page code every
-// tour's steps run with, and the addresses of a workspace and of a plugin's screen.
+// tour's steps run with, and the addresses of a workspace, of a plugin's screen and of one of
+// its settings pages.
 //
 // What is used to find things is what the host itself says — a test id, an accessible name —
 // never a style, and never where something is on the screen.
@@ -10,12 +11,21 @@ import { join } from "node:path";
 /** The plugin's panel as the host shows it (the one that is in front), its screen, and a dialog or the sheet it becomes on a phone. */
 export const PANEL = '[data-testid="plugin-panel-safe-area"]';
 export const SURFACE = '[data-testid="plugin-surface-body"]';
+/**
+ * The plugin's part of one of its settings pages. It carries no test id of its own — and a plugin
+ * with a single page gets no strip of tabs to tell it by — so `openSettings` (driver.mjs) finds it
+ * and marks it with this, the moment it is drawn.
+ */
+export const SETTINGS_MARK = "settings";
+export const SETTINGS = `[data-ui-shots-root="${SETTINGS_MARK}"]`;
 export const OVERLAYS = '[role="dialog"],[role="slider"]';
 
 /** The home's server id: the web UI's addresses are named by it. */
 export const serverId = (place) => readFileSync(join(place.home, "server-id"), "utf8").trim();
 export const uiUrl = (place) => `http://127.0.0.1:${place.port}/`;
 export const workspaceUrl = (place, workspace) => `${uiUrl(place)}h/${serverId(place)}/workspace/${workspace}`;
+/** One of a plugin's settings pages, by the id it was registered with (`addSettingsScreen`). */
+export const settingsUrl = (place, plugin, screen) => `${uiUrl(place)}settings/hosts/${serverId(place)}/plugins/${plugin}/${screen}`;
 
 /** Added to the driver's own helpers; names here repeat none of theirs. */
 export const HOST = `

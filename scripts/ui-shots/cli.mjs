@@ -4,8 +4,10 @@ import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { demoShop } from "./fixtures/demo-shop.mjs";
+import { dsh } from "./fixtures/dsh.mjs";
 import { larkBot } from "./fixtures/lark-bot.mjs";
-import { init, layout, pluginId, reload, start, status, stop, teardown, tools } from "./instance.mjs";
+import { zcode } from "./fixtures/zcode.mjs";
+import { clearFakes, init, layout, pluginId, reload, start, status, stop, teardown, tools } from "./instance.mjs";
 import { compareHtml, compareMd, galleryHtml, indexMd, introduced, totals } from "./report.mjs";
 import { ensureWorkspace, shoot } from "./shoot.mjs";
 import { loadTours } from "./tours.mjs";
@@ -40,7 +42,7 @@ export const USAGE = [
   ["stop", "停下它们，保留目录"],
   ["status", "什么在跑、插件从哪里加载"],
   ["init", "建实例的目录和配置"],
-  ["seed", "建假数据（--fixture demo-shop，--conflict 留一个冲突的合并）"],
+  ["seed", "建假数据：导览点名的那几份，或 --fixture 另指；--conflict 留一个冲突的合并"],
   ["use", "把配置指到各个插件的目录（--plugin paseo-git[=路径]）"],
   ["workspace", "给面板导览建工作区"],
   ["reload", "reload 一个插件"],
@@ -161,19 +163,29 @@ export function baseline(root, place, tours, { base = "main", fresh = false } = 
   return plugins;
 }
 
-/** Builds the fake data the tours name. */
-function seed(place, names, { conflict = false } = {}) {
+/** The fake data there is, by the name a tour asks for. Each builds under the instance's directory and nowhere else. */
+export const FIXTURES = { "demo-shop": demoShop, "lark-bot": larkBot, dsh, zcode };
+
+/** Builds the fake data the tours name — and only that: what earlier fixtures left for the instance to run goes first. */
+export function seed(place, names, { conflict = false } = {}) {
+  // Asked for first: a name there is no fixture for is refused before anything is cleared or built.
+  const unknown = names.filter((name) => !FIXTURES[name]);
+  if (unknown.length) throw new Error(`没有叫 ${unknown.join("、")} 的假数据（有：${Object.keys(FIXTURES).sort().join("、")}）`);
   mkdirSync(place.dir, { recursive: true });
+  // The programs in bin and the environment of env.json are there for the daemon when it starts; a round that does not
+  // name the fixture that wrote them must not run with them still there.
+  clearFakes(place);
+  const built = [];
   for (const name of names) {
-    if (name === "demo-shop") {
-      console.log("假数据：" + demoShop(place, { conflict }));
-    } else if (name === "lark-bot") {
-      console.log("假数据：" + larkBot(place));
-    } else {
-      throw new Error("没有叫 " + name + " 的假数据（有 demo-shop、lark-bot）");
-    }
+    const said = FIXTURES[name](place, { conflict });
+    built.push(said);
+    console.log(`假数据 ${name}：${said}`);
   }
+  return built;
 }
+
+/** The fake data the given tours name, each once, in the order they are first named. */
+export const fixturesOf = (tours) => [...new Set(tours.flatMap((tour) => tour.fixtures ?? []))];
 
 /** The stills of one tour asked for: the views `--view` names, or all of them; none is a mistake, not an empty round. */
 export function viewsOf(tour, names) {
@@ -269,7 +281,7 @@ export async function main(argv, { cwd = process.cwd(), root: rootSaid } = {}) {
       return 0;
     }
     case "seed":
-      seed(place, many(options, "fixture", [...new Set(tours.flatMap((tour) => tour.fixtures ?? []))]), { conflict: Boolean(options.conflict) });
+      seed(place, many(options, "fixture", fixturesOf(tours)), { conflict: Boolean(options.conflict) });
       return 0;
     case "start":
       await start(place, found);
@@ -314,7 +326,7 @@ export async function main(argv, { cwd = process.cwd(), root: rootSaid } = {}) {
       // Whatever was up before is stopped first: it may hold another config, and the fake data is about to be
       // rebuilt under it. Which directories the instance loads is said in its config, which it reads when it starts.
       await stop(place, found);
-      seed(place, [...new Set(tours.flatMap((tour) => tour.fixtures ?? []))], { conflict: Boolean(options.conflict) });
+      seed(place, fixturesOf(tours), { conflict: Boolean(options.conflict) });
       const earlier = baseline(root, place, tours, { base, fresh: Boolean(options.fresh) });
       for (const { path } of current(root, tours)) withDependencies(path);
       try {

@@ -19,6 +19,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { SETTINGS_MARK } from "./host.mjs";
+
 export const DEFAULT_DEBUG_PORT = 9333;
 
 // What a tour's step can use in the page, besides the driver's own helpers it names (host.mjs).
@@ -95,11 +97,56 @@ const openScreenCode = ({ plugin, entry, ready }) => `
 `;
 
 /**
+ * Page code that waits for one of a plugin's settings pages until it has drawn, and marks the
+ * plugin's part of it. The page is opened by its address (`settingsUrl`), so there is nothing to
+ * click; the host is only given time — a fresh profile is asked first whether to set things up,
+ * and whether the plugin may run — and asked again when that was not enough.
+ *
+ * `ready` is a regex source the plugin's own part of the page matches once it has drawn.
+ */
+const openSettingsCode = ({ plugin, ready }) => `
+  const openSettings = async () => {
+    const here = () => location.pathname.includes('/settings/hosts/') && location.pathname.includes('/plugins/${plugin}/');
+    const said = /${ready}/;
+    // The plugin's part of a settings page (measured on 0.21.1): the block that holds the row of the page's own title — the one
+    // with the button "关于 <title>" — and what the plugin draws under it. It has no test id of its own, a plugin with a single
+    // page gets no strip of tabs to tell it by, and how deep the button sits differs between the two. So it is told by what
+    // it says: up from that button, the first block that says what a drawn page says — and never above the plugin's name.
+    const settingsPage = () => {
+      const name = document.querySelector('[data-testid="plugin-page-name"]');
+      if (!name) return null;
+      for (const about of document.querySelectorAll('[aria-label^="关于 "]')) {
+        for (let block = about.parentElement, levels = 0; block && levels < 6 && !block.contains(name); block = block.parentElement, levels += 1) {
+          if (said.test(block.innerText || '')) return block;
+        }
+      }
+      return null;
+    };
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await sleep(attempt ? 1500 : 2000);
+      // A fresh profile is asked to set up first, then whether the plugin may run.
+      for (const text of ['跳过设置', '允许']) {
+        const b = [...document.querySelectorAll('[role="dialog"] button,[role="dialog"] [role="button"]')].find((e) => (e.innerText || '').trim() === text);
+        if (b) { b.click(); await sleep(2000); }
+      }
+      const drawn = () => here() && Boolean(settingsPage());
+      await waitFor(drawn, 9000);
+      await sleep(1200);
+      if (drawn()) {
+        settingsPage().setAttribute('data-ui-shots-root', ${JSON.stringify(SETTINGS_MARK)});
+        return { url: location.pathname };
+      }
+    }
+    throw new Error('the settings page of ${plugin} did not draw; at ' + location.pathname + '; it says: ' + (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 300));
+  };
+`;
+
+/**
  * The whole of what the page is asked to run for one step: the helpers, then the step's own code,
  * as one async function. A tour is page code in a string, so a slip in it shows in no test of the
  * tour's shape — the unit tests compile this for every step of every tour instead.
  */
-export const pageCode = ({ plugin, entry, ready }, body) => `(async () => {\n${pageHelpers}\n${openScreenCode({ plugin, entry, ready })}\n${body}\n})()`;
+export const pageCode = ({ plugin, entry, ready }, body) => `(async () => {\n${pageHelpers}\n${openScreenCode({ plugin, entry, ready })}\n${openSettingsCode({ plugin, ready })}\n${body}\n})()`;
 
 /**
  * `shots` is the absolute directory screenshots go to; `port` is the instance's debugging port, `ui`
@@ -186,7 +233,8 @@ export async function connect({ plugin, entry, ready, shots, port = DEFAULT_DEBU
       return file;
     },
     // Everything the page does goes through these, so each scenario reads as a list of user actions.
-    act: (body) => evaluate(pageCode({ plugin, entry, ready }, body)),
+    // What a view says of its own (`ready`, mostly: another settings page says something else once drawn) comes over the connection's.
+    act: (body, ofView = {}) => evaluate(pageCode({ plugin, entry, ready, ...ofView }, body)),
     // Waits for the new document: an evaluation sent during the navigation is lost.
     async navigate(url = ui) {
       await send("Page.enable");

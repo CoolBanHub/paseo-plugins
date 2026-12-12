@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { baseline, fails, parseArgs, repoRoot, sizesOf, themesOf, verdict, viewsOf } from "./ui-shots/cli.mjs";
-import { configFor, descendsFrom, init, isolatedEnv, layout, pluginsOf, status, withPlugins } from "./ui-shots/instance.mjs";
+import { FIXTURES, baseline, fails, fixturesOf, parseArgs, repoRoot, seed, sizesOf, themesOf, verdict, viewsOf } from "./ui-shots/cli.mjs";
+import { addEnv, clearFakes, configFor, descendsFrom, extraEnv, init, isolatedEnv, layout, pluginsOf, status, withPlugins } from "./ui-shots/instance.mjs";
 import { pageCode } from "./ui-shots/driver.mjs";
-import { HOST, OVERLAYS } from "./ui-shots/host.mjs";
-import { larkBot } from "./ui-shots/fixtures/lark-bot.mjs";
+import { HOST, OVERLAYS, PANEL, SETTINGS, SETTINGS_MARK, SURFACE, settingsUrl } from "./ui-shots/host.mjs";
 import { compareHtml, compareMd, galleryHtml, indexMd, introduced, pairsOf, totals } from "./ui-shots/report.mjs";
 import { CONTRAST, collectInPage, contrast, findings, summarize, wordsIn } from "./ui-shots/scan.mjs";
-import { addProjectStep, scopeOf, startOf } from "./ui-shots/shoot.mjs";
+import { addProjectStep, headOf, readyOf, scopeOf, screenOf, startOf } from "./ui-shots/shoot.mjs";
 import { checkTour, loadTours } from "./ui-shots/tours.mjs";
 
 assert.equal(repoRoot(), fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, ""));
@@ -101,26 +101,103 @@ test("换插件时配置里别的设置留着；init 写出来的配置读得回
   assert.match(readFileSync(place.sandbox, "utf8"), /\(deny network\*\)/);
 });
 
-test("隔离的环境里只有实例自己的：假的 HOME、隔离的 PASEO_HOME、不读系统配置也不问密码的 git，没有这个 shell 的任何东西", () => {
-  const place = layout();
+test("隔离的环境里只有实例自己的：假的 HOME、隔离的 PASEO_HOME、不读系统配置也不问密码的 git，没有这个 shell 的任何东西；放假程序的目录排在 PATH 最前", (t) => {
+  // An instance directory of this test's own: the default one may hold an instance that is up, with the environment its fixtures asked for.
+  const place = instance(t);
   const env = isolatedEnv(place, { paseo: "/tools", node: "/node/bin" });
   assert.equal(env.HOME, place.fakeHome);
   assert.equal(env.PASEO_HOME, place.home);
   assert.equal(env.GIT_CONFIG_NOSYSTEM, "1");
   assert.equal(env.GIT_ASKPASS, "/usr/bin/false");
   assert.equal(env.TMPDIR, place.tmp);
-  assert.equal(env.PATH, "/tools:/node/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+  assert.equal(place.bin, join(place.dir, "bin"));
+  assert.equal(env.PATH, `${place.bin}:/tools:/node/bin:/usr/bin:/bin:/usr/sbin:/sbin`);
   assert.deepEqual(Object.keys(env).sort(), ["GIT_ASKPASS", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "HOME", "LANG", "PASEO_HOME", "PATH", "SHELL", "TMPDIR"]);
 });
 
-test("status 只看不动：端口被别的进程占着时写进 notes，不抛错（会动手的命令才拒绝）", () => {
-  const place = layout({ port: 6798, debugPort: 9334 });
+/** An instance directory of this test's own, under the one prefix layout() accepts; removed afterwards. */
+function instance(t) {
+  const dir = `/tmp/paseo-ui-shots-test-${process.pid}`;
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const place = layout({ dir, port: 6798, debugPort: 9334 });
+  init(place, []);
+  return place;
+}
+
+test("夹具可以给实例加环境变量，隔离靠的那几个不行：值要是文字，名字要像环境变量，文件要是 JSON", (t) => {
+  const place = instance(t);
+  assert.deepEqual(extraEnv(place), {});
+  addEnv(place, { ZCODE_CLI_PATH: "/tmp/paseo-ui-shots-test-x/bin/fake" });
+  addEnv(place, { OTHER: "1" });
+  assert.deepEqual(extraEnv(place), { ZCODE_CLI_PATH: "/tmp/paseo-ui-shots-test-x/bin/fake", OTHER: "1" });
+  const env = isolatedEnv(place, { paseo: "/tools", node: "/node/bin" });
+  assert.equal(env.ZCODE_CLI_PATH, "/tmp/paseo-ui-shots-test-x/bin/fake");
+  // Nothing of the shell's leaks in through the file: the variable is exactly what was asked for.
+  assert.equal(Object.keys(env).length, 11);
+  // What the isolation rests on is refused, whichever fixture asks for it.
+  writeFileSync(place.envFile, JSON.stringify({ HOME: "/Users/someone" }));
+  assert.throws(() => extraEnv(place), /env\.json 写得不对：HOME 是隔离靠的，夹具不能给/);
+  writeFileSync(place.envFile, JSON.stringify({ PATH: "/bin", home: "x", A_NUMBER: 1 }));
+  assert.throws(() => extraEnv(place), /PATH 是隔离靠的，夹具不能给；home 不是环境变量的名字；A_NUMBER 的值只能是一段文字/);
+  writeFileSync(place.envFile, "{ not json");
+  assert.throws(() => extraEnv(place), /env\.json 不是一段 JSON/);
+  writeFileSync(place.envFile, "[1, 2]");
+  assert.throws(() => extraEnv(place), /env\.json 要是一个对象/);
+  // A file that is not right is not ignored either: every call that would start something goes out with this environment.
+  assert.throws(() => isolatedEnv(place, { paseo: "/tools", node: "/node/bin" }), /env\.json 要是一个对象/);
+});
+
+test("假数据：点名的才建，建不出某个就说出有哪些；上一轮留下的假程序和环境变量先清掉，这一轮没点名的不留给实例", (t) => {
+  const place = instance(t);
+  assert.throws(() => seed(place, ["demo-shop", "nope"]), /没有叫 nope 的假数据（有：demo-shop、dsh、lark-bot、zcode）/);
+  assert.deepEqual(fixturesOf([{ fixtures: ["dsh", "zcode"] }, { fixtures: ["zcode"] }, {}]), ["dsh", "zcode"]);
+  // Earlier fixtures left a program and a variable; this round names none that writes them.
+  writeFileSync(join(place.bin, "left-over"), "#!/bin/sh\n");
+  addEnv(place, { LEFT_OVER: "1" });
+  assert.match(seed(place, ["dsh"])[0], /13 个上报过的，4 个关着/);
+  assert.deepEqual(readdirSync(place.bin), []);
+  assert.equal(existsSync(place.envFile), false);
+  assert.deepEqual(extraEnv(place), {});
+  assert.deepEqual(Object.keys(isolatedEnv(place, { paseo: "/tools", node: "/node/bin" })).sort(), ["GIT_ASKPASS", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "HOME", "LANG", "PASEO_HOME", "PATH", "SHELL", "TMPDIR"]);
+  // …and the clearing is the fixture's own to do, not something left to whoever calls it.
+  writeFileSync(join(place.bin, "left-over"), "");
+  clearFakes(place);
+  assert.deepEqual(readdirSync(place.bin), []);
+});
+
+test("三个插件的假数据各建各的，都在实例目录里：飞书有假的 lark-cli，zcode 的环境把它的程序指到假的上", (t) => {
+  const place = instance(t);
+  seed(place, ["lark-bot", "dsh", "zcode"]);
+  const env = isolatedEnv(place, { paseo: "/tools", node: "/node/bin" });
+  // The lark-bot plugin finds its program on the PATH; the fake is first there.
+  assert.equal(env.PATH.split(":")[0], place.bin);
+  assert.equal(existsSync(join(place.bin, "lark-cli")), true);
+  const settings = JSON.parse(readFileSync(join(place.home, "plugin-settings", "lark-bot", "lark_bot.json"), "utf8"));
+  assert.deepEqual(settings.values.chats.map(({ chatName }) => chatName), ["设计评审", "故障值班"]);
+  // The zcode plugin looks for its program at an absolute path the fake HOME does not reach, and would start the real one;
+  // the variable names a file that exists, which is the only thing that makes it look no further.
+  assert.equal(env.ZCODE_CLI_PATH, join(place.bin, "zcode-app-server.cjs"));
+  assert.equal(existsSync(env.ZCODE_CLI_PATH), true);
+  const catalog = JSON.parse(readFileSync(join(place.bin, "zcode-catalog.json"), "utf8"));
+  assert.equal(catalog.skills.length, 20);
+  // The keys of the accounts are not keys.
+  const providers = readFileSync(join(place.fakeHome, ".zcode/v2/provider_config.json"), "utf8");
+  assert.equal((providers.match(/not-a-real-key-[abc]{32}/g) ?? []).length, 3);
+  // Each fixture removes only what it wrote: the others' files are still there after it ran again.
+  seed(place, ["dsh"]);
+  assert.equal(existsSync(join(place.fakeHome, ".zcode/v2/provider_config.json")), true);
+  assert.equal(JSON.parse(readFileSync(join(place.home, "plugin-data", "dsh", "skills.json"), "utf8")).known["dsh-help"].source, "bundled");
+});
+
+test("status 只看不动：端口被别的进程占着时写进 notes，不抛错（会动手的命令才拒绝）", (t) => {
+  // Read from an instance directory of this test's own: what the default one holds is no concern of this test.
+  const place = instance(t);
   assert.deepEqual(status(place, { listening: () => [] }), { dir: place.dir, daemon: [], chrome: [], plugins: [] });
   // Another instance's daemon on the port, and no pid file of this one's: said, and nothing else.
   const taken = status(place, { listening: (port) => (port === 6798 ? ["4242"] : ["4243"]) });
   assert.deepEqual(taken.daemon, []);
   assert.deepEqual(taken.chrome, []);
-  assert.deepEqual(taken.notes, ["端口 6798 被 4242 占着，它不是这个隔离实例的守护进程（pid 文件记的是 null）：什么都不动", "端口 9334 被 4243 占着，它不是这个实例的无头 Chrome（profile 不是 /tmp/paseo-ui-shots/chrome-profile）：什么都不动"]);
+  assert.deepEqual(taken.notes, ["端口 6798 被 4242 占着，它不是这个隔离实例的守护进程（pid 文件记的是 null）：什么都不动", `端口 9334 被 4243 占着，它不是这个实例的无头 Chrome（profile 不是 ${place.profile}）：什么都不动`]);
 });
 
 test("是不是这次启动的进程：本身，或者最多往上三代；再远或者 pid 文件没记，就不算", () => {
@@ -266,9 +343,11 @@ test("图册里的文字都转义了", () => {
 
 // ---- the tours --------------------------------------------------------------------------------
 
-test("导览该有的都要有：ready，panel 要 workspace，screen 要 entry，view 的名字要规整且不重复", () => {
-  assert.deepEqual(checkTour({ id: "a", kind: "panel", ready: "x", workspace: "demo-shop", views: [{ name: "log", run: "" }] }, "a"), []);
-  assert.deepEqual(checkTour({ id: "b", kind: "panel", views: [{ name: "log", run: "" }] }, "a"), ["id 应该是 a", "要有 ready：画出来之后它说的一句话（正则的 source）", "panel 要有 workspace：它所在工作区的文件夹"]);
+const VIEW = { name: "log", run: "" };
+
+test("导览该有的都要有：ready，panel 要 workspace，screen 要 entry，settings 要 screen，view 的名字要规整且不重复", () => {
+  assert.deepEqual(checkTour({ id: "a", kind: "panel", ready: "x", workspace: "demo-shop", views: [VIEW] }, "a"), []);
+  assert.deepEqual(checkTour({ id: "b", kind: "panel", views: [VIEW] }, "a"), ["id 应该是 a", "要有 ready：画出来之后它说的一句话（正则的 source）", "panel 要有 workspace：它所在工作区的文件夹"]);
   assert.deepEqual(checkTour({ id: "a", kind: "screen", views: [{ name: "x y", run: "" }, { name: "x y" }, { name: "ok" }] }, "a"), [
     "要有 ready：画出来之后它说的一句话（正则的 source）",
     "screen 要有 entry：侧栏里入口的名字",
@@ -278,10 +357,28 @@ test("导览该有的都要有：ready，panel 要 workspace，screen 要 entry�
     "view ok 要有 run：一段页面代码",
   ]);
   assert.deepEqual(checkTour({ id: "a", kind: "screen", entry: "E", views: [], sizes: [[1280]], themes: ["blue"] }, "a"), ["要有 ready：画出来之后它说的一句话（正则的 source）", "至少要有一个 view", "sizes 是 [[宽, 高], …]", "themes 只能有 light 和 dark"]);
+  // A tour of the host's Settings: the page it starts from is named by the id the plugin registered it with.
+  assert.deepEqual(checkTour({ id: "a", kind: "settings", ready: "x", views: [VIEW] }, "a"), ["settings 要有 screen：这一页的 id（插件 addSettingsScreen 时给的那个）"]);
+  assert.deepEqual(checkTour({ id: "a", kind: "settings", ready: "x", screen: "z x", views: [VIEW] }, "a"), ["screen 只能是字母、数字、-、_、.（z x）"]);
+  assert.deepEqual(checkTour({ id: "a", kind: "tablet", ready: "x", views: [VIEW] }, "a"), ["kind 只能是 panel、screen 或 settings"]);
+  // On the tour itself, a page is where every view starts: that is a settings tour, not a panel's.
+  assert.deepEqual(checkTour({ id: "a", kind: "panel", ready: "x", workspace: "demo-shop", screen: "git-manager-view", views: [VIEW] }, "a"), ["screen 写在导览上只有 settings 的导览能这么写：别的导览写在要点名设置页的那个 view 里"]);
+  assert.deepEqual(checkTour({ id: "a", kind: "settings", ready: "x", screen: "zcode-skills", views: [VIEW, { name: "usage", screen: "zcode-usage", ready: "套餐", run: "" }] }, "a"), []);
+});
+
+test("画面点名了设置页就能自带 ready；别的时候写 ready 不算数，要说出来；ready 和 screen 的写法照样查", () => {
+  const panel = (view) => ({ id: "a", kind: "panel", ready: "x", workspace: "demo-shop", views: [view] });
+  // A view of a panel's tour may start from one of the plugin's settings pages, and then says what that page says once drawn.
+  assert.deepEqual(checkTour(panel({ name: "settings", screen: "git-manager-view", ready: "密度", run: "" }), "a"), []);
+  assert.deepEqual(checkTour(panel({ name: "log", ready: "别的", run: "" }), "a"), ["view log 的 ready 只在从设置页开始的画面里能写"]);
+  assert.deepEqual(checkTour(panel({ name: "s", screen: "a b", ready: "x", run: "" }), "a"), ["view s 的 screen 只能是字母、数字、-、_、.（a b）"]);
+  assert.deepEqual(checkTour(panel({ name: "s", screen: "a-b", ready: String(/密度/), run: "" }), "a"), ["view s 的 ready 写正则的 source（/…/.source），不带两头的斜杠（现在是 /密度/）"]);
+  assert.deepEqual(checkTour(panel({ name: "s", screen: "a-b", ready: "[", run: "" }), "a"), ["view s 的 ready 不是一段合法的正则 source：["]);
+  assert.deepEqual(checkTour(panel({ name: "s", screen: "a-b", ready: "", run: "" }), "a"), ["view s 的 ready 要有内容：这一页画出来之后它说的一句话（正则的 source）"]);
 });
 
 test("ready 是正则的 source：带斜杠的 String(/…/) 和写坏的正则都拦下，写对了才过", () => {
-  const screen = (ready) => ({ id: "a", kind: "screen", entry: "E", ready, views: [{ name: "log", run: "" }] });
+  const screen = (ready) => ({ id: "a", kind: "screen", entry: "E", ready, views: [VIEW] });
   assert.deepEqual(checkTour(screen("添加 Provider|添加第一个 Provider"), "a"), []);
   assert.deepEqual(checkTour(screen(String(/添加 Provider/)), "a"), ["ready 写正则的 source（/…/.source），不带两头的斜杠（现在是 /添加 Provider/）"]);
   assert.deepEqual(checkTour(screen("["), "a"), ["ready 不是一段合法的正则 source：["]);
@@ -296,28 +393,149 @@ test("仓库里的导览都能读，格式都对", async () => {
   await assert.rejects(loadTours(["paseo-none"]), /没有导览 paseo-none/);
 });
 
-test("每份导览的每一步、读页面的那一步，拼出来的页面代码都能编译", async () => {
+// ---- where a view starts, and what is read ----------------------------------------------------------------
+
+test("从哪里开始、读哪一块：面板、页面、设置页各不相同；画面自己点了名，就是那一页、等那一句话", () => {
+  const panel = { id: "paseo-git", kind: "panel", workspace: "demo-shop", ready: "perf" };
+  assert.equal(startOf(panel, "git-manager", VIEW), 'await openPanel("git-manager", "perf");');
+  assert.equal(scopeOf(panel, VIEW), `${PANEL}, ${OVERLAYS}`);
+  const screen = { id: "paseo-lark-bot", kind: "screen", entry: "飞书机器人", ready: "话题会话" };
+  assert.equal(startOf(screen, "lark-bot", VIEW), "await openScreen();");
+  assert.equal(scopeOf(screen, VIEW), `${SURFACE}, ${OVERLAYS}`);
+  const settings = { id: "paseo-zcode", kind: "settings", screen: "zcode-skills", ready: "共 \\d+ 个" };
+  assert.equal(startOf(settings, "zcode", VIEW), "await openSettings();");
+  // The plugin's part of a settings page carries no test id of its own: openSettings marks it once it is drawn, and it is read by the mark.
+  assert.equal(SETTINGS, `[data-ui-shots-root="${SETTINGS_MARK}"]`);
+  assert.equal(scopeOf(settings, VIEW), `${SETTINGS}, ${OVERLAYS}`);
+  // A view's own page and sentence come over the tour's.
+  const usage = { name: "usage", screen: "zcode-usage", ready: "套餐", run: "" };
+  assert.equal(screenOf(settings, usage), "zcode-usage");
+  assert.equal(screenOf(settings, VIEW), "zcode-skills");
+  assert.equal(readyOf(settings, usage), "套餐");
+  assert.equal(readyOf(settings, VIEW), "共 \\d+ 个");
+  assert.deepEqual(headOf(settings, "zcode", usage), { plugin: "zcode", entry: "zcode", ready: "套餐" });
+  // A view of a panel's tour that names a settings page starts there, and is read as one.
+  const page = { name: "settings-view", screen: "git-manager-view", ready: "密度", run: "" };
+  assert.equal(screenOf(panel, page), "git-manager-view");
+  assert.equal(screenOf(panel, VIEW), null);
+  assert.equal(startOf(panel, "git-manager", page), "await openSettings();");
+  assert.equal(scopeOf(panel, page), `${SETTINGS}, ${OVERLAYS}`);
+  assert.deepEqual(headOf(screen, "lark-bot", VIEW), { plugin: "lark-bot", entry: "飞书机器人", ready: "话题会话" });
+});
+
+test("设置页的地址按实例、插件、页面拼，是宿主设置的那一条，不带 h/", (t) => {
+  const place = instance(t);
+  writeFileSync(join(place.home, "server-id"), "srv_abc\n");
+  assert.equal(settingsUrl(place, "zcode", "zcode-skills"), "http://127.0.0.1:6798/settings/hosts/srv_abc/plugins/zcode/zcode-skills");
+});
+
+test("等设置页画好的那段页面代码：认这一页的地址、认插件自己那一块、等的就是那句话，画面自带的 ready 用画面的", () => {
+  const settings = { id: "paseo-zcode", kind: "settings", screen: "zcode-skills", ready: "共 \\d+ 个" };
+  const view = { name: "usage", screen: "zcode-usage", ready: "套餐（一）", run: "" };
+  const code = pageCode(headOf(settings, "zcode", view), "await openSettings();");
+  assert.match(code, /const openSettings = async \(\) =>/);
+  // Where it must be, and whose part it waits for.
+  assert.match(code, /location\.pathname\.includes\('\/settings\/hosts\/'\)/);
+  assert.match(code, /location\.pathname\.includes\('\/plugins\/zcode\/'\)/);
+  // The sentence of the view, not of the tour — and inside a regular expression, where the brackets of a group mean what they say.
+  assert.match(code, /const said = \/套餐（一）\/;/);
+  assert.doesNotMatch(code, /const said = \/共/);
+  // Marked the moment it is drawn, with what the scan then looks for.
+  assert.ok(code.includes(`setAttribute('data-ui-shots-root', "${SETTINGS_MARK}")`));
+  // The plugin's page is found from the button the host names "关于 <title>", never above the plugin's name.
+  assert.match(code, /\[aria-label\^="关于 "\]/);
+  assert.match(code, /\[data-testid="plugin-page-name"\]/);
+});
+
+test("每份导览的每个画面、读页面的那一步，拼出来的页面代码都能编译", async () => {
   // A `ready` written as String(/…/) once turned a line of it into a comment: every still of a round failed.
   for (const tour of await loadTours()) {
-    const head = { plugin: tour.id, entry: tour.entry ?? tour.id, ready: tour.ready };
-    const start = `${HOST} ${tour.page ?? ""} ${startOf(tour, tour.id)}`;
+    const page = `${HOST} ${tour.page ?? ""}`;
     for (const view of tour.views) {
-      assert.doesNotThrow(() => new vm.Script(pageCode(head, `${start} ${view.run}`)), `${tour.id}/${view.name}`);
+      const head = headOf(tour, tour.id, view);
+      assert.doesNotThrow(() => new vm.Script(pageCode(head, `${page} ${startOf(tour, tour.id, view)} ${view.run}`)), `${tour.id}/${view.name}`);
+      assert.doesNotThrow(() => new vm.Script(pageCode(head, `return (${collectInPage.toString()})(${JSON.stringify(scopeOf(tour, view))}, ${JSON.stringify(OVERLAYS)});`)), `${tour.id}/${view.name}：读页面`);
     }
-    assert.doesNotThrow(() => new vm.Script(pageCode(head, `return (${collectInPage.toString()})(${JSON.stringify(scopeOf(tour))}, ${JSON.stringify(OVERLAYS)});`)), `${tour.id}：读页面`);
   }
   assert.doesNotThrow(() => new vm.Script(pageCode({ plugin: "paseo", entry: "paseo", ready: "x" }, `${HOST} ${addProjectStep("/tmp/x")}`)), "建工作区");
 });
 
+// ---- the fakes --------------------------------------------------------------------------------
 
-test("lark-bot fixture writes a demo binding only under the isolated home", (t) => {
-  const dir = "/tmp/paseo-ui-shots-test-lark-" + process.pid;
+const BIN = fileURLToPath(new URL("./ui-shots/fixtures/bin/", import.meta.url));
+const fake = (script, args, input) => spawnSync(process.execPath, [join(BIN, script), ...args], { encoding: "utf8", input, timeout: 10_000 });
+
+test("假的 lark-cli：只回答看页面用得上的那几条，其余一律报错；消费事件时说一声就绪，然后一直等到标准输入关上", async (t) => {
+  assert.match(fake("lark-cli.mjs", ["version"]).stdout, /1\.2\.0/);
+  assert.deepEqual(JSON.parse(fake("lark-cli.mjs", ["config", "show"]).stdout), { appId: "cli_fake_app_0001", brand: "feishu" });
+  const chats = JSON.parse(fake("lark-cli.mjs", ["im", "+chat-list", "--as", "bot", "--page-all", "--format", "json"]).stdout);
+  assert.equal(chats.ok, true);
+  assert.equal(chats.data.chats.length, 9);
+  assert.ok(chats.data.chats.every(({ chat_id }) => chat_id.startsWith("oc_fake_")), "群 id 都是自己编的");
+  const members = JSON.parse(fake("lark-cli.mjs", ["im", "+chat-members-list", "--chat-id", chats.data.chats[0].chat_id, "--member-types", "user", "--page-all", "--format", "json"]).stdout);
+  assert.deepEqual(members.data.users.map(({ name }) => name).slice(0, 2), ["张三", "李四"]);
+  // Sending, creating, anything that would reach Feishu or change what lark-cli holds: refused, so no step of a tour can do it.
+  for (const args of [["api", "POST", "/open-apis/im/v1/messages"], ["config", "init"], ["auth", "login"]]) {
+    const refused = fake("lark-cli.mjs", args);
+    assert.equal(refused.status, 1, args.join(" "));
+    assert.equal(refused.stdout, "", args.join(" "));
+    assert.match(refused.stderr, /没有实现这条命令/);
+  }
+
+  // `event consume`: ready on stderr, as the real one says it is; then it waits, and leaves when stdin is closed.
+  const child = spawn(process.execPath, [join(BIN, "lark-cli.mjs"), "event", "consume", "im.message.receive_v1", "--as", "bot"], { stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => child.kill());
+  const said = new Promise((resolve, reject) => {
+    let err = "";
+    const timer = setTimeout(() => reject(new Error(`假的 lark-cli 什么都没说：${err}`)), 8000);
+    child.stderr.on("data", (chunk) => {
+      err += chunk;
+      if (err.includes("ready")) {
+        clearTimeout(timer);
+        resolve(err.trim());
+      }
+    });
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`假的 lark-cli 没有等，退出了（${code}）：${err}`));
+    });
+  });
+  assert.equal(await said, "[event] ready event_key=im.message.receive_v1");
+  const ended = new Promise((resolve) => child.on("exit", resolve));
+  child.stdin.end();
+  assert.equal(await ended, 0);
+});
+
+test("假的 zcode app-server：只认 app-server --stdio，只答应 skills/referenceCatalog，别的都说没这个方法，每一步都记在旁边的日志里", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-ui-shots-fake-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const place = layout({ dir, port: 6798, debugPort: 9334 });
-  const file = larkBot(place);
-  const settings = JSON.parse(readFileSync(file, "utf8"));
-  assert.equal(file.startsWith(place.home), true);
-  assert.equal(settings.version, 4);
-  assert.equal(settings.values.chats[0].chatName, "验收演示群");
-  assert.equal(settings.values.chats[0].issueTracking, "off");
+  copyFileSync(join(BIN, "zcode-app-server.cjs"), join(dir, "zcode-app-server.cjs"));
+  const catalog = { skills: [{ name: "pdf", path: "/nowhere/pdf/SKILL.md" }] };
+  writeFileSync(join(dir, "zcode-catalog.json"), JSON.stringify(catalog));
+  // Started with any other words, it refuses: the plugin starts it with exactly these.
+  assert.equal(spawnSync(process.execPath, [join(dir, "zcode-app-server.cjs"), "app-server"], { encoding: "utf8" }).status, 2);
+  const child = spawn(process.execPath, [join(dir, "zcode-app-server.cjs"), "app-server", "--stdio"], { stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => child.kill());
+  let out = "";
+  child.stdout.on("data", (chunk) => {
+    out += chunk;
+  });
+  // "close", not "exit": only then has everything it said arrived.
+  const closed = new Promise((resolve) => child.on("close", resolve));
+  const ask = (message) => child.stdin.write(`${JSON.stringify(message)}\n`);
+  ask({ id: 1, method: "skills/referenceCatalog", params: {} });
+  // What the plugin asks for as soon as the host connects — a session, on the real one — is declined here.
+  ask({ id: 2, method: "session/create", params: {} });
+  // A notification carries no id and is given no answer.
+  ask({ method: "initialized", params: {} });
+  child.stdin.end();
+  assert.equal(await closed, 0);
+  assert.deepEqual(
+    out.trim().split("\n").map((line) => JSON.parse(line)),
+    [
+      { id: 1, result: catalog },
+      { id: 2, error: { code: -32601, message: "Method not found: session/create" } },
+    ],
+  );
+  assert.match(readFileSync(join(dir, "zcode-app-server.log"), "utf8"), /\d+ start\n.*request skills\/referenceCatalog\n.*request session\/create\n$/);
 });
