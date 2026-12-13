@@ -1,5 +1,5 @@
 import { DSH_DEFAULT_PERMISSION, DSH_PERMISSION_OPTIONS, isDshProvider, type BotValues, type ChatBinding } from "../shared/settings.ts";
-import { sameDirectory, type SessionAgentSummary, type SessionProviderSnapshot, type SessionRunResult, type TopicOverrides } from "./sessions.ts";
+import { sameDirectory, type SessionAgentSummary, type SessionProviderSnapshot, type SessionRunResult, type StopResult, type TopicOverrides } from "./sessions.ts";
 import type { LarkChatBot, LarkChatDirectoryEntry } from "./lark.ts";
 import { formatCronTime, nextCronTime } from "./cron.ts";
 import type { CronScheduler, CronJob } from "./cron.ts";
@@ -73,17 +73,54 @@ export function parseCommand(text: string): ParsedCommand | null {
   return { name, args: (match[2] ?? "").trim() };
 }
 
+/** A message that is nothing but a stop word. */
+const BARE_STOP = /^(?:停止|停下|停|别做了|stop|halt)[\s。.!！~～]*$/iu;
+
+/**
+ * `/stop` sent without the slash; null for anything else. The slash is easy
+ * to forget on a phone, and the word arrives exactly while the user watches
+ * a turn they want gone: queued as a prompt, it would wait behind that very
+ * turn until the turn no longer matters.
+ */
+export function bareStopCommand(text: string): ParsedCommand | null {
+  return BARE_STOP.test(text.trim()) ? { name: "stop", args: "" } : null;
+}
+
+/** Names the Paseo agent id: `agent id`, `智能体 ID`, `agentId`, `这个会话的编号`. */
+const AGENT_ID_ASK = /(?:agent|智能体|会话)(?:\s|的)*(?:id\b|编号)/giu;
+/** Asks for it, as against a sentence that merely carries the words. */
+const AGENT_ID_CUE =
+  /发|给|告诉|是什[么么]|多少|查|获取|拿到|哪|报|你的|当前|这个|本话题|[?？]|\b(?:send|give|show|tell|what|which|my)\b/i;
+/** An id already in the message is about some other agent or session. */
+const FOREIGN_ID = /[0-9a-f]{8}-[0-9a-f]{4}-|\b(?:om|ou|oc|omt|cli)_[A-Za-z0-9]{6,}/;
+
+/**
+ * True when a short message does nothing but ask for this topic's Paseo
+ * agent id. The plugin knows the id without a model, so it answers such a
+ * message itself: a model needs a turn for it, and the turn queues behind
+ * whatever the topic is already running.
+ */
+export function asksAgentId(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 60 || /\n/.test(trimmed) || FOREIGN_ID.test(trimmed)) return false;
+  // search(), not test(): a global regex keeps its lastIndex between calls.
+  if (trimmed.search(AGENT_ID_ASK) < 0) return false;
+  // `agent id` on its own is the question already.
+  const rest = trimmed.replace(AGENT_ID_ASK, "").replace(/[\s。.!！?？~～、，,]/g, "");
+  return rest === "" || AGENT_ID_CUE.test(trimmed);
+}
+
 export function commandHelp(): string {
   return [
     "**可用命令**",
-    "`/status` 查看当前会话、模型与队列",
+    "`/status` 查看当前会话、模型与队列（含本话题的 Paseo 智能体 ID）",
     "`/whoami` 查看自己的 open_id 与会话 id",
     "`/new` 结束当前话题的智能体会话（下条消息开新会话）",
     "`/reset` 清空本话题的模型/权限覆盖并重建会话",
     "`/model` 列出/切换本话题模型，例如 `/model claude-opus-4`",
     "`/mode` 列出/切换权限模式（dsh 为权限预设）",
     "`/thinking` 列出/切换思考深度",
-    "`/stop` 清空本话题的排队消息（不会中断 Paseo 中已开始的轮次）",
+    "`/stop` 停止本话题正在处理的轮次并清空排队消息（直接发「停止」也可以；旧宿主只能清空排队）",
     "`/cron list` 查看定时任务；`/cron add 0 6 * * * 总结 GitHub trending` 新建",
     "`/cron remove|on|off|run <id>` 管理定时任务",
     "`/bots` 查看群内机器人及其 open_id（用富文本 @ 转交任务）",
@@ -185,7 +222,8 @@ export interface CommandContext {
   listAgents?: () => Promise<SessionAgentSummary[]>;
   delegateAgent?: (agentId: string, task: string) => Promise<SessionRunResult>;
   resetSession: (options: { clearOverrides: boolean }) => void;
-  stopQueue: () => number;
+  /** Stop the topic's running turn and drop its queue; see sessions.stopTopic(). */
+  stop: () => Promise<StopResult>;
   setOverrides: (patch: TopicOverrides) => void;
   reply: (text: string) => Promise<void>;
 }
@@ -348,11 +386,23 @@ export async function runCommand(context: CommandContext): Promise<void> {
       await reply("已清空本话题的模型/权限/思考覆盖并重建会话；下一条消息使用绑定默认值。");
       return;
     case "stop": {
-      const dropped = context.stopQueue();
+      const stopped = await context.stop();
+      const count = stopped.dropped.length;
+      const dropped = count > 0 ? `，并清空了 ${count} 条排队消息` : "";
+      if (!stopped.done) {
+        await reply(
+          count > 0
+            ? `本话题没有正在处理的轮次；已清空 ${count} 条排队消息。`
+            : "本话题没有正在处理的轮次，也没有排队消息。",
+        );
+        return;
+      }
+      // An older host cannot interrupt: the turn may still run in Paseo, but
+      // its reply is discarded from here on.
       await reply(
-        dropped > 0
-          ? `已清空本话题的 ${dropped} 条排队消息。Paseo 中已经开始的轮次仍会继续，完成后结果会回到本话题。`
-          : "当前话题没有排队消息。Paseo 中已经开始的轮次不会被这个命令中断。",
+        (await stopped.done) === "confirmed"
+          ? `已停止当前轮次${dropped}，这一轮不会再回复。`
+          : `已停止跟进当前轮次${dropped}。旧轮次可能还在 Paseo 中运行，但结果不会再回到这里。`,
       );
       return;
     }

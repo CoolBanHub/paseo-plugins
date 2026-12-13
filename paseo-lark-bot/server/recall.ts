@@ -16,6 +16,12 @@ import { listChatMessageStates, readMessageDeleted } from "./lark.ts";
  *   one recall window after its record was registered — Feishu only lets a
  *   sender recall within 24 hours of sending.
  *
+ * A trigger is read at a tight interval while it is fresh — the first minute
+ * after the watch first sees it. That is when a sender who regrets a message
+ * recalls it, and a queued message dropped within seconds is what makes the
+ * recall look like it took effect. Afterwards it settles on the fast interval,
+ * so a turn that runs for an hour is not read twenty times a minute throughout.
+ *
  * With nothing to watch no request is made at all.
  */
 
@@ -42,8 +48,15 @@ export interface RecallWatcherOptions {
   /** Injectable readers for tests; default to lark.ts. */
   readMessage?: typeof readMessageDeleted;
   listChatMessages?: typeof listChatMessageStates;
-  /** Trigger-message interval (default 15s). */
+  /** Trigger-message interval once a trigger is no longer fresh (default 15s). */
   fastIntervalMs?: number;
+  /**
+   * Trigger-message interval while a trigger is fresh (default 2s; never
+   * slower than `fastIntervalMs`).
+   */
+  freshIntervalMs?: number;
+  /** How long a trigger stays fresh after the watch first sees it (default 60s). */
+  freshWindowMs?: number;
   /** Ledger interval (default 60s). */
   slowIntervalMs?: number;
   /** How long after registration a ledger root stays watched (default 24h). */
@@ -66,6 +79,9 @@ export interface RecallWatcher {
 }
 
 const DEFAULT_FAST_INTERVAL_MS = 15_000;
+/** A fresh trigger is read this often, so a recall right after sending shows within seconds. */
+const DEFAULT_FRESH_INTERVAL_MS = 2_000;
+const DEFAULT_FRESH_WINDOW_MS = 60_000;
 const DEFAULT_SLOW_INTERVAL_MS = 60_000;
 /** Feishu lets a sender recall a message for 24 hours after sending it. */
 const DEFAULT_RECALL_WINDOW_MS = 24 * 60 * 60_000;
@@ -92,6 +108,11 @@ export function createRecallWatcher(options: RecallWatcherOptions): RecallWatche
   const now = options.now ?? Date.now;
   const log = options.log ?? (() => undefined);
   const fastIntervalMs = options.fastIntervalMs ?? DEFAULT_FAST_INTERVAL_MS;
+  const freshIntervalMs = Math.min(
+    options.freshIntervalMs ?? DEFAULT_FRESH_INTERVAL_MS,
+    fastIntervalMs,
+  );
+  const freshWindowMs = options.freshWindowMs ?? DEFAULT_FRESH_WINDOW_MS;
   const slowIntervalMs = options.slowIntervalMs ?? DEFAULT_SLOW_INTERVAL_MS;
   const recallWindowMs = options.recallWindowMs ?? DEFAULT_RECALL_WINDOW_MS;
   const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
@@ -104,6 +125,8 @@ export function createRecallWatcher(options: RecallWatcherOptions): RecallWatche
   const warned = new Set<string>();
   /** Chats whose history could not be read, logged once each. */
   const warnedChats = new Set<string>();
+  /** When the watch first saw each trigger message a turn still owns. */
+  const firstSeen = new Map<string, number>();
   let timer: { clear: () => void } | null = null;
   let stopped = true;
   let lastSlowAt = 0;
@@ -246,17 +269,47 @@ export function createRecallWatcher(options: RecallWatcherOptions): RecallWatche
     return handled;
   }
 
+  /**
+   * Note when each trigger message first appears, so the fresh window starts
+   * when the watch learns of the message and not at some fixed tick.
+   */
+  function noteTurnTargets(): void {
+    const at = now();
+    const owned = new Set<string>();
+    for (const target of options.turnTargets()) {
+      owned.add(target.messageId);
+      if (!firstSeen.has(target.messageId)) firstSeen.set(target.messageId, at);
+    }
+    for (const messageId of [...firstSeen.keys()]) {
+      if (!owned.has(messageId)) firstSeen.delete(messageId);
+    }
+  }
+
+  /** True while any watched trigger is still inside its fresh window. */
+  function hasFreshTarget(): boolean {
+    const at = now();
+    for (const seenAt of firstSeen.values()) {
+      if (at - seenAt < freshWindowMs) return true;
+    }
+    return false;
+  }
+
   /** Idle ticks make no request; they only look whether something appeared. */
   function plan(): void {
     if (stopped) return;
     timer?.clear();
     timer = null;
-    const watching =
-      Boolean(options.cliPath()) && (pending.size > 0 || options.turnTargets().length > 0);
+    noteTurnTargets();
+    const watching = Boolean(options.cliPath()) && (pending.size > 0 || firstSeen.size > 0);
+    const delayMs = !watching
+      ? slowIntervalMs
+      : hasFreshTarget()
+        ? freshIntervalMs
+        : fastIntervalMs;
     timer = schedule(() => {
       timer = null;
       void tick();
-    }, watching ? fastIntervalMs : slowIntervalMs);
+    }, delayMs);
   }
 
   function tick(): Promise<number> {

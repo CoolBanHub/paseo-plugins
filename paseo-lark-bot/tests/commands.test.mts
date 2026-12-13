@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { commandHelp, parseCommand, runCommand, type CommandContext } from "../server/commands.ts";
+import { asksAgentId, bareStopCommand, commandHelp, parseCommand, runCommand, type CommandContext } from "../server/commands.ts";
 import { createCronScheduler } from "../server/cron.ts";
 import { DEFAULT_BOT_VALUES, type ChatBinding } from "../shared/settings.ts";
 
@@ -91,7 +91,7 @@ function context(overrides: Partial<CommandContext> = {}) {
     attachmentMaxMb: 50,
     doctor: async () => "doctor ok",
     resetSession: ({ clearOverrides }) => resets.push(clearOverrides),
-    stopQueue: () => 2,
+    stop: async () => ({ dropped: ["om_a", "om_b"], done: null }),
     setOverrides: (patch) => overridesPatch.push(patch as Record<string, string>),
     reply: async (text) => {
       replies.push(text);
@@ -115,6 +115,48 @@ describe("command parsing", () => {
   it("documents the supported commands", () => {
     assert.match(commandHelp(), /\/status/);
     assert.match(commandHelp(), /\/cron add/);
+    assert.match(commandHelp(), /\/stop` 停止本话题正在处理的轮次/);
+    assert.match(commandHelp(), /直接发「停止」/);
+  });
+
+  it("reads a bare stop word as /stop and leaves everything else alone", () => {
+    for (const text of ["停止", " 停止 ", "停", "停下", "别做了", "STOP", "Stop", "halt", "停止！", "stop."]) {
+      assert.deepEqual(bareStopCommand(text), { name: "stop", args: "" }, text);
+    }
+    // A sentence that merely contains the word is a prompt, and so is an
+    // answer the agent may be waiting for.
+    for (const text of ["", "停止部署后告诉我", "先停止服务再重启", "不要停止", "取消", "继续", "好的", "/stop"]) {
+      assert.equal(bareStopCommand(text), null, text);
+    }
+  });
+
+  it("recognises a message that only asks for the Paseo agent id", () => {
+    for (const text of [
+      "当前这个paseo的agent id发给我一下",
+      "你的 agent id 是什么",
+      "agent id",
+      "agentId",
+      "智能体ID发我",
+      "你的智能体 id",
+      "这个会话的编号是多少",
+      "what is your agent id?",
+    ]) {
+      assert.equal(asksAgentId(text), true, text);
+    }
+    for (const text of [
+      // Mentions an id without asking for this topic's.
+      "把 agent id 写进 README",
+      "看看 agent 3c41b7a2-9d1e-4f00-9e6a-1d2d3c4b5e6f 的输出",
+      "agent id om_x100b7e49caf3aca4c1f1cec106f3df6 是哪个会话",
+      // Too long to be only that.
+      "agent id 是什么另起一行\n第二行",
+      `agent id ${"很长的上下文".repeat(20)}`,
+      "agent idle 太久了",
+      "帮我看看这个 agent identity 配置",
+      "",
+    ]) {
+      assert.equal(asksAgentId(text), false, text);
+    }
   });
 });
 
@@ -194,7 +236,27 @@ describe("command handlers", () => {
   it("clears the queue for /stop", async () => {
     const h = context({ command: { name: "stop", args: "" } });
     await runCommand(h.value);
-    assert.match(h.replies[0] ?? "", /2 条排队消息/);
+    assert.match(h.replies[0] ?? "", /没有正在处理的轮次/);
+    assert.match(h.replies[0] ?? "", /已清空 2 条排队消息/);
+  });
+
+  it("says the running turn stopped once the daemon confirmed it", async () => {
+    const h = context({
+      command: { name: "stop", args: "" },
+      stop: async () => ({ dropped: ["om_2"], done: Promise.resolve("confirmed") }),
+    });
+    await runCommand(h.value);
+    assert.equal(h.replies[0], "已停止当前轮次，并清空了 1 条排队消息，这一轮不会再回复。");
+  });
+
+  it("does not claim an interruption the host could not confirm", async () => {
+    const h = context({
+      command: { name: "stop", args: "" },
+      stop: async () => ({ dropped: [], done: Promise.resolve("abandoned") }),
+    });
+    await runCommand(h.value);
+    assert.match(h.replies[0] ?? "", /已停止跟进当前轮次/);
+    assert.match(h.replies[0] ?? "", /可能还在 Paseo 中运行/);
   });
 
   it("answers /doctor with the injected report", async () => {

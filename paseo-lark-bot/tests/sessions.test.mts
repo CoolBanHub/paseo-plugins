@@ -52,6 +52,8 @@ interface Harness {
   /** workspace ids handed back via workspaces.ref(). */
   wsRefs: string[];
   runCalls: { agentId: string; text: string }[];
+  /** Every run() text exactly as sent, identity footer included. */
+  rawRuns: { agentId: string; text: string }[];
   activities: { agentId: string; topicKey: string; activity: { kind: string; text: string; tool?: string; status?: string } }[];
   emitTimeline: (event: unknown) => void;
   agentCounter: number;
@@ -59,8 +61,21 @@ interface Harness {
   finishRun: (result: SessionRunResult) => void;
   /** Marks a workspace archived in Paseo: no longer listed, every create in it fails. */
   archiveWorkspace: (id: string) => void;
-  /** onTurnWithdrawn calls: turns closed because their trigger was recalled. */
-  withdrawn: { chatId: string; messageId: string; topicKey: string }[];
+  /** onTurnWithdrawn calls: turns closed before they could reply, and why. */
+  withdrawn: { chatId: string; messageId: string; topicKey: string; reason: string }[];
+  /** onTurnArchived calls: turns Paseo ended by archiving their agent. */
+  archivedTurns: import("../server/sessions.ts").ArchivedTurn[];
+  /** onAgentUnarchived calls. */
+  unarchived: { chatId: string; topicKey: string; messageId: string; agentId: string }[];
+}
+
+/**
+ * The registry tells an agent its own Paseo id on every turn after the first.
+ * Tests that are about something else read the prompt without that footer.
+ */
+const IDENTITY_FOOTER = /\n\n【你的 Paseo 身份】[^\n]*$/;
+function withoutIdentity(text: string): string {
+  return text.replace(IDENTITY_FOOTER, "");
 }
 
 interface WorkspacesFakeOptions {
@@ -120,6 +135,7 @@ function makeRefreshResult(
     id?: string;
     status?: SessionAgentRefreshResult["agent"]["status"];
     updatedAt?: string;
+    archivedAt?: string | null;
   } = {},
 ): SessionAgentRefreshResult {
   const nowIso = new Date().toISOString();
@@ -133,6 +149,7 @@ function makeRefreshResult(
       updatedAt: overrides.updatedAt ?? nowIso,
       lastUserMessageAt: null,
       status: overrides.status ?? "idle",
+      ...(overrides.archivedAt ? { archivedAt: overrides.archivedAt } : {}),
       capabilities: {
         supportsStreaming: true,
         supportsSessionPersistence: true,
@@ -164,6 +181,8 @@ function makeHarness(
     getMemberDirectory?: (chatId: string, replyFormat: string) => Promise<string | null>;
     getLarkCliPath?: () => string | null;
     reload?: SessionAgentHandle["reload"];
+    /** What the fake handle reports as its archive state; null (not archived) unless set. */
+    archivedAt?: () => string | null;
     /** Every run() rejects with this message, as if the agent were archived. */
     runError?: string;
     turnFallbackMs?: number;
@@ -178,6 +197,9 @@ function makeHarness(
   const wsCreated: Harness["wsCreated"] = [];
   const wsRefs: string[] = [];
   const runCalls: Harness["runCalls"] = [];
+  const rawRuns: Harness["rawRuns"] = [];
+  const archivedTurns: Harness["archivedTurns"] = [];
+  const unarchived: Harness["unarchived"] = [];
   const activities: Harness["activities"] = [];
   const archivedWorkspaces = new Set<string>();
   let timelineHandler: ((event: unknown) => void) | null = null;
@@ -192,8 +214,16 @@ function makeHarness(
       send: async () => {},
       ...(options?.refresh ? { refresh: options.refresh } : {}),
       ...(options?.reload ? { reload: options.reload } : {}),
+      ...(options?.archivedAt
+        ? {
+            get archivedAt(): string | null {
+              return options.archivedAt!();
+            },
+          }
+        : {}),
       run: (text) => {
-        runCalls.push({ agentId: current!.id, text });
+        rawRuns.push({ agentId: current!.id, text });
+        runCalls.push({ agentId: current!.id, text: withoutIdentity(text) });
         if (options?.runError) return Promise.reject(new Error(options.runError));
         return new Promise<SessionRunResult>((resolve) => {
           pendingRun = resolve;
@@ -294,7 +324,11 @@ function makeHarness(
       onReply: (chatId, messageId, outcome) => replies.push({ chatId, messageId, outcome }),
       onNotice: (chatId, messageId, text) => notices.push({ chatId, messageId, text }),
       onAgentActivity: (agentId, topicKey, activity) => activities.push({ agentId, topicKey, activity }),
-      onTurnWithdrawn: (chatId, messageId, topicKey) => withdrawn.push({ chatId, messageId, topicKey }),
+      onTurnWithdrawn: (chatId, messageId, topicKey, reason) =>
+        withdrawn.push({ chatId, messageId, topicKey, reason }),
+      onTurnArchived: (turn) => archivedTurns.push(turn),
+      onAgentUnarchived: (chatId, topicKey, messageId, agentId) =>
+        unarchived.push({ chatId, topicKey, messageId, agentId }),
     },
   });
 
@@ -307,6 +341,9 @@ function makeHarness(
     wsCreated,
     wsRefs,
     runCalls,
+    rawRuns,
+    archivedTurns,
+    unarchived,
     activities,
     withdrawn,
     emitTimeline: (event) => timelineHandler?.(event),
@@ -475,7 +512,7 @@ describe("createSessionRegistry", () => {
             id: `agent-${created}`,
             send: async () => {},
             run: async (text: string) => {
-              runCalls.push(text);
+              runCalls.push(withoutIdentity(text));
               return { status: "idle", error: null, lastMessage: "ok" };
             },
           };
@@ -1319,7 +1356,7 @@ describe("binding directory changes", () => {
               id,
               send: async () => {},
               run: async (text: string) => {
-                runCalls.push(text);
+                runCalls.push(withoutIdentity(text));
                 return { status: "idle", error: null, lastMessage: "ok" };
               },
             }),
@@ -1888,7 +1925,7 @@ describe("topic agent store", () => {
               return {
                 ...handle,
                 run: async (text: string) => {
-                  runCalls.push(text);
+                  runCalls.push(withoutIdentity(text));
                   return { status: "idle", error: null, lastMessage: "ok" };
                 },
               };
@@ -1931,7 +1968,7 @@ describe("topic agent store", () => {
               id,
               send: async () => {},
               run: async (text: string) => {
-                runCalls.push(text);
+                runCalls.push(withoutIdentity(text));
                 return { status: "idle", error: null, lastMessage: "ok" };
               },
             }),
@@ -2829,7 +2866,9 @@ describe("recalled trigger messages", () => {
 
     h.registry.handleTurnEnded(agent.id, canceled());
     await result.done;
-    assert.deepEqual(h.withdrawn, [{ chatId: "oc_group", messageId: "om_1", topicKey: "om_1" }]);
+    assert.deepEqual(h.withdrawn, [
+      { chatId: "oc_group", messageId: "om_1", topicKey: "om_1", reason: "recalled" },
+    ]);
     assert.deepEqual(h.replies, []);
     assert.equal(h.registry.status()[0].busy, false);
     assert.equal(h.registry.status()[0].agentId, agent.id, "the agent keeps its restored history");
@@ -2973,5 +3012,395 @@ describe("recalled trigger messages", () => {
     h.registry.resetTopicForCommand("om_1", true);
     await result.done;
     assert.deepEqual(withdrawnIds(h), [], "/new closed the topic; nothing is left to report");
+  });
+});
+
+describe("stopTopic", () => {
+  const canceled = (): TurnOutcome => ({ outcome: "canceled", lastText: null, lastError: null });
+  const withdrawnIds = (h: Harness): string[] => h.withdrawn.map((entry) => entry.messageId);
+  const running = <T extends { done: Promise<unknown> | null }>(stopped: T): T & { done: Promise<unknown> } => {
+    assert.ok(stopped.done, "expected a running turn");
+    return stopped as T & { done: Promise<unknown> };
+  };
+
+  it("only answers about the queue when nothing is running", async () => {
+    const h = makeHarness();
+    assert.deepEqual(h.registry.stopTopic("om_never_seen"), { dropped: [], done: null });
+
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    h.registry.handleTurnEnded(h.currentAgent().id, completed("答复"));
+    await flush();
+    assert.deepEqual(h.registry.stopTopic("om_1"), { dropped: [], done: null });
+    assert.equal(h.registry.status()[0].agentId, "agent-1", "the session is kept");
+    assert.deepEqual(withdrawnIds(h), []);
+  });
+
+  it("stops the running turn through reload(), drops the queue and keeps the agent", async () => {
+    const reloads: string[] = [];
+    const h = makeHarness({
+      reload: async () => {
+        reloads.push("reloaded");
+        return null;
+      },
+    });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const agent = h.currentAgent();
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+    h.registry.enqueue("om_1", "oc_group", "om_3", "第三条", binding);
+
+    const stopped = running(h.registry.stopTopic("om_1"));
+    assert.deepEqual(stopped.dropped, ["om_2", "om_3"], "both waiting messages are dropped, oldest first");
+    assert.deepEqual(reloads, ["reloaded"]);
+    assert.equal(h.registry.status()[0].busy, true, "busy until the daemon confirms the stop");
+
+    h.registry.handleTurnEnded(agent.id, canceled());
+    assert.equal(await stopped.done, "confirmed");
+    await flush();
+    assert.deepEqual(h.withdrawn, [
+      { chatId: "oc_group", messageId: "om_1", topicKey: "om_1", reason: "stopped" },
+    ]);
+    assert.deepEqual(h.replies, [], "the stopped turn is not answered");
+    assert.equal(h.runCalls.length, 0, "neither dropped message runs");
+    assert.equal(h.registry.status()[0].busy, false);
+    assert.equal(h.registry.status()[0].agentId, agent.id, "a stop interrupts the turn, not the session");
+
+    // The session still works afterwards.
+    h.registry.enqueue("om_1", "oc_group", "om_4", "停止之后的问题", binding);
+    await flush();
+    assert.deepEqual(h.runCalls.map((call) => call.text), ["停止之后的问题"]);
+  });
+
+  it("joins a stop that is already under way instead of interrupting twice", async () => {
+    const reloads: string[] = [];
+    const h = makeHarness({
+      reload: async () => {
+        reloads.push("reloaded");
+        return null;
+      },
+    });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const agent = h.currentAgent();
+
+    const recalled = h.registry.withdrawMessage("om_1");
+    if (recalled.action !== "cancelling") throw new Error("expected a cancelling turn");
+    const stopped = running(h.registry.stopTopic("om_1"));
+    assert.deepEqual(stopped.dropped, []);
+    assert.deepEqual(reloads, ["reloaded"], "one interruption, not two");
+
+    h.registry.handleTurnEnded(agent.id, canceled());
+    await recalled.done;
+    assert.equal(await stopped.done, "confirmed");
+    assert.deepEqual(h.withdrawn.map((entry) => entry.reason), ["recalled"], "who asked first picks the wording");
+  });
+
+  it("reports an abandoned turn on a host that cannot interrupt", async () => {
+    const h = makeHarness();
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const first = h.currentAgent();
+
+    const stopped = running(h.registry.stopTopic("om_1"));
+    assert.equal(await stopped.done, "abandoned");
+    await flush();
+    assert.deepEqual(withdrawnIds(h), ["om_1"]);
+    assert.equal(h.registry.ownsAgent(first.id), false, "the agent may still finish the turn, so it is not reused");
+    assert.deepEqual(h.replies, []);
+  });
+
+  it("lets the caller go when the topic is reset meanwhile", async () => {
+    const h = makeHarness({ reload: async () => null });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const stopped = running(h.registry.stopTopic("om_1"));
+
+    h.registry.resetTopicForCommand("om_1", true);
+    assert.equal(await stopped.done, "abandoned");
+    assert.deepEqual(withdrawnIds(h), [], "/new closed the topic; nothing is left to report");
+  });
+});
+
+describe("agents archived in Paseo", () => {
+  const completedTurn = (lastText: string): TurnOutcome => ({ outcome: "completed", lastText, lastError: null });
+  const ARCHIVED_AT = "2026-12-13T08:23:28.536Z";
+
+  it("releases the turn an archived agent was running and drops what queued behind it", async () => {
+    const h = makeHarness();
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const agent = h.currentAgent();
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+    assert.equal(h.registry.status()[0].queued, 1);
+
+    assert.deepEqual(h.registry.handleAgentArchived(agent.id), {
+      chatId: "oc_group",
+      topicKey: "om_1",
+      messageId: "om_1",
+      dropped: ["om_2"],
+    });
+    // With no live handle and nothing waiting, the topic is a stored mapping,
+    // not a live status row; read it through sessionInfo().
+    const info = () => h.registry.sessionInfo("om_1", "oc_group");
+    assert.equal(info().busy, false, "not left waiting for a turn that cannot end");
+    assert.equal(info().queued, 0);
+    assert.equal(info().agentId, agent.id, "the mapping stays so the next message can resume it");
+    assert.deepEqual(h.registry.pendingMessageIds(), []);
+
+    // Nothing the daemon might still report for that turn is a reply of ours.
+    h.registry.handleTurnEnded(agent.id, completedTurn("归档前的最后一句"));
+    await flush();
+    assert.deepEqual(h.replies, []);
+    assert.deepEqual(h.withdrawn, [], "the caller of handleAgentArchived announces it; this is not a withdraw");
+  });
+
+  it("ignores agents that serve no topic, such as one-shot helpers", () => {
+    const h = makeHarness();
+    assert.equal(h.registry.handleAgentArchived("agent-title-helper"), null);
+    assert.equal(h.registry.status().length, 0);
+  });
+
+  it("releases the turn when a message queues behind an agent archived without the plugin being told", async () => {
+    let archivedAt: string | null = null;
+    const h = makeHarness({
+      archivedAt: () => archivedAt,
+      refresh: async () => makeRefreshResult({ archivedAt }),
+    });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const agent = h.currentAgent();
+
+    // Archived in Paseo; no agent.archive.after reached the plugin.
+    archivedAt = ARCHIVED_AT;
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+    await flush();
+    assert.ok(h.notices.some((notice) => notice.text.includes("已排队")), "the sender was told the message waits");
+    assert.deepEqual(h.archivedTurns, [
+      { chatId: "oc_group", topicKey: "om_1", messageId: "om_1", dropped: ["om_2"] },
+    ]);
+    const info = h.registry.sessionInfo("om_1", "oc_group");
+    assert.equal(info.busy, false);
+    assert.equal(info.queued, 0);
+    assert.equal(info.agentId, agent.id);
+    assert.deepEqual(h.registry.ownsAgent(agent.id), true);
+  });
+
+  it("keeps a busy topic waiting while its agent is merely running", async () => {
+    const h = makeHarness({ refresh: async () => makeRefreshResult({ status: "running" }) });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+    await flush();
+
+    assert.deepEqual(h.archivedTurns, []);
+    assert.equal(h.registry.status()[0].busy, true);
+    assert.equal(h.registry.status()[0].queued, 1, "the message still waits for the running turn");
+  });
+
+  it("does not guess from a status that cannot be read", async () => {
+    const h = makeHarness({
+      refresh: async () => {
+        throw new Error("daemon unreachable");
+      },
+    });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+    await flush();
+
+    assert.deepEqual(h.archivedTurns, []);
+    assert.equal(h.registry.status()[0].busy, true);
+    assert.equal(h.registry.status()[0].queued, 1);
+  });
+
+  /** A stored mapping whose agent Paseo has archived, as after a plugin restart. */
+  function archivedStore(dir: string): string {
+    const storePath = join(dir, "topic-agents.json");
+    writeFileSync(
+      storePath,
+      JSON.stringify({
+        version: 1,
+        topics: [{ topicKey: "om_1", chatId: "oc_group", agentId: "agent-old", lastActivityAt: Date.now() }],
+      }),
+    );
+    return storePath;
+  }
+
+  it("un-archives the stored agent on the next message and continues its history", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-sessions-"));
+    try {
+      let archivedAt: string | null = ARCHIVED_AT;
+      const reloads: string[] = [];
+      const runs: string[] = [];
+      const unarchived: { chatId: string; topicKey: string; messageId: string; agentId: string }[] = [];
+      const snapshot = (): SessionAgentRefreshResult =>
+        makeRefreshResult({ id: "agent-old", archivedAt });
+      const registry = createSessionRegistry({
+        paseo: {
+          agents: {
+            create: async () => {
+              throw new Error("the archived agent must be resumed, not replaced");
+            },
+            ref: () => ({
+              id: "agent-old",
+              send: async () => {},
+              get archivedAt(): string | null {
+                return archivedAt;
+              },
+              refresh: async () => snapshot(),
+              reload: async () => {
+                reloads.push("reloaded");
+                archivedAt = null;
+                return snapshot();
+              },
+              run: async (text) => {
+                runs.push(withoutIdentity(text));
+                return { status: "idle", error: null, lastMessage: "接着上次的说" };
+              },
+            }),
+          },
+        },
+        getAiTitle: () => false,
+        topicStorePath: archivedStore(dir),
+        topicStoreDebounceMs: 10,
+        callbacks: {
+          onReply: () => {},
+          onNotice: () => {},
+          onAgentUnarchived: (chatId, topicKey, messageId, agentId) =>
+            unarchived.push({ chatId, topicKey, messageId, agentId }),
+        },
+      });
+
+      registry.enqueue("om_1", "oc_group", "om_2", "接着上次的", binding);
+      await flush();
+      assert.deepEqual(reloads, ["reloaded"]);
+      assert.deepEqual(runs, ["接着上次的"], "the message runs on the un-archived agent");
+      assert.deepEqual(unarchived, [
+        { chatId: "oc_group", topicKey: "om_1", messageId: "om_2", agentId: "agent-old" },
+      ]);
+      assert.equal(registry.ownsAgent("agent-old"), true);
+      assert.equal(registry.agentIdForTopic("om_1"), "agent-old");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("replaces the stored agent when the host cannot lift the archive", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-sessions-"));
+    try {
+      const prompts: (string | undefined)[] = [];
+      const registry = createSessionRegistry({
+        paseo: {
+          agents: {
+            create: async (request) => {
+              prompts.push(request.prompt);
+              return { id: "agent-new", send: async () => {}, run: async () => ({ status: "idle", error: null, lastMessage: "ok" }) };
+            },
+            ref: () => ({
+              id: "agent-old",
+              send: async () => {},
+              // An older host: no reload, so the archive stays where it is.
+              refresh: async () => makeRefreshResult({ id: "agent-old", archivedAt: ARCHIVED_AT }),
+              run: async () => ({ status: "idle", error: null, lastMessage: "stale" }),
+            }),
+          },
+        },
+        getAiTitle: () => false,
+        topicStorePath: archivedStore(dir),
+        topicStoreDebounceMs: 10,
+        callbacks: { onReply: () => {}, onNotice: () => {} },
+      });
+
+      registry.enqueue("om_1", "oc_group", "om_2", "第一条", binding);
+      await flush();
+      assert.deepEqual(prompts, ["第一条"], "the request is not lost: it starts a new session");
+      assert.equal(registry.ownsAgent("agent-new"), true);
+      assert.equal(registry.ownsAgent("agent-old"), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("replaces the stored agent when reopening it fails because it is gone", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-sessions-"));
+    try {
+      let created = 0;
+      const registry = createSessionRegistry({
+        paseo: {
+          agents: {
+            create: async () => {
+              created += 1;
+              return { id: "agent-new", send: async () => {}, run: async () => ({ status: "idle", error: null, lastMessage: "ok" }) };
+            },
+            ref: () => ({
+              id: "agent-old",
+              send: async () => {},
+              refresh: async () => null,
+              reload: async () => {
+                throw new Error("Agent agent-old not found");
+              },
+              run: async () => ({ status: "idle", error: null, lastMessage: "stale" }),
+            }),
+          },
+        },
+        getAiTitle: () => false,
+        topicStorePath: archivedStore(dir),
+        topicStoreDebounceMs: 10,
+        callbacks: { onReply: () => {}, onNotice: () => {} },
+      });
+
+      registry.enqueue("om_1", "oc_group", "om_2", "第一条", binding);
+      await flush();
+      assert.equal(created, 1);
+      assert.equal(registry.ownsAgent("agent-new"), true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("agent identity", () => {
+  const completedTurn = (lastText: string): TurnOutcome => ({ outcome: "completed", lastText, lastError: null });
+
+  it("tells the agent its own Paseo id on every turn after the first", async () => {
+    const h = makeHarness();
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    // The first turn rides on agents.create(), which only learns the id once
+    // the prompt is already out.
+    assert.equal(h.created[0].prompt, "第一条");
+    assert.equal(h.rawRuns.length, 0, "the first turn rides on create(), so run() is not called");
+
+    h.registry.handleTurnEnded(h.currentAgent().id, completedTurn("答复"));
+    await flush();
+    h.registry.enqueue("om_1", "oc_group", "om_2", "当前这个paseo的agent id发给我一下", binding);
+    await flush();
+    assert.deepEqual(
+      h.rawRuns.map((call) => call.text),
+      [
+        "当前这个paseo的agent id发给我一下\n\n【你的 Paseo 身份】你在 Paseo 中的智能体 ID：`agent-1`。" +
+          "用户问你的 agent id（智能体 ID、会话 ID）时，直接回答这一串，不要调用工具去查。",
+      ],
+    );
+  });
+
+  it("names the agent that actually runs the turn, not one it replaced", async () => {
+    const h = makeHarness();
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    h.registry.handleTurnEnded(h.currentAgent().id, completedTurn("答复"));
+    h.registry.resetTopicForCommand("om_1", true);
+    h.registry.enqueue("om_1", "oc_group", "om_2", "新会话的第一条", binding);
+    await flush();
+    assert.equal(h.currentAgent().id, "agent-2");
+    h.registry.handleTurnEnded(h.currentAgent().id, completedTurn("答复"));
+    await flush();
+
+    h.registry.enqueue("om_1", "oc_group", "om_3", "你的 agent id 是什么", binding);
+    await flush();
+    const text = h.rawRuns.at(-1)?.text ?? "";
+    assert.match(text, /智能体 ID：`agent-2`/u);
+    assert.doesNotMatch(text, /agent-1/u);
   });
 });

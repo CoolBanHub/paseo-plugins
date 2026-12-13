@@ -60,6 +60,20 @@ export function sanitizeOverrides(value: unknown): TopicOverrides {
   return output;
 }
 
+/**
+ * Paseo does not tell an agent its own id, so a model asked for it goes
+ * looking — list agents, read the environment, run the CLI — and that is a
+ * long turn for one line. Later turns carry the id at the end of the prompt,
+ * the way the chat memory does. The first turn cannot: agents.create() only
+ * learns the id once it has already sent the prompt.
+ */
+function withAgentIdentity(prompt: string, agentId: string): string {
+  return (
+    `${prompt}\n\n【你的 Paseo 身份】你在 Paseo 中的智能体 ID：\`${agentId}\`。` +
+    "用户问你的 agent id（智能体 ID、会话 ID）时，直接回答这一串，不要调用工具去查。"
+  );
+}
+
 /** dsh permission preset ids are the only values accepted for that provider. */
 function dshPermissionPreset(permission: string): string {
   return permission.trim() || DSH_DEFAULT_PERMISSION;
@@ -341,6 +355,12 @@ export interface SessionAgentHandle {
   readonly workspaceId?: string | null;
   /** Directory the agent runs in, once the host has delivered a snapshot. */
   readonly cwd?: string | null;
+  /**
+   * Set while Paseo has the agent archived, once the host has delivered a
+   * snapshot. reload() is what lifts it: reopening an archived agent's
+   * session is the same request the Paseo client sends to un-archive it.
+   */
+  readonly archivedAt?: string | null;
   send(text: string): Promise<void>;
   run(text: string, options?: { timeoutMs?: number; images?: SessionImage[] }): Promise<SessionRunResult>;
   /**
@@ -609,15 +629,35 @@ interface TopicState {
    */
   pendingTurn: StoredPendingTurn | null;
   /**
-   * Token of the active turn whose trigger message the sender recalled. Its
-   * completion is routed to onTurnWithdrawn instead of onReply; cleared when
-   * the topic is released.
+   * Token of the active turn whose trigger message the sender recalled, or
+   * that `/stop` is stopping. Its completion is routed to onTurnWithdrawn
+   * instead of onReply; cleared when the topic is released.
    */
   withdrawnTurn: number | null;
   /** Releases the topic when a withdrawn turn never reports its end. */
   withdrawTimer: ReturnType<typeof setTimeout> | null;
-  /** Resolves once the withdrawn turn has released the topic. */
-  withdrawDone: (() => void) | null;
+  /**
+   * Who waits for the withdrawn turn and why it is being stopped; null when
+   * no turn is withdrawn. A second request joins the same wait.
+   */
+  withdrawal: Withdrawal | null;
+}
+
+/** Why the active turn is being stopped before it can reply. */
+export type WithdrawReason = "recalled" | "stopped";
+
+/**
+ * How a stopped turn ended. `confirmed`: the daemon reported the turn over.
+ * `abandoned`: it never did (or nobody waits for it anymore) and the plugin
+ * let go of the turn; the agent may still be finishing it in Paseo.
+ */
+export type StopOutcome = "confirmed" | "abandoned";
+
+/** The waiter of a withdrawn turn, kept on the topic until the turn is released. */
+interface Withdrawal {
+  reason: WithdrawReason;
+  done: Promise<StopOutcome>;
+  settle: (outcome: StopOutcome) => void;
 }
 
 /** What withdrawMessage() did for a recalled trigger message. */
@@ -631,6 +671,23 @@ export type WithdrawResult =
    * the turn was abandoned after a timeout.
    */
   | { action: "cancelling"; chatId: string; topicKey: string; done: Promise<void> };
+
+/** What stopTopic() did for a stop request on a topic. */
+export type StopResult =
+  /** Nothing is running; only the queue, if any, was dropped. */
+  | { dropped: string[]; done: null }
+  /** The running turn is being stopped; `done` says how it ended. */
+  | { dropped: string[]; done: Promise<StopOutcome> };
+
+/** A turn Paseo ended by archiving its agent; see handleAgentArchived(). */
+export interface ArchivedTurn {
+  chatId: string;
+  topicKey: string;
+  /** Trigger message of the turn that will never answer; null when unknown. */
+  messageId: string | null;
+  /** Trigger messages that waited behind the turn and were dropped with it. */
+  dropped: string[];
+}
 
 /** Persisted description of a turn that may outlive the plugin process. */
 interface StoredPendingTurn {
@@ -685,6 +742,18 @@ function snapshotTimestamp(value: SessionAgentRefreshResult | null | undefined):
   const raw = value?.agent?.updatedAt;
   const ms = typeof raw === "string" ? Date.parse(raw) : NaN;
   return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * True while Paseo has `handle`'s agent archived. The latest snapshot decides
+ * when there is one; a handle that never refetched only knows what it was
+ * created or last updated with.
+ */
+function isArchived(
+  handle: SessionAgentHandle,
+  snapshot: SessionAgentRefreshResult | null,
+): boolean {
+  return snapshot ? Boolean(snapshot.agent?.archivedAt) : Boolean(handle.archivedAt);
 }
 
 const RUN_TIMEOUT_MS = 10 * 60_000;
@@ -764,11 +833,27 @@ export interface SessionCallbacks {
   /** Live tool/text/reasoning activity for the running agent. */
   onAgentActivity?(agentId: string, topicKey: string, activity: AgentActivity): void;
   /**
-   * The turn started by a recalled message is over and the topic released.
-   * No reply is sent for it; the caller only closes what it showed for the
-   * turn (progress card, pending question).
+   * The turn started by a recalled message, or stopped by `/stop`, is over
+   * and the topic released. No reply is sent for it; the caller only closes
+   * what it showed for the turn (progress card, pending question).
    */
-  onTurnWithdrawn?(chatId: string, messageId: string, topicKey: string): void;
+  onTurnWithdrawn?(
+    chatId: string,
+    messageId: string,
+    topicKey: string,
+    reason: WithdrawReason,
+  ): void;
+  /**
+   * Paseo archived the agent of a running turn. The turn is over and will
+   * never answer, and what queued behind it is gone; the caller closes what
+   * it showed for the turn and tells the topic.
+   */
+  onTurnArchived?(turn: ArchivedTurn): void;
+  /**
+   * The topic's agent had been archived in Paseo and is back: the user finds
+   * it in the agent list again, and the turn continues its history.
+   */
+  onAgentUnarchived?(chatId: string, topicKey: string, messageId: string, agentId: string): void;
   log?(message: string): void;
 }
 
@@ -1038,7 +1123,7 @@ export function createSessionRegistry(options: {
       pendingTurn: null,
       withdrawnTurn: null,
       withdrawTimer: null,
-      withdrawDone: null,
+      withdrawal: null,
     };
   }
 
@@ -1229,7 +1314,12 @@ export function createSessionRegistry(options: {
     // Run after the new item is queued: a probe that abandons the old turn
     // must leave this message in place for the fresh session's queue.
     if (probeTurn !== null) void checkStuckTopic(topicKey, state, probeTurn);
-    if (waits) options.callbacks.onNotice(state.chatId, messageId, QUEUED_NOTICE);
+    if (waits) {
+      options.callbacks.onNotice(state.chatId, messageId, QUEUED_NOTICE);
+      // The notice promised the queue drains when this turn ends; make sure
+      // the turn still can end before the sender waits on it for nothing.
+      void recheckBusyAgent(topicKey, state);
+    }
     return true;
   }
 
@@ -1531,13 +1621,14 @@ export function createSessionRegistry(options: {
 
   /**
    * A turn waiting for its cancellation was reset by another path (/new, a
-   * failure): nobody is waiting for it anymore, so let the caller go on.
+   * failure): nobody is waiting for it anymore, so let the caller go on. To
+   * it the turn ended without the daemon confirming anything.
    */
   function settleWithdrawn(state: TopicState): void {
     state.withdrawnTurn = null;
-    const settle = state.withdrawDone;
-    state.withdrawDone = null;
-    settle?.();
+    const withdrawal = state.withdrawal;
+    state.withdrawal = null;
+    withdrawal?.settle("abandoned");
   }
 
   /** Stop the turn a recalled message started; see withdrawMessage(). */
@@ -1588,18 +1679,19 @@ export function createSessionRegistry(options: {
   function releaseWithdrawnTurn(topicKey: string, state: TopicState): void {
     const messageId = state.activeItem?.messageId ?? state.pendingTurn?.target ?? null;
     const chatId = state.chatId;
+    const reason = state.withdrawal?.reason ?? "recalled";
     state.activeItem = null;
     state.pendingTurn = null;
     // The recalled trigger must not be answered; later targets are not ours.
     state.pendingTargets = [];
     state.lastRunText = null;
     state.turnRetries = 0;
-    const settle = state.withdrawDone;
+    const withdrawal = state.withdrawal;
     state.withdrawnTurn = null;
-    state.withdrawDone = null;
+    state.withdrawal = null;
     setBusy(state, false);
-    if (messageId) options.callbacks.onTurnWithdrawn?.(chatId, messageId, topicKey);
-    settle?.();
+    if (messageId) options.callbacks.onTurnWithdrawn?.(chatId, messageId, topicKey, reason);
+    withdrawal?.settle("confirmed");
     scheduleTopicStoreSave();
     void drain(topicKey);
   }
@@ -1613,8 +1705,10 @@ export function createSessionRegistry(options: {
   function abandonWithdrawnTurn(topicKey: string, state: TopicState): void {
     const messageId = state.activeItem?.messageId ?? state.pendingTurn?.target ?? null;
     const chatId = state.chatId;
+    // resetTopic() settles the waiter as abandoned and forgets the reason.
+    const reason = state.withdrawal?.reason ?? "recalled";
     resetTopic(topicKey);
-    if (messageId) options.callbacks.onTurnWithdrawn?.(chatId, messageId, topicKey);
+    if (messageId) options.callbacks.onTurnWithdrawn?.(chatId, messageId, topicKey, reason);
     void drain(topicKey);
   }
 
@@ -1689,7 +1783,10 @@ export function createSessionRegistry(options: {
       // A restored handle may have emitted a completion for its previous turn
       // before reattach; it belongs to no current turn, so do not retain it.
       deferredTurnEnds.delete(handle.id);
-      const result = await handle.run(item.prompt, { timeoutMs: RUN_TIMEOUT_MS, images: item.images });
+      const result = await handle.run(withAgentIdentity(item.prompt, handle.id), {
+        timeoutMs: RUN_TIMEOUT_MS,
+        images: item.images,
+      });
       if (state.activeTurn !== turn) return;
       // A withdrawn turn is closed by its cancellation (or the withdraw timer).
       if (state.withdrawnTurn === turn) return;
@@ -1934,6 +2031,28 @@ export function createSessionRegistry(options: {
     return fallbackTitleText(item) || "新话题";
   }
 
+  /**
+   * Lift the archive on a stored agent. Paseo keeps an archived agent, and
+   * reopening its session is what un-archives it: reload() sends the request
+   * the Paseo client sends for that (it is also the call that interrupts a
+   * turn). True once the agent is back; false when the host cannot (older
+   * hosts), the agent is really gone, or Paseo keeps it archived — the
+   * caller then starts a new session.
+   */
+  async function unarchiveAgent(topicKey: string, handle: SessionAgentHandle): Promise<boolean> {
+    if (!handle.reload) return false;
+    try {
+      const snapshot = await handle.reload();
+      return snapshot !== null && !isArchived(handle, snapshot);
+    } catch (error) {
+      options.callbacks.log?.(
+        `topic ${topicKey} stored agent ${handle.id} could not be un-archived: ` +
+          (error instanceof Error ? error.message : String(error)),
+      );
+      return false;
+    }
+  }
+
   async function ensureAgent(
     topicKey: string,
     item: QueueItem,
@@ -1962,7 +2081,7 @@ export function createSessionRegistry(options: {
       if (restored?.refresh) {
         try {
           snapshot = await restored.refresh();
-          alive = snapshot !== null;
+          alive = snapshot !== null && !isArchived(restored, snapshot);
         } catch (error) {
           // A transient refetch failure must not discard a live mapping; let
           // run() decide and recover there if the agent is really gone.
@@ -1971,6 +2090,14 @@ export function createSessionRegistry(options: {
               (error instanceof Error ? error.message : String(error)),
           );
         }
+      }
+      // Archived is not gone. Reopening the session lifts the archive, and
+      // the topic keeps this agent: its history, and its place in Paseo's
+      // agent list where the user looked for it and found nothing.
+      let unarchived = false;
+      if (!alive && restored) {
+        unarchived = await unarchiveAgent(topicKey, restored);
+        alive = unarchived;
       }
       if (alive && restored) {
         state.handle = restored;
@@ -1981,8 +2108,13 @@ export function createSessionRegistry(options: {
           state.cwd = agentDirectory(restored, snapshot);
           if (state.cwd) scheduleTopicStoreSave();
         }
+        if (unarchived) {
+          options.callbacks.onAgentUnarchived?.(state.chatId, topicKey, item.messageId, storedId);
+        }
       } else {
-        options.callbacks.log?.(`topic ${topicKey} stored agent ${storedId} no longer exists; creating a new session`);
+        options.callbacks.log?.(
+          `topic ${topicKey} stored agent ${storedId} is gone or stays archived; creating a new session`,
+        );
         agentToTopic.delete(storedId);
         state.agentId = null;
         state.handle = null;
@@ -2422,15 +2554,119 @@ export function createSessionRegistry(options: {
       if (!state.busy || state.activeTurn === null || state.withdrawnTurn !== null || active !== messageId) {
         continue;
       }
-      let settle: () => void = () => undefined;
-      const done = new Promise<void>((resolve) => {
-        settle = resolve;
-      });
-      state.withdrawDone = settle;
-      cancelActiveTurn(topicKey, state, state.activeTurn);
-      return { action: "cancelling", chatId: state.chatId, topicKey, done };
+      const done = withdrawActiveTurn(topicKey, state, "recalled");
+      return { action: "cancelling", chatId: state.chatId, topicKey, done: done.then(() => undefined) };
     }
     return { action: "none" };
+  }
+
+  /**
+   * Stop the active turn of a topic; `done` settles once the topic is
+   * released (see releaseWithdrawnTurn / abandonWithdrawnTurn). The waiter
+   * stays on the topic, so a second request for the same turn joins it
+   * instead of interrupting a second time.
+   */
+  function withdrawActiveTurn(
+    topicKey: string,
+    state: TopicState,
+    reason: WithdrawReason,
+  ): Promise<StopOutcome> {
+    const activeTurn = state.activeTurn;
+    if (state.withdrawal) return state.withdrawal.done;
+    if (activeTurn === null) return Promise.resolve("abandoned");
+    let settle: (outcome: StopOutcome) => void = () => undefined;
+    const done = new Promise<StopOutcome>((resolve) => {
+      settle = resolve;
+    });
+    state.withdrawal = { reason, done, settle };
+    cancelActiveTurn(topicKey, state, activeTurn);
+    return done;
+  }
+
+  /**
+   * `/stop`: drop what queued in the topic and stop its running turn the way
+   * a recalled trigger is stopped (see cancelActiveTurn). The session
+   * survives — reload() interrupts the turn only — so the next message
+   * continues it. A turn that is already being stopped is joined, not
+   * stopped twice.
+   */
+  function stopTopic(topicKey: string): StopResult {
+    const state = topics.get(topicKey);
+    if (!state) return { dropped: [], done: null };
+    const dropped = state.queue.map((item) => item.messageId);
+    state.queue = [];
+    if (!state.busy) {
+      state.pendingTargets = [];
+      return { dropped, done: null };
+    }
+    if (state.activeTurn === null) return { dropped, done: null };
+    return { dropped, done: withdrawActiveTurn(topicKey, state, "stopped") };
+  }
+
+  /**
+   * The agent of this topic's running turn was archived in Paseo. Such a turn
+   * never reports an end, so release the topic now instead of at the stuck
+   * watchdog, and drop what queued behind it: archiving the agent stopped
+   * that work. The agent id stays mapped — the next message resumes it.
+   */
+  function releaseArchivedTurn(topicKey: string, state: TopicState): ArchivedTurn | null {
+    detachTimeline(state);
+    // An archived agent has no live session left to run on.
+    state.handle = null;
+    const dropped = state.queue.map((item) => item.messageId);
+    state.queue = [];
+    if (!state.busy) {
+      scheduleTopicStoreSave();
+      return null;
+    }
+    // Null while only a retry timer holds the topic: there is no turn to name.
+    const messageId =
+      state.activeTurn === null ? null : (state.activeItem?.messageId ?? state.pendingTurn?.target ?? null);
+    const turn: ArchivedTurn = { chatId: state.chatId, topicKey, messageId, dropped };
+    state.activeItem = null;
+    state.pendingTurn = null;
+    state.pendingTargets = [];
+    state.lastRunText = null;
+    state.turnRetries = 0;
+    settleWithdrawn(state);
+    setBusy(state, false);
+    scheduleTopicStoreSave();
+    return turn;
+  }
+
+  /** Paseo archived `agentId` (agent.archive.after); see releaseArchivedTurn(). */
+  function handleAgentArchived(agentId: string): ArchivedTurn | null {
+    const topicKey = agentToTopic.get(agentId);
+    const state = topicKey ? topics.get(topicKey) : undefined;
+    if (!topicKey || !state) return null;
+    return releaseArchivedTurn(topicKey, state);
+  }
+
+  /**
+   * A message just queued behind this turn, which now has to end before the
+   * message can run. Make sure it still can: an agent archived in Paseo never
+   * reports turn_ended. The archive hook normally releases the topic at once;
+   * this covers a host that did not deliver it, and only an archive Paseo
+   * reports positively counts — a status that cannot be read says nothing.
+   */
+  async function recheckBusyAgent(topicKey: string, state: TopicState): Promise<void> {
+    const handle = state.handle;
+    const turn = state.activeTurn;
+    if (disposed || !handle?.refresh || turn === null) return;
+    let snapshot: SessionAgentRefreshResult | null;
+    try {
+      snapshot = await handle.refresh();
+    } catch {
+      return;
+    }
+    if (disposed || !state.busy || state.activeTurn !== turn || state.handle !== handle) return;
+    if (!isArchived(handle, snapshot)) return;
+    const released = releaseArchivedTurn(topicKey, state);
+    if (!released) return;
+    options.callbacks.log?.(
+      `topic ${topicKey} agent ${handle.id} was archived with a turn in flight; released`,
+    );
+    options.callbacks.onTurnArchived?.(released);
   }
 
   /**
@@ -2510,6 +2746,8 @@ export function createSessionRegistry(options: {
     resetTopicForCommand,
     clearQueue,
     withdrawMessage,
+    stopTopic,
+    handleAgentArchived,
     pendingMessageIds,
     status,
     dispose,

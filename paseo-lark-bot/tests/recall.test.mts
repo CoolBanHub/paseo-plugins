@@ -342,6 +342,105 @@ describe("createRecallWatcher", () => {
     assert.equal(timers.pending.length, 2);
   });
 
+  /** A watcher on the default intervals with a hand-set clock; `next()` is the pending delay. */
+  function pacedWatcher() {
+    const timers = fakeTimers();
+    let now = 1_700_000_000_000;
+    let turns: RecallTarget[] = [];
+    const reads: string[] = [];
+    const watcher = createRecallWatcher({
+      cliPath: () => "/fake/lark-cli",
+      turnTargets: () => turns,
+      ledgerTargets: () => [],
+      onRecalled: async () => undefined,
+      readMessage: async (_cliPath, messageId) => {
+        reads.push(messageId);
+        return false;
+      },
+      listChatMessages: async () => [],
+      schedule: timers.schedule,
+      now: () => now,
+    });
+    return {
+      watcher,
+      reads,
+      advance: (ms: number) => {
+        now += ms;
+      },
+      watch: (targets: RecallTarget[]) => {
+        turns = targets;
+        watcher.wake();
+      },
+      /** Delay of the one timer that is still armed. */
+      next: (): number | undefined => timers.pending.filter((entry) => !entry.cleared).at(-1)?.delayMs,
+      stop: () => watcher.stop(),
+    };
+  }
+
+  it("reads a trigger every few seconds while it is fresh, then every fast interval", async () => {
+    const h = pacedWatcher();
+    h.watcher.start();
+    assert.equal(h.next(), 60_000, "idle: only look for something to watch");
+
+    h.watch([{ messageId: "om_1", chatId: "oc_a" }]);
+    assert.equal(h.next(), 2_000, "a just-queued trigger is read within seconds, not a quarter of a minute");
+    h.advance(2_000);
+    await h.watcher.tick();
+    assert.equal(h.next(), 2_000);
+
+    // One minute after the watch first saw it, a still-running turn is no
+    // longer read twenty times a minute.
+    h.advance(57_999);
+    await h.watcher.tick();
+    assert.equal(h.next(), 2_000, "still inside the fresh window");
+    h.advance(1_000);
+    await h.watcher.tick();
+    assert.equal(h.next(), 15_000, "past the fresh window: the fast interval takes over");
+    assert.deepEqual(h.reads, ["om_1", "om_1", "om_1"], "one read per tick, the interval is what changed");
+    h.stop();
+  });
+
+  it("keeps the tight loop while a newer trigger is fresh next to an older one", async () => {
+    const h = pacedWatcher();
+    h.watcher.start();
+    h.watch([{ messageId: "om_old", chatId: "oc_a" }]);
+    h.advance(50_000);
+    await h.watcher.tick();
+    assert.equal(h.next(), 2_000);
+
+    h.watch([
+      { messageId: "om_old", chatId: "oc_a" },
+      { messageId: "om_new", chatId: "oc_b" },
+    ]);
+    assert.equal(h.next(), 2_000, "the new trigger starts a fresh window of its own");
+    h.advance(12_000);
+    await h.watcher.tick();
+    assert.equal(h.next(), 2_000, "om_new is 12s old even though om_old is past a minute");
+
+    h.advance(48_000);
+    await h.watcher.tick();
+    assert.equal(h.next(), 15_000, "nothing fresh is left");
+    assert.deepEqual(h.reads.at(-1), "om_new");
+    h.stop();
+  });
+
+  it("starts a fresh window again for a trigger that comes back after no turn owned it", async () => {
+    const h = pacedWatcher();
+    h.watcher.start();
+    h.watch([{ messageId: "om_1", chatId: "oc_a" }]);
+    h.advance(59_000);
+    await h.watcher.tick();
+
+    // The turn ended; the message is not read at all until a turn owns it again.
+    h.watch([]);
+    await h.watcher.tick();
+    assert.equal(h.next(), 60_000);
+    h.advance(5_000);
+    h.watch([{ messageId: "om_1", chatId: "oc_a" }]);
+    assert.equal(h.next(), 2_000, "not still dated from its first appearance a minute ago");
+    h.stop();
+  });
+
   it("runs one tick at a time", async () => {
     let release: () => void = () => undefined;
     const reads: string[] = [];

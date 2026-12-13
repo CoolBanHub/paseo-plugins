@@ -893,6 +893,12 @@ export default function contribute(server: PluginServerContext) {
     capture(context.paseo);
     dispatcher?.handlePermissionResolved(event);
   });
+  // An agent archived in Paseo never reports the end of the turn it was
+  // running: release its topic here, not at the stuck watchdog two hours on.
+  const offAgentArchived = server.addHook("agent.archive.after", async (event, context) => {
+    capture(context.paseo);
+    void dispatcher?.handleAgentArchived(event.agent.id).catch(() => undefined);
+  });
   // agent.turn.before fires for every provider's turns; it is the earliest
   // reliable hook to capture the PaseoApi after a daemon restart.
   const offTurnStarted = server.addHook("agent.turn.before", async (_event, context) => {
@@ -905,6 +911,7 @@ export default function contribute(server: PluginServerContext) {
     offTurnEnded();
     offPermission();
     offPermissionResolved();
+    offAgentArchived();
     offSettings();
     appCreation.dispose();
     await syncQueue.catch(() => undefined);

@@ -53,10 +53,13 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import {
   resolveCwd,
   type AgentActivity,
+  type ArchivedTurn,
   type SessionImage,
   type SessionProviderSnapshot,
   type SessionWorkspaceHandle,
+  type StopOutcome,
   type TurnOutcome,
+  type WithdrawReason,
 } from "./sessions.ts";
 import {
   clipReply,
@@ -67,6 +70,7 @@ import {
   sanitizeTopicText,
 } from "./format.ts";
 import { mentionsBot, routeMessage, extractPrompt, isSenderAllowed } from "./router.ts";
+import { asksAgentId, bareStopCommand } from "./commands.ts";
 import {
   buildQuestionCard,
   buildSubmittedQuestionCard,
@@ -294,6 +298,8 @@ export interface DispatcherOptions {
     | false
     | {
         fastIntervalMs?: number;
+        freshIntervalMs?: number;
+        freshWindowMs?: number;
         slowIntervalMs?: number;
         recallWindowMs?: number;
         maxAttempts?: number;
@@ -338,6 +344,22 @@ function sameIssueClick(left: IssueReviewClick | undefined, right: IssueReviewCl
     left.action === right.action &&
     left.operatorOpenId === right.operatorOpenId
   );
+}
+
+/**
+ * `done`, or "abandoned" once `ms` has passed: a caller that only reports
+ * the outcome must not be held up by a turn that is slow to confirm its end.
+ */
+function settleWithin(done: Promise<StopOutcome>, ms: number): Promise<StopOutcome> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve("abandoned"), ms);
+    timer.unref?.();
+    const settle = (outcome: StopOutcome): void => {
+      clearTimeout(timer);
+      resolve(outcome);
+    };
+    void done.then(settle, () => settle("abandoned"));
+  });
 }
 
 /**
@@ -414,6 +436,33 @@ const ACK_TEXT = "✅ 收到，正在处理，完成后在本话题回复。";
 const EMPTY_PROMPT_HINT = "收到，但没有读到文字内容。";
 const RECALLED_NOTICE = "这条消息已被撤回，已停止处理，不会再回复。";
 const RECALLED_LEDGER_NOTICE = "这条消息已被撤回，已停止处理，并已从问题跟踪表删除对应的问题记录。";
+/** The recalled message was still waiting its turn: nothing had started. */
+const RECALLED_QUEUED_NOTICE = "这条消息已被撤回，已取消排队，不会再处理。";
+/**
+ * What the topic is shown when a turn ends before it can reply: on the
+ * progress card, and on a question card whose buttons must stop working.
+ */
+const TURN_STOPPED_WORDING: Record<WithdrawReason, { progress: string; question: string }> = {
+  recalled: {
+    progress: "提出人撤回了消息，已停止处理。",
+    question: "提出人撤回了消息，本轮已停止处理。",
+  },
+  stopped: {
+    progress: "已按要求停止处理。",
+    question: "已按要求停止，本轮不再处理。",
+  },
+};
+const ARCHIVED_TURN_WORDING = {
+  progress: "Paseo 中的智能体已被归档，本轮已停止。",
+  question: "Paseo 中的智能体已被归档，本轮已停止。",
+};
+const AGENT_UNARCHIVED_NOTICE =
+  "这个话题的 Paseo 智能体之前被归档，已自动取消归档并沿用原会话，现在可以在 Paseo 的智能体列表里看到它。";
+/**
+ * How long `/stop` waits for the daemon to confirm the interruption before it
+ * answers anyway; the stop itself goes on in the background.
+ */
+const STOP_REPLY_WAIT_MS = 8_000;
 const QUESTION_DONE_NOTE = "✅ 已提交选择：";
 const QUESTION_UNAUTHORIZED_NOTE = "只有该会话白名单内的成员可以回答这个问题。";
 /**
@@ -791,7 +840,12 @@ export function createDispatcher(options: DispatcherOptions) {
       },
       onTurnStarted: (info) => startProgress(info.topicKey, info.chatId, info.messageId),
       onAgentActivity: (_agentId, topicKey, activity) => noteActivity(topicKey, activity),
-      onTurnWithdrawn: (_chatId, _messageId, topicKey) => void closeWithdrawnTurn(topicKey),
+      onTurnWithdrawn: (_chatId, messageId, topicKey, reason) =>
+        announceWithdrawnTurn(topicKey, reason, messageId),
+      onTurnArchived: (turn) => void announceArchivedTurn(turn),
+      onAgentUnarchived: (chatId, topicKey, messageId) => {
+        void deliver(chatId, topicKey, messageId, AGENT_UNARCHIVED_NOTICE);
+      },
       log,
     },
   });
@@ -1909,6 +1963,18 @@ export function createDispatcher(options: DispatcherOptions) {
       .join("\n");
   }
 
+  /** The answer to "what is this topic's Paseo agent id", straight from the registry. */
+  function agentIdAnswer(topicKey: string, chatId: string): string {
+    const info = sessions.sessionInfo(topicKey, chatId);
+    if (!info.agentId) {
+      return "本话题还没有创建 Paseo 智能体，暂时没有 ID；发一条要处理的消息后才会创建。";
+    }
+    const state = info.busy
+      ? `处理中${info.queued > 0 ? ` · 排队 ${info.queued} 条` : ""}`
+      : "空闲";
+    return `本话题的 Paseo 智能体 ID：\`${info.agentId}\`\n状态：${state}`;
+  }
+
   async function handleCommand(
     cliPath: string,
     values: BotValues,
@@ -2206,10 +2272,18 @@ export function createDispatcher(options: DispatcherOptions) {
         }
         sessions.resetTopicForCommand(topicKey, clearOverrides);
       },
-      stopQueue: () => {
-        const dropped = sessions.clearQueue(topicKey);
+      stop: async () => {
+        const stopped = sessions.stopTopic(topicKey);
         progressByTopic.get(topicKey)?.setQueue(0);
-        return dropped;
+        dropReceipts(stopped.dropped);
+        if (!stopped.done) return stopped;
+        // The daemon usually confirms within a second or two. A session that
+        // is still being created takes longer, and the answer must not hold
+        // the topic's message chain for it: the stop goes on regardless.
+        return {
+          dropped: stopped.dropped,
+          done: settleWithin(stopped.done, STOP_REPLY_WAIT_MS),
+        };
       },
       setOverrides: (patch) => sessions.setOverrides(topicKey, event.chat_id, patch),
       reply: async (text) => {
@@ -2286,7 +2360,10 @@ export function createDispatcher(options: DispatcherOptions) {
       // Commands are a control plane, not agent input: answer them here so
       // they never enter history, the queue or the rate budget.
       if (allowed && triggered && !blocked) {
-        const command = parseCommand(extractPrompt(event));
+        const prompt = extractPrompt(event);
+        // A bare "停止" is the command too. It arrives while the user watches
+        // a turn they want gone; as a prompt it would queue behind that turn.
+        const command = parseCommand(prompt) ?? bareStopCommand(prompt);
         if (command) {
           // A command sent as a fresh group message has no thread of its own;
           // target the most recently active topic so /status, /stop and /model
@@ -2297,6 +2374,18 @@ export function createDispatcher(options: DispatcherOptions) {
             ? sessions.latestTopicKey(event.chat_id) ?? topicKeyFor(event)
             : topicKeyFor(event);
           await handleCommand(cliPath, values, binding, event, commandTopicKey, command);
+          return;
+        }
+        // The plugin knows this topic's agent id; a model needs a whole turn
+        // to say it, and that turn queues behind whatever is already running.
+        if (!guestInfo && asksAgentId(prompt)) {
+          // Asked in the main stream, it is about the topic the user just left.
+          const freshGroupMessage =
+            event.chat_type === "group" && !event.root_id && !event.thread_id && !event.reply_to;
+          const askedTopic = freshGroupMessage
+            ? sessions.latestTopicKey(event.chat_id) ?? topicKeyFor(event)
+            : topicKeyFor(event);
+          await send(cliPath, event.message_id, agentIdAnswer(askedTopic, event.chat_id), values, "markdown");
           return;
         }
       }
@@ -2639,13 +2728,20 @@ export function createDispatcher(options: DispatcherOptions) {
 
   /**
    * Neutralize the prompt's section markers inside user-supplied text, so a
-   * message cannot spoof a 【本次消息】 boundary or the guard line. The current
-   * instruction is deliberately not passed through this.
+   * message cannot spoof a 【本次消息】 boundary, the guard line, or the
+   * identity footer that names the agent's own id. The current instruction is
+   * deliberately not passed through this.
    */
   function neutralizeTranscript(text: string): string {
     return text
-      .replace(/【\s*(本次消息|话题主题|话题历史|最近对话|上次消息之后|卡片操作|参考数据[^】]*)\s*】/g, "［$1］")
-      .replace(/\[\s*(本次消息|话题主题|话题历史|最近对话|上次消息之后|卡片操作|参考数据[^\]]*)\s*\]/g, "［$1］");
+      .replace(
+        /【\s*(本次消息|话题主题|话题历史|最近对话|上次消息之后|卡片操作|你的\s*Paseo\s*身份|参考数据[^】]*)\s*】/g,
+        "［$1］",
+      )
+      .replace(
+        /\[\s*(本次消息|话题主题|话题历史|最近对话|上次消息之后|卡片操作|你的\s*Paseo\s*身份|参考数据[^\]]*)\s*\]/g,
+        "［$1］",
+      );
   }
 
   function clipContext(text: string, limit = 400): string {
@@ -4426,36 +4522,57 @@ export function createDispatcher(options: DispatcherOptions) {
         : Promise.resolve("none");
     if (turn.action === "cancelling") await turn.done;
     const ledger = await ledgerDone;
-    if (turn.action === "cancelling") {
-      const cliPath = cliPathFor(values);
-      const text = ledger === "deleted" ? RECALLED_LEDGER_NOTICE : RECALLED_NOTICE;
-      // A recalled message may no longer accept replies: a p2p chat gets a
-      // direct message, a topic falls back to its root.
-      if (cliPath && !(await send(cliPath, messageId, text, values, "text"))) {
-        if (chatTypes.get(chatId) === "p2p") {
-          await sendToChat({ cliPath, chatId, text, format: "text" });
-        } else if (isGuestTopicKey(turn.topicKey)) {
-          await send(cliPath, turn.topicKey.slice(0, -"::guest".length), text, values, "text");
-        } else if (turn.topicKey !== messageId) {
-          await send(cliPath, turn.topicKey, text, values, "text");
-        }
-      }
+    // A message that was still queued was announced as waiting a moment ago.
+    // Without a word here that announcement stays the last the topic says
+    // about it, and the recall looks like it did nothing.
+    if (turn.action === "cancelling" || turn.action === "dequeued") {
+      const text =
+        turn.action === "dequeued"
+          ? RECALLED_QUEUED_NOTICE
+          : ledger === "deleted"
+            ? RECALLED_LEDGER_NOTICE
+            : RECALLED_NOTICE;
+      await postInTopicOf(messageId, text, values, chatId, turn.topicKey);
     }
     if (ledgerError !== undefined) throw ledgerError;
   }
 
   /**
-   * The turn a recalled message started is over. The progress card is the
-   * only trace that would hang, and a pending question must stop taking
-   * answers; the notice itself is sent by handleRecalled once the ledger
-   * side has settled too.
+   * Post `text` where the sender of `messageId` reads it. That message may
+   * no longer accept replies (recalled, or not a message at all): a p2p chat
+   * then gets a direct message, a topic falls back to its root.
    */
-  async function closeWithdrawnTurn(topicKey: string): Promise<void> {
-    finishProgress(
-      topicKey,
-      { outcome: "canceled", lastText: null, lastError: null },
-      "提出人撤回了消息，已停止处理。",
-    );
+  async function postInTopicOf(
+    messageId: string,
+    text: string,
+    values: BotValues,
+    chatId: string,
+    topicKey: string,
+  ): Promise<void> {
+    const cliPath = cliPathFor(values);
+    if (!cliPath || (await send(cliPath, messageId, text, values, "text"))) return;
+    if (chatTypes.get(chatId) === "p2p") {
+      await sendToChat({ cliPath, chatId, text, format: "text" });
+    } else if (isGuestTopicKey(topicKey)) {
+      await send(cliPath, topicKey.slice(0, -"::guest".length), text, values, "text");
+    } else if (topicKey !== messageId) {
+      await send(cliPath, topicKey, text, values, "text");
+    }
+  }
+
+  /**
+   * Take the OnIt receipt off messages whose queued turn was dropped: they
+   * are not being worked on. Not awaited: the reply to the sender must not
+   * wait on one API call per message.
+   */
+  function dropReceipts(messageIds: readonly string[]): void {
+    const cliPath = cliPathFor(valuesCache);
+    if (!cliPath) return;
+    for (const messageId of messageIds) void finishReceipt(cliPath, messageId, false);
+  }
+
+  /** Turn the topic's open question cards into static notes, so a late click does nothing. */
+  async function closeTopicQuestions(topicKey: string, note: string): Promise<void> {
     const agentId = sessions.agentIdForTopic(topicKey);
     const cliPath = cliPathFor(valuesCache);
     for (const [requestId, pending] of [...pendingQuestions]) {
@@ -4468,13 +4585,90 @@ export function createDispatcher(options: DispatcherOptions) {
           messageId: pending.cardMessageId,
           card: buildWithdrawnQuestionCard({
             title: pending.title ?? pending.questions[0]?.header ?? "需要你选择",
-            note: "提出人撤回了消息，本轮已停止处理。",
+            note,
           }),
         });
       } catch (error) {
         log("更新问题卡片失败", error instanceof Error ? error.message : String(error));
       }
     }
+  }
+
+  /**
+   * A turn stopped before it could reply — its trigger was recalled, or
+   * `/stop` asked for it — is over and the topic released. The progress card
+   * and a pending question are what would hang; the notice is sent by
+   * whichever of the two asked for the stop.
+   */
+  async function closeWithdrawnTurn(
+    topicKey: string,
+    reason: WithdrawReason,
+    messageId: string | null,
+  ): Promise<void> {
+    const wording = TURN_STOPPED_WORDING[reason];
+    finishProgress(
+      topicKey,
+      { outcome: "canceled", lastText: null, lastError: null },
+      wording.progress,
+    );
+    // The OnIt receipt sat on the trigger. A recalled trigger is gone with
+    // its message and needs no call; a stopped one just loses the receipt.
+    const cliPath = cliPathFor(valuesCache);
+    if (reason === "stopped" && messageId && cliPath) {
+      await finishReceipt(cliPath, messageId, false);
+    }
+    await closeTopicQuestions(topicKey, wording.question);
+  }
+
+  /**
+   * Paseo archived the agent of a running turn (agent.archive.after). That
+   * turn will never answer, so say so where the topic reads it, and close
+   * what the plugin showed for it. Nobody awaits this, so it must not reject.
+   */
+  async function announceArchivedTurn(turn: ArchivedTurn): Promise<void> {
+    try {
+      finishProgress(
+        turn.topicKey,
+        { outcome: "canceled", lastText: null, lastError: null },
+        ARCHIVED_TURN_WORDING.progress,
+      );
+      const cliPath = cliPathFor(valuesCache);
+      if (turn.messageId && cliPath) await finishReceipt(cliPath, turn.messageId, false);
+      dropReceipts(turn.dropped);
+      await closeTopicQuestions(turn.topicKey, ARCHIVED_TURN_WORDING.question);
+      const dropped =
+        turn.dropped.length > 0
+          ? `排在它后面的 ${turn.dropped.length} 条消息也一并取消，需要的话请重新发送。`
+          : "";
+      await postInTopicOf(
+        turn.messageId ?? turn.topicKey,
+        `Paseo 中的智能体已被归档，这一轮已停止处理，不会再回复。${dropped}在这个话题再发消息就会继续处理。`,
+        valuesCache,
+        turn.chatId,
+        turn.topicKey,
+      );
+    } catch (error) {
+      log(
+        `通知话题 ${turn.topicKey} 智能体已被归档失败`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  /** Nobody awaits the withdrawn-turn callback either; each step catches its own errors. */
+  function announceWithdrawnTurn(topicKey: string, reason: WithdrawReason, messageId: string | null): void {
+    void closeWithdrawnTurn(topicKey, reason, messageId).catch((error: unknown) =>
+      log(
+        `收起话题 ${topicKey} 已停止的轮次失败`,
+        error instanceof Error ? error.message : String(error),
+      ),
+    );
+  }
+
+  /** Paseo archived `agentId`; see announceArchivedTurn(). */
+  async function handleAgentArchived(agentId: string): Promise<void> {
+    const turn = sessions.handleAgentArchived(agentId);
+    if (turn) await announceArchivedTurn(turn);
   }
 
   const recallWatcher =
@@ -4494,6 +4688,7 @@ export function createDispatcher(options: DispatcherOptions) {
   return {
     handleMessageEvent,
     handleRecalled,
+    handleAgentArchived,
     handleTurnEnded,
     handlePermission,
     handlePermissionResolved,
