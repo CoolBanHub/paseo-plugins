@@ -308,23 +308,36 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   `session.subsession` the plugin negotiates it for the connection and every
   root session, and each `subagent-start` the bridge mirrors opens the dsh
   child session under its `sub_agent` tool call, the task description as its
-  title. Paseo lists it in its subagent track, where the child's own
-  transcript opens read-only; the card itself keeps the child session id,
-  provider, status and final output. The transcript is tailed from the
-  child's durable dsh session log, polled about once a second while it
-  works, and that log also decides the child's state: a `turn/start` no
-  `turn/end` follows is running, and the latest `turn/end` reason settles it
-  as completed, canceled or failed through the card's mapping. A bridge
-  `subagent-end` whose `turn/end` never flushes (the process was killed)
-  settles the child from the bridge's own reason after a grace period. A
-  parent that resumes a continuable child gets a second run in the same
-  child session, noticed by a slower poll. A reopened parent adopts the
-  children its log records once its own restored rows are out, adopting one
-  whose last turn never ended as canceled — it belonged to the previous
-  process. Closing the parent closes its children. Delegations a rewind
-  shadowed are not adopted, and a child that delegates itself only shows a
-  card inside its own transcript (one level nests). A host that offers no
-  `session.subsession` keeps the tool cards only.
+  title. The child is announced under its dsh Session id. Since dsh 0.2.2
+  the `subagent` tool answers with `started subagent <name>`, a model-facing
+  name such as `agent-1`, so the bridge takes that id from the
+  `subagent/catalog` event dsh writes just before the receipt, or from the
+  `subagent/start` fact, and files the delegation under it: the
+  `subagent/end` hook reports the child by the same id, and only a delegation
+  filed under it is found and announced as ended. Earlier releases name a
+  child by its Session id, which the receipt then already carries. A receipt
+  mirrored before either is known goes out under the name alone; the Session
+  id the bridge reports afterwards is matched to that delegation by its tool
+  call, its log is read by it from then on, and it settles instead of a
+  second child opening. A reopened parent resolves its recorded delegations
+  the same way from its log; a replay window that starts after the catalog
+  leaves the card linked by the name. Paseo lists it in its subagent track,
+  where the child's own transcript opens read-only; the card itself keeps the
+  child session id, provider, status and final output. The transcript is
+  tailed from the child's durable dsh session log, polled about once a
+  second while it works, and that log also decides the child's state: a
+  `turn/start` no `turn/end` follows is running, and the latest `turn/end`
+  reason settles it as completed, canceled or failed through the card's
+  mapping. A bridge `subagent-end` whose `turn/end` never flushes (the
+  process was killed) settles the child from the bridge's own reason after a
+  grace period. A parent that resumes a continuable child gets a second run
+  in the same child session, noticed by a slower poll. A reopened parent
+  adopts the children its log records once its own restored rows are out,
+  adopting one whose last turn never ended as canceled — it belonged to the
+  previous process. Closing the parent closes its children. Delegations a
+  rewind shadowed are not adopted, and a child that delegates itself only
+  shows a card inside its own transcript (one level nests). A host that
+  offers no `session.subsession` keeps the tool cards only.
 - File attachments in history replay render as annotated placeholders
   (`[文件 report.pdf · 3.0MB]`); so does the text dsh writes beside an
   image (`[图片 image/png · 2KB]`), while the image itself becomes an image
@@ -471,3 +484,10 @@ a scratch `PASEO_HOME` and working directory, so the switched-off list it
 writes is not the one your Paseo reads, and it removes the dsh sessions it
 created. It also closes a session's process and reads the list right after,
 and opens one only to close it, the way Paseo does with an idle agent.
+
+`tests/dsh-subagents-live.mts` is the live acceptance for subagents, run the
+same way: one real session starts one subagent, and the script checks that
+the child opens under its Session id with its transcript streaming while it
+works, settles as completed, is linked from the parent's tool card, and is
+adopted as completed after the parent is reopened. It too uses a scratch
+`PASEO_HOME` and working directory and removes the dsh sessions it created.

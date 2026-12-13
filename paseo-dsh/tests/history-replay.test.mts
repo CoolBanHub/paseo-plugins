@@ -401,3 +401,27 @@ test("history replay is emitted before ready only for restored sessions requesti
   await open("skip", "skip");
   assert.deepEqual(events.map((event) => event.type), ["session.ready"]);
 });
+
+test("a replayed delegation names its child by Session id, through the catalog", () => {
+  const receipt = (seq: number, callId: string, description: string, text: string): DshSessionEvent[] => [
+    { type: "tool/call", seq, data: { callId, name: "subagent", arguments: JSON.stringify({ description }) } },
+    { type: "tool/result", seq: seq + 1, data: { message: { toolCallId: callId, isError: false, content: [{ type: "text", text }] } } },
+  ];
+  // The settled card of each delegation; the running one precedes its receipt.
+  const childSessionIds = (events: readonly DshSessionEvent[]): (string | undefined)[] =>
+    dshHistoryTimelineItems("parent-1", events)
+      .filter((item) => item.type === "tool_call" && item.status !== "running" && item.detail.type === "sub_agent")
+      .map((item) => item.type === "tool_call" && item.detail.type === "sub_agent" ? item.detail.childSessionId : undefined);
+
+  // dsh 0.2.2 answers with the child's model-facing name; the v3 catalog
+  // written between the call and its receipt carries the Session id.
+  const named: DshSessionEvent[] = [
+    { type: "tool/call", seq: 1, data: { callId: "call-1", name: "subagent", arguments: JSON.stringify({ description: "Run frontend product review" }) } },
+    { type: "subagent/catalog", seq: 2, data: { version: 3, childId: "child-1", name: "agent-1", label: "Run frontend product review", mode: "continuable" } },
+    { type: "tool/result", seq: 3, data: { message: { toolCallId: "call-1", isError: false, content: [{ type: "text", text: "started subagent agent-1" }] } } },
+  ];
+  assert.deepEqual(childSessionIds([...named, ...receipt(4, "call-2", "Legacy", "started subagent child-2")]), ["child-1", "child-2"]);
+
+  // Without the catalog in the replayed window the name is all the receipt has.
+  assert.deepEqual(childSessionIds(receipt(1, "call-1", "Run frontend product review", "started subagent agent-1")), ["agent-1"]);
+});

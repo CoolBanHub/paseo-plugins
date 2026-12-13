@@ -191,7 +191,13 @@ const REWIND_PLAIN = new Set(["session/start","session/create","session/end-seed
 const permissionAgents = new Map();
 const appliedPermissions = new Map();
 const toolCalls = new Map();
+// Delegations by child Session id, or by "<creator id> <name>" until dsh
+// reports the id: { sessionId, callId, label, announced, bound }.
 const subagentRuns = new Map();
+// Child Session ids by "<creator id> <name>", from dsh's v3 subagent/catalog.
+const subagentNames = new Map();
+// subagent/start facts that reached the bridge before their receipt.
+const startedChildren = new Map();
 const startedRuns = new Set();
 const pendingWrites = new Map();
 const skillShadows = new Map();
@@ -469,24 +475,79 @@ function ptcMirror(ctx) {
   });
 }
 
+// dsh 0.2.2 answers a delegation with "started subagent <name>", a
+// model-facing name such as agent-1. The child's Session id is in the v3
+// subagent/catalog event written just before that receipt, and in the
+// subagent/start fact that fires at activation; whichever is on hand when
+// the receipt is mirrored names the child from its first announcement.
+// Earlier releases name a child by its Session id, so a name nothing
+// catalogues is used as it is.
+function rememberSubagentName(sessionId, data) {
+  if (!data || typeof data.childId !== "string" || typeof data.name !== "string") return;
+  const name = sessionId + " " + data.name;
+  subagentNames.set(name, data.childId);
+  // A receipt mirrored first filed its delegation under the name: move it, so
+  // the lifecycle hooks find it by the Session id they report.
+  const run = subagentRuns.get(name);
+  if (run && !run.bound) {
+    subagentRuns.delete(name);
+    run.bound = true;
+    subagentRuns.set(data.childId, run);
+  }
+}
+
+// The subagent/start of a creator whose receipt is not mirrored yet.
+function claimStartedChild(sessionId) {
+  for (const [childId, fact] of startedChildren) {
+    if (fact.parentSessionId !== sessionId) continue;
+    startedChildren.delete(childId);
+    return childId;
+  }
+  return undefined;
+}
+
 function recordSubagent(sessionId, callId, call, content) {
   if (!call || (call.name !== "subagent" && call.name !== "subagent_fork")) return;
   const output = textOf(content);
   const match = /started subagent ([A-Za-z0-9_-]+)/.exec(output);
   if (!match) return;
   const args = call.arguments && typeof call.arguments === "object" ? call.arguments : {};
-  subagentRuns.set(match[1], {
+  const label = typeof args.description === "string" ? args.description : undefined;
+  let childId = subagentNames.get(sessionId + " " + match[1]);
+  if (childId !== undefined) startedChildren.delete(childId);
+  else childId = claimStartedChild(sessionId);
+  subagentRuns.set(childId ?? sessionId + " " + match[1], {
     sessionId,
     callId,
-    label: typeof args.description === "string" ? args.description : undefined,
+    label,
+    announced: childId ?? match[1],
+    bound: childId !== undefined,
   });
   emitSubagentStart(
     sessionId,
     callId,
-    match[1],
+    childId ?? match[1],
     typeof args.type === "string" ? args.type : "subagent",
-    typeof args.description === "string" ? args.description : undefined,
+    label,
   );
+}
+
+// The delegation a lifecycle hook reports: by the child Session id it
+// carries, or else the one still filed under its name, which that id then
+// settles.
+function subagentRun(info) {
+  if (!info || typeof info.id !== "string") return undefined;
+  const known = subagentRuns.get(info.id);
+  if (known) return known;
+  if (typeof info.parentSessionId !== "string") return undefined;
+  for (const [key, run] of subagentRuns) {
+    if (run.bound || !key.startsWith(info.parentSessionId + " ")) continue;
+    subagentRuns.delete(key);
+    run.bound = true;
+    subagentRuns.set(info.id, run);
+    return run;
+  }
+  return undefined;
 }
 
 // Mirror the events Paseo has no ACP projection for: retries, compaction,
@@ -521,6 +582,10 @@ function eventMirror(ctx) {
       if (event.type === "tool/result") {
         const message = data.message || {};
         recordSubagent(sessionId, message.toolCallId, toolCalls.get(message.toolCallId), message.content);
+        return;
+      }
+      if (event.type === "subagent/catalog") {
+        rememberSubagentName(sessionId, data);
         return;
       }
       if (event.type === "tool/ptc-dispatch") {
@@ -620,13 +685,19 @@ function eventMirror(ctx) {
   });
 
   ctx.on("subagent/start", (info) => {
-    const run = subagentRuns.get(info.id);
-    if (!run) return;
+    const run = subagentRun(info);
+    if (!run) {
+      // Its receipt is not mirrored yet; recordSubagent claims this fact.
+      if (info && typeof info.id === "string" && startedChildren.size < 200) {
+        startedChildren.set(info.id, { parentSessionId: info.parentSessionId });
+      }
+      return;
+    }
     emitSubagentStart(run.sessionId, run.callId, info.id, info.provider, run.label);
   });
 
   ctx.on("subagent/end", (info) => {
-    const run = subagentRuns.get(info.id);
+    const run = subagentRun(info);
     if (!run) return;
     appendEvent("subagent-end", run.sessionId, {
       callId: run.callId,
@@ -637,7 +708,9 @@ function eventMirror(ctx) {
       output: textOf(info.lastAssistantMessage),
     });
     subagentRuns.delete(info.id);
+    startedRuns.delete(run.announced);
     startedRuns.delete(info.id);
+    startedChildren.delete(info.id);
   });
 }
 

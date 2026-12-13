@@ -70,20 +70,43 @@ function toolDetail(name: string, args: Record<string, unknown> | undefined, out
   return result ? dshToolDetailWithOutput(base, result.slice(0, 8_000)) : base;
 }
 
+/**
+ * Resolve the Session id behind a delegation receipt. dsh 0.2.2 answers
+ * `subagent` with "started subagent <name>", a model-facing name such as
+ * `agent-1`; the child's Session id is in the `subagent/catalog` event dsh
+ * writes just before. A name is unique among one creator's children, so each
+ * catalog entry serves the next receipt that carries its name. Earlier
+ * releases name a child by its Session id, which the receipt then carries.
+ */
+export function dshChildSessionResolver(
+  ordered: readonly DshSessionEvent[],
+): (receipt: string) => string {
+  const catalog = new Map<string, string[]>();
+  for (const event of ordered) {
+    if (event.type !== "subagent/catalog") continue;
+    const childId = event.data?.childId;
+    const name = event.data?.name;
+    if (typeof childId !== "string" || typeof name !== "string") continue;
+    catalog.set(name, [...(catalog.get(name) ?? []), childId]);
+  }
+  return (receipt) => catalog.get(receipt)?.shift() ?? receipt;
+}
+
 function settledToolItem(
   id: string,
   name: string,
   args: Record<string, unknown> | undefined,
   output: unknown,
   failed: boolean,
+  childSessionId: (receipt: string) => string,
 ): ProviderTimelineItem {
   let detail = toolDetail(name, args, output);
   const resultText = typeof output === "string" ? output : textContent(output);
   if ((name === "subagent" || name === "subagent_fork") && detail.type === "sub_agent") {
-    // dsh answers a delegation with "started subagent <childId>"; link the
+    // dsh answers a delegation with "started subagent <name>"; link the
     // child session so the restored card can show its identity.
     const match = /started subagent ([A-Za-z0-9_-]+)/.exec(resultText);
-    if (match) detail = { ...detail, childSessionId: match[1] };
+    if (match) detail = { ...detail, childSessionId: childSessionId(match[1]!) };
   }
   return failed
     ? { type: "tool_call", id, callId: id, name, status: "failed", error: resultText || `${name} failed`, detail }
@@ -148,6 +171,7 @@ export function dshHistoryTimelineItems(
   // Calls are removed from `calls` when their result settles, but later job
   // events still need the originating command.
   const knownCalls = new Map<string, { name: string; arguments?: Record<string, unknown> }>();
+  const childSessionId = dshChildSessionResolver(ordered);
   const teamBoard: DshTeamBoard = new Map();
   for (const event of ordered) {
     const data = event.data ?? {};
@@ -231,7 +255,7 @@ export function dshHistoryTimelineItems(
       if (ptcRoots.has(callId)) continue;
       const name = call?.name ?? (typeof message?.name === "string" ? message.name : "tool");
       const args = call?.arguments ?? parseArguments(message?.arguments);
-      items.push(settledToolItem(callId, name, args, message?.content, message?.isError === true));
+      items.push(settledToolItem(callId, name, args, message?.content, message?.isError === true, childSessionId));
       if (message?.isError !== true) {
         items.push(...dshImageItems(callId, name, replayedSourceFile(data, args), imagesInDshContent(message?.content)));
       }

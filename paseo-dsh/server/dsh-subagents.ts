@@ -9,7 +9,7 @@ import type {
   ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
 import { dshSubagentTurnState, DSH_EVENT_METHOD } from "./dsh-events.ts";
-import { dshHistoryTimelineItems, shadowedSeqs } from "./history-replay.ts";
+import { dshChildSessionResolver, dshHistoryTimelineItems, shadowedSeqs } from "./history-replay.ts";
 import {
   dshHomePath,
   dshSessionLogPath,
@@ -109,14 +109,16 @@ const STARTED_SUBAGENT = /started subagent ([A-Za-z0-9_-]+)/;
 
 /**
  * Delegations a dsh session log records: every `subagent` / `subagent_fork`
- * call it answered with "started subagent <childId>", in log order. Standard
- * presets log them as `tool/call` + `tool/result`, PTC presets as program
- * dispatches. A rewound delegation is skipped, so a parent does not advertise
- * a child whose tool card its timeline no longer shows.
+ * call it answered with "started subagent <name>", in log order, each under
+ * its child's Session id (see dshChildSessionResolver). Standard presets log
+ * them as `tool/call` + `tool/result`, PTC presets as program dispatches. A
+ * rewound delegation is skipped, so a parent does not advertise a child whose
+ * tool card its timeline no longer shows.
  */
 export function dshSubagentRuns(events: readonly DshSessionEvent[]): DshSubagentRun[] {
   const ordered = uniqueDshSessionEvents(events);
   const shadowed = shadowedSeqs(ordered);
+  const childSessionId = dshChildSessionResolver(ordered);
   const isVisible = (event: DshSessionEvent): boolean =>
     shadowed === undefined || typeof event.seq !== "number" || !shadowed.has(event.seq);
 
@@ -136,7 +138,7 @@ export function dshSubagentRuns(events: readonly DshSessionEvent[]): DshSubagent
     if (call.name !== "subagent" && call.name !== "subagent_fork") return;
     const match = STARTED_SUBAGENT.exec(contentText(content));
     if (!match || !isVisible(event)) return;
-    runs.push({ childId: match[1]!, callId, ...(call.label ? { label: call.label } : {}) });
+    runs.push({ childId: childSessionId(match[1]!), callId, ...(call.label ? { label: call.label } : {}) });
   };
 
   for (const event of ordered) {
@@ -212,7 +214,15 @@ function logStamp(path: string): string | undefined {
 }
 
 interface ChildSession {
+  /** The id Paseo was told the child session has. */
   readonly childId: string;
+  /** The parent's delegating tool call: one call is one delegation. */
+  readonly callId: string;
+  /**
+   * Session id whose log is read, when the bridge reported one for the
+   * delegation after announcing the child under another id (its name).
+   */
+  logId?: string;
   closed: boolean;
   /** The last announced turn state is `started`. */
   running: boolean;
@@ -319,8 +329,13 @@ class SubagentTracker {
     const childId = text(data?.childId);
     const callId = text(data?.callId);
     if (!root || !root.announced || !childId || !callId) return;
+    // One call is one delegation: a Session id the bridge reports after it
+    // announced the child by name belongs to the child already open, whose
+    // log is then read by that id.
     const child = root.children.get(childId)
+      ?? [...root.children.values()].find((candidate) => candidate.callId === callId)
       ?? this.openChild(root, { childId, callId, label: text(data?.label) });
+    if (child.childId !== childId) child.logId ??= childId;
     if (kind === "subagent-start") {
       child.startedHere = true;
       this.activate(child);
@@ -352,6 +367,7 @@ class SubagentTracker {
   private openChild(root: RootSession, run: DshSubagentRun): ChildSession {
     const child: ChildSession = {
       childId: run.childId,
+      callId: run.callId,
       closed: false,
       running: true,
       settledThrough: -1,
@@ -452,7 +468,8 @@ class SubagentTracker {
     if (child.closed) return undefined;
     this.expire(child);
     const home = this.options.home();
-    child.logPath ??= dshSessionLogPath(child.childId, { home });
+    const logId = child.logId ?? child.childId;
+    child.logPath ??= dshSessionLogPath(logId, { home });
     if (!child.logPath) return undefined;
     const stamp = logStamp(child.logPath);
     if (stamp === undefined) {
@@ -461,7 +478,7 @@ class SubagentTracker {
       return undefined;
     }
     if (stamp === child.stamp) return undefined;
-    const events = await readDshSessionEventsTail(child.childId, { home });
+    const events = await readDshSessionEventsTail(logId, { home });
     if (child.closed) return undefined;
     // Stamped after the read, so growth during it is picked up next poll.
     child.stamp = logStamp(child.logPath) ?? stamp;

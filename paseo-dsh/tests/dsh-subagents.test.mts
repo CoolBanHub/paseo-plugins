@@ -85,6 +85,12 @@ const delegation = (seq: number, callId: string, description: string): DshSessio
   toolCall(seq, callId, "subagent", { description, prompt: `Do the ${description}` });
 const started = (seq: number, callId: string, childId: string): DshSessionEvent =>
   toolResult(seq, callId, `started subagent ${childId}`);
+/** dsh 0.2.2 catalogs a child under its Session id and its model-facing name. */
+const catalog = (seq: number, childId: string, name: string, label: string): DshSessionEvent => ({
+  type: "subagent/catalog",
+  seq,
+  data: { version: 3, childId, childCreatedAt: seq, mode: "continuable", label, name },
+});
 const turnStart = (seq: number, turn: number): DshSessionEvent => ({ type: "turn/start", seq, data: { turn } });
 const turnEnd = (seq: number, turn: number, kind: string): DshSessionEvent => ({
   type: "turn/end",
@@ -220,6 +226,25 @@ test("delegations are read from standard and PTC tool calls, honoring rewinds", 
 
   // A read that delivers a frame twice yields one delegation.
   assert.equal(dshSubagentRuns([...standard, ...standard]).length, 2);
+
+  // dsh 0.2.2 answers with the child's model-facing name; the v3 catalog it
+  // writes just before carries the Session id.
+  const named: DshSessionEvent[] = [
+    delegation(1, "call-1", "Run frontend product review"),
+    catalog(2, "522bb694-0016-4b14-8d00-20a00821b98e", "agent-1", "Run frontend product review"),
+    started(3, "call-1", "agent-1"),
+    delegation(4, "call-2", "Check the addon"),
+    catalog(5, "9a0c3d3e-6a1b-4c2d-8e3f-0123456789ab", "addon-review", "Check the addon"),
+    started(6, "call-2", "addon-review"),
+  ];
+  assert.deepEqual(dshSubagentRuns(named), [
+    { childId: "522bb694-0016-4b14-8d00-20a00821b98e", callId: "call-1", label: "Run frontend product review" },
+    { childId: "9a0c3d3e-6a1b-4c2d-8e3f-0123456789ab", callId: "call-2", label: "Check the addon" },
+  ]);
+  // A read that starts after the catalog leaves the receipt its name alone.
+  assert.deepEqual(dshSubagentRuns([named[0]!, named[2]!]), [
+    { childId: "agent-1", callId: "call-1", label: "Run frontend product review" },
+  ]);
 });
 
 test("a child's log state and stop reasons map to Paseo turn states", () => {
@@ -447,4 +472,70 @@ test("the transformer forwards only subagent lifecycle events", async (t) => {
   // Without a child or a call there is nothing to nest.
   assert.equal(bridge("root-1", "subagent-start", { provider: "spawn" }), null);
   assert.deepEqual(events.map((event) => event.type), ["session.opened", "session.ready"]);
+});
+
+test("a reopened parent adopts a named child under the Session id its catalog records", async (t) => {
+  const home = temporaryHome(t);
+  writeSessionLog(home, "parent-1", [
+    userMessage(1, "u1", "Settle the order"),
+    delegation(2, "call-1", "Run frontend product review"),
+    catalog(3, "child-1", "agent-1", "Run frontend product review"),
+    started(4, "call-1", "agent-1"),
+  ]);
+  writeSessionLog(home, "child-1", [...runningChildEvents(), turnEnd(4, 1, "completed")]);
+  const fake = fakeProvider();
+  const provider = withDshSubagents(withDshHistoryReplay(fake.base), { ...TIMINGS, home: () => home });
+  const connection = await provider.connect({ versions: [1], capabilities: HOST_CAPABILITIES });
+  t.after(() => connection.close());
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => events.push(event));
+
+  await openRoot(connection, "root-1", { dshId: "parent-1", history: "replay" });
+  await waitFor(() => turnStates(events, "child-1").length > 0);
+
+  const opened = typed(events, "session.opened").filter((event) => event.parentSessionId !== undefined);
+  assert.deepEqual(opened.map((event) => [event.sessionId, event.toolCallId, event.title]), [
+    ["child-1", "call-1", "Run frontend product review"],
+  ]);
+  // The child's own log, not one filed under its name, settles it.
+  assert.deepEqual(turnStates(events, "child-1"), ["completed"]);
+  assert.ok(childRows(events, "child-1").some((item) => item.type === "tool_call"));
+  assert.equal(typed(events, "session.opened").some((event) => event.sessionId === "agent-1"), false);
+  // The parent's replayed card links the child by the same id, once settled.
+  const card = typed(events, "timeline.item").find((event) =>
+    event.sessionId === "root-1" && event.item.type === "tool_call" && event.item.name === "subagent"
+    && event.item.status !== "running");
+  assert.equal(
+    card?.item.type === "tool_call" && card.item.detail.type === "sub_agent" ? card.item.detail.childSessionId : null,
+    "child-1",
+  );
+});
+
+test("a child announced by its name settles when the bridge reports its Session id", async (t) => {
+  const home = temporaryHome(t);
+  writeSessionLog(home, "parent-1", []);
+  writeSessionLog(home, "child-1", runningChildEvents());
+  const fake = fakeProvider();
+  const provider = withDshSubagents(fake.base, { ...TIMINGS, endGraceMs: 60, home: () => home });
+  const connection = await provider.connect({ versions: [1], capabilities: HOST_CAPABILITIES });
+  t.after(() => connection.close());
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => events.push(event));
+  await openRoot(connection, "root-1", { dshId: "parent-1" });
+
+  // The bridge knew only the model-facing name when the delegation started.
+  bridge("root-1", "subagent-start", { callId: "call-1", childId: "agent-1", provider: "spawn", label: "Review memory" });
+  await waitFor(() => typed(events, "session.opened").some((event) => event.sessionId === "agent-1"));
+  assert.deepEqual(childRows(events, "agent-1"), []);
+
+  // The Session id it reports with the lifecycle events that follow is the
+  // same delegation: its log is read from then on, and it is never a second child.
+  bridge("root-1", "subagent-start", { callId: "call-1", childId: "child-1", provider: "spawn", label: "Review memory" });
+  await waitFor(() => childRows(events, "agent-1").length > 0);
+  bridge("root-1", "subagent-end", { callId: "call-1", childId: "child-1", provider: "spawn", label: "Review memory", stopReason: "completed" });
+  await waitFor(() => turnStates(events, "agent-1").length > 0);
+
+  assert.deepEqual(turnStates(events, "agent-1"), ["completed"]);
+  assert.deepEqual(typed(events, "session.opened").map((event) => event.sessionId), ["root-1", "agent-1"]);
+  assert.ok(childRows(events, "agent-1").some((item) => item.type === "user_message"));
 });

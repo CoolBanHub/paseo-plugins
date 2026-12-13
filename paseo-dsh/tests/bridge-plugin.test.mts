@@ -1093,3 +1093,136 @@ test("the bridge shadows switched-off skills, takes a session's Skill tool away,
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.equal(skillsChanges().length, announced, "a change that could not be applied is announced nowhere");
 });
+
+// dsh 0.2.2 answers `subagent` with "started subagent <name>", a model-facing
+// name such as agent-1. The child's Session id is in the v3 `subagent/catalog`
+// event written just before that receipt, and in the `subagent/start` fact;
+// the sidecar names the child by that id in both lifecycle events, which is
+// the id the connector nests it under and finds its log by.
+async function subagentBridge(sessionId: string) {
+  const bridgePath = await generatedBridgePath();
+  const bridge = await import(`${pathToFileURL(bridgePath).href}?v=${Date.now()}`) as {
+    apply(ctx: unknown): void;
+  };
+  const fake = fakeContext();
+  bridge.apply(fake.ctx);
+  const session = { header: { id: sessionId } };
+  return {
+    call(callId: string, description: string) {
+      fake.emit("session/event", session, {
+        type: "tool/call",
+        seq: 1,
+        data: { callId, name: "subagent", arguments: JSON.stringify({ description, prompt: `Do the ${description}` }) },
+      });
+    },
+    catalog(childId: string, name: string, label: string) {
+      fake.emit("session/event", session, {
+        type: "subagent/catalog",
+        seq: 2,
+        data: { version: 3, childId, childCreatedAt: 1797165900181, mode: "continuable", label, name },
+      });
+    },
+    receipt(callId: string, name: string) {
+      fake.emit("session/event", session, {
+        type: "tool/result",
+        seq: 3,
+        data: { message: { toolCallId: callId, isError: false, content: [{ type: "text", text: `started subagent ${name}` }] } },
+      });
+    },
+    start(childId: string) {
+      fake.emit("subagent/start", { id: childId, provider: "spawn", parentSessionId: sessionId });
+    },
+    end(childId: string) {
+      fake.emit("subagent/end", {
+        id: childId,
+        provider: "spawn",
+        parentSessionId: sessionId,
+        stopReason: "completed",
+        lastAssistantMessage: [{ type: "text", text: "OK" }],
+      });
+    },
+    /** This session's lifecycle events, as `[kind, childId]` pairs. */
+    lifecycles: () => readEvents()
+      .filter((event) => event.sessionId === sessionId && String(event.kind).startsWith("subagent-"))
+      .map((event) => [event.kind, (event.data as { childId?: string }).childId]),
+  };
+}
+
+test("a named subagent is announced and ended under its Session id", async () => {
+  const dsh = await subagentBridge("session-named-subagent");
+  // Activation, the catalog, then the receipt that carries only the name.
+  dsh.call("call-1", "write pong");
+  dsh.start("child-session-1");
+  dsh.catalog("child-session-1", "agent-1", "write pong");
+  dsh.receipt("call-1", "agent-1");
+  assert.deepEqual(dsh.lifecycles(), [["subagent-start", "child-session-1"]]);
+  const announced = readEvents().find((event) => event.sessionId === "session-named-subagent" && event.kind === "subagent-start");
+  assert.deepEqual(announced?.data, { callId: "call-1", childId: "child-session-1", provider: "subagent", label: "write pong" });
+
+  // The end hook reports the same Session id, which finds the delegation:
+  // the end that never went out is what left a finished child "running".
+  dsh.end("child-session-1");
+  assert.deepEqual(dsh.lifecycles(), [
+    ["subagent-start", "child-session-1"],
+    ["subagent-end", "child-session-1"],
+  ]);
+  const ended = readEvents().find((event) => event.sessionId === "session-named-subagent" && event.kind === "subagent-end");
+  assert.deepEqual(ended?.data, {
+    callId: "call-1",
+    childId: "child-session-1",
+    provider: "spawn",
+    label: "write pong",
+    stopReason: "completed",
+    output: "OK",
+  });
+});
+
+test("a delegation mirrored before its catalog is still ended under its Session id", async () => {
+  const dsh = await subagentBridge("session-reordered-subagent");
+  dsh.call("call-1", "write pong");
+  dsh.receipt("call-1", "agent-1");
+  // Nothing had named the child yet, so it went out by its name alone.
+  assert.deepEqual(dsh.lifecycles(), [["subagent-start", "agent-1"]]);
+
+  // The catalog catches up and the hooks carry the Session id: the same
+  // delegation is announced again under it and ended, never left dangling.
+  dsh.catalog("child-session-2", "agent-1", "write pong");
+  dsh.start("child-session-2");
+  dsh.end("child-session-2");
+  assert.deepEqual(dsh.lifecycles(), [
+    ["subagent-start", "agent-1"],
+    ["subagent-start", "child-session-2"],
+    ["subagent-end", "child-session-2"],
+  ]);
+});
+
+test("a start fact a catalogued delegation left behind is never claimed by a later one", async () => {
+  const dsh = await subagentBridge("session-spent-fact");
+  // The catalog names the first child, so the start fact it left is not
+  // needed: it is spent all the same.
+  dsh.call("call-1", "write pong");
+  dsh.start("child-session-a");
+  dsh.catalog("child-session-a", "agent-1", "write pong");
+  dsh.receipt("call-1", "agent-1");
+  // The second arrives the same way, minus its catalog for now, and must
+  // take its own fact rather than the first child's.
+  dsh.call("call-2", "write ping");
+  dsh.start("child-session-b");
+  dsh.receipt("call-2", "agent-2");
+  assert.deepEqual(dsh.lifecycles(), [
+    ["subagent-start", "child-session-a"],
+    ["subagent-start", "child-session-b"],
+  ]);
+});
+
+test("a delegation an earlier dsh names by Session id is announced as before", async () => {
+  const dsh = await subagentBridge("session-unnamed-subagent");
+  dsh.call("call-1", "write pong");
+  dsh.start("child-session-3");
+  dsh.receipt("call-1", "child-session-3");
+  dsh.end("child-session-3");
+  assert.deepEqual(dsh.lifecycles(), [
+    ["subagent-start", "child-session-3"],
+    ["subagent-end", "child-session-3"],
+  ]);
+});
