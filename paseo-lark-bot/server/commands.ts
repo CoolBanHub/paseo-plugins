@@ -80,7 +80,9 @@ const BARE_STOP = /^(?:停止|停下|停|别做了|stop|halt)[\s。.!！~～]*$/
  * `/stop` sent without the slash; null for anything else. The slash is easy
  * to forget on a phone, and the word arrives exactly while the user watches
  * a turn they want gone: queued as a prompt, it would wait behind that very
- * turn until the turn no longer matters.
+ * turn until the turn no longer matters. The caller decides whether that is
+ * the case: with nothing running or queued the same word is an ordinary
+ * message, and it is the agent's.
  */
 export function bareStopCommand(text: string): ParsedCommand | null {
   return BARE_STOP.test(text.trim()) ? { name: "stop", args: "" } : null;
@@ -120,7 +122,7 @@ export function commandHelp(): string {
     "`/model` 列出/切换本话题模型，例如 `/model claude-opus-4`",
     "`/mode` 列出/切换权限模式（dsh 为权限预设）",
     "`/thinking` 列出/切换思考深度",
-    "`/stop` 停止本话题正在处理的轮次并清空排队消息（直接发「停止」也可以；旧宿主只能清空排队）",
+    "`/stop` 停止本话题正在处理的轮次并清空排队消息（有轮次在跑或有消息排队时，直接发「停止」也一样；话题空闲时「停止」是普通消息，会交给智能体；旧宿主只能清空排队）",
     "`/cron list` 查看定时任务；`/cron add 0 6 * * * 总结 GitHub trending` 新建",
     "`/cron remove|on|off|run <id>` 管理定时任务",
     "`/bots` 查看群内机器人及其 open_id（用富文本 @ 转交任务）",

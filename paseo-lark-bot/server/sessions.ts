@@ -611,6 +611,17 @@ interface TopicState {
   lastSeenMessageId: string | null;
   /** run()'s lastMessage for the most recent idle turn, a reply fallback. */
   lastRunText: string | null;
+  /**
+   * Last assistant text the live stream carried during the active turn, and
+   * how that turn ended if the stream said so before its turn_ended — with
+   * the failure's error, which is what tells a rate limit from a broken
+   * setup. The timeline also holds every earlier turn's replies, so a
+   * fallback that reads it blind can resend a finished turn's answer for one
+   * that was cut off before it wrote any; what the stream showed this turn
+   * is what tells the two apart.
+   */
+  streamedReply: string | null;
+  streamedEnd: { kind: "canceled" | "failed"; error: string | null } | null;
   /** Monotonic token of the turn currently owning the topic. */
   activeTurn: number | null;
   turnCounter: number;
@@ -795,6 +806,13 @@ const RUNNING_STATUS = /run|init|busy|work|start|stream|permission|wait/i;
 const FINISHED_STATUS = /idle|complete|done|finish|success|closed/i;
 /** Agent statuses that mean the turn failed or was cancelled/stopped. */
 const FAILED_STATUS = /error|fail|cancel|abort|stop/i;
+/**
+ * Reason given for a turn that ended without writing any reply. The
+ * timeline's last reply belongs to an earlier turn, so there is nothing of
+ * this turn's to forward; the user is told what happened and how to continue.
+ */
+const INTERRUPTED_TURN_REASON =
+  "这一轮在写出结果前中断了（Paseo 或插件重载、在 Paseo 里点了停止、会话被关闭都可能），所以没有拿到答复。需要的话请重新发送这条消息。";
 /** Hard cap for queued messages per topic; prevents unbounded group spam. */
 const MAX_QUEUE_PER_TOPIC = 20;
 /** Reply to a message that has to wait behind the topic's running turn. */
@@ -1114,6 +1132,8 @@ export function createSessionRegistry(options: {
       lastActivityAt: 0,
       lastSeenMessageId: null,
       lastRunText: null,
+      streamedReply: null,
+      streamedEnd: null,
       activeTurn: null,
       turnCounter: 0,
       turnFallback: null,
@@ -1725,6 +1745,11 @@ export function createSessionRegistry(options: {
     const turn = ++state.turnCounter;
     setBusy(state, true);
     state.activeTurn = turn;
+    // From here the stream shows this turn and only this turn: what a late
+    // event of the last one left, or a manual Paseo turn wrote while the
+    // topic was idle, is cleared before any of this turn's can arrive.
+    state.streamedReply = null;
+    state.streamedEnd = null;
     // Remember the item so a stuck watchdog or a failed turn_ended can requeue
     // or retry it instead of dropping the user's request.
     state.activeItem = item;
@@ -1936,11 +1961,18 @@ export function createSessionRegistry(options: {
     const timer = setTimeout(() => {
       state.turnFallback = null;
       if (state.activeTurn !== turn || !state.busy || !state.agentId) return;
-      options.callbacks.log?.(`topic ${topicKey} turn_ended missing; using run() result`);
+      options.callbacks.log?.(`topic ${topicKey} turn_ended missing; settling from run() and the stream`);
+      // The stream said how the turn ended, or run() or the stream carried a
+      // reply, or neither did: a turn with no reply of its own did not
+      // complete, and the timeline could only offer an earlier turn's.
+      const reply = state.lastRunText ?? state.streamedReply;
+      const end = state.streamedEnd;
       void handleTurnEnded(state.agentId, {
-        outcome: "completed",
-        lastText: state.lastRunText,
-        lastError: null,
+        outcome: end?.kind ?? (reply ? "completed" : "canceled"),
+        lastText: reply,
+        lastError: end?.kind === "failed" ? end.error : null,
+      }, {
+        noReplyThisTurn: reply === null,
       });
     }, turnFallbackMs);
     timer.unref?.();
@@ -1968,9 +2000,23 @@ export function createSessionRegistry(options: {
       const subscription = timeline.subscribe((event) => {
         const stream = streamEventOf(event);
         if (!stream) return;
+        // Only what arrives while a turn of this plugin's is running is its
+        // evidence: a manual Paseo turn, or the tail of the last one, is
+        // neither this turn's reply nor its end.
+        const owned = state.busy;
         if (stream.type === "turn_completed" || stream.type === "usage_updated") {
           const usage = usageOf(stream);
           if (usage) state.turnUsage = usage;
+          return;
+        }
+        if (stream.type === "turn_canceled" || stream.type === "turn_failed") {
+          if (owned) {
+            const failed = stream.type === "turn_failed";
+            state.streamedEnd = {
+              kind: failed ? "failed" : "canceled",
+              error: failed && typeof stream.error === "string" ? stream.error.trim() || null : null,
+            };
+          }
           return;
         }
         if (stream.type !== "timeline") return;
@@ -1978,6 +2024,9 @@ export function createSessionRegistry(options: {
           stream.item && typeof stream.item === "object"
             ? (stream.item as Record<string, unknown>)
             : null;
+        if (owned && item?.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
+          state.streamedReply = item.text.trim();
+        }
         const activity = activityOf(item);
         if (activity) options.callbacks.onAgentActivity?.(handle.id, topicKey, activity);
       });
@@ -2224,7 +2273,11 @@ export function createSessionRegistry(options: {
    * turn_ended is the authoritative reply signal: it also covers turns that
    * finished after a permission was resolved or after run() timed out.
    */
-  async function handleTurnEnded(agentId: string, outcome: TurnOutcome): Promise<void> {
+  async function handleTurnEnded(
+    agentId: string,
+    outcome: TurnOutcome,
+    fallback?: { noReplyThisTurn: boolean },
+  ): Promise<void> {
     if (disposed) return;
     const topicKey = agentToTopic.get(agentId);
     if (!topicKey) {
@@ -2288,20 +2341,30 @@ export function createSessionRegistry(options: {
       return;
     }
 
+    // A turn that ended without a reply is not an answer but it is not a
+    // failure either: nothing to retry, and the session is worth keeping.
+    // It goes out as canceled, with what happened as the reason.
+    if (outcome.outcome === "canceled" && fallback?.noReplyThisTurn) {
+      outcome = { ...outcome, lastText: null, lastError: INTERRUPTED_TURN_REASON };
+      options.callbacks.log?.(`topic ${topicKey} turn ended without a reply; not resending an earlier one`);
+    }
+
     const target = state.pendingTargets.shift() ?? state.lastSeenMessageId;
 
     // turn_ended timelines occasionally miss the final assistant text
     // (provider-specific projections, permission-continued turns). Try the
     // run() result, then refetch the timeline before giving up.
     if (!outcome.lastText && outcome.outcome === "completed") {
-      if (state.lastRunText) {
-        outcome = { ...outcome, lastText: state.lastRunText };
+      if (state.lastRunText || state.streamedReply) {
+        outcome = { ...outcome, lastText: state.lastRunText ?? state.streamedReply };
       } else {
         const fetched = await fetchLastReply(agentId).catch(() => null);
         if (fetched) outcome = { ...outcome, lastText: fetched };
       }
     }
     state.lastRunText = null;
+    state.streamedReply = null;
+    state.streamedEnd = null;
     state.turnRetries = 0;
     state.recoveries = 0;
     state.stuckRequeues = 0;
@@ -2492,6 +2555,16 @@ export function createSessionRegistry(options: {
     const state = stateFor(topicKey, chatId);
     state.overrides = sanitizeOverrides({ ...state.overrides, ...patch });
     scheduleTopicStoreSave();
+  }
+
+  /**
+   * True while a topic has a turn running or messages waiting: the one time
+   * a prompt would queue behind the work it is about. Read-only; an unknown
+   * topic has nothing pending and stays unknown.
+   */
+  function isPending(topicKey: string): boolean {
+    const state = topics.get(topicKey);
+    return Boolean(state && (state.busy || state.queue.length > 0));
   }
 
   function sessionInfo(topicKey: string, chatId: string): {
@@ -2739,6 +2812,7 @@ export function createSessionRegistry(options: {
     targetForAgent,
     needsRebuild,
     latestTopicKey,
+    isPending,
     overridesFor,
     workspaceForTopic,
     setOverrides,

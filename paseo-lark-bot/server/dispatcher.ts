@@ -195,6 +195,8 @@ export interface DispatcherOptions {
   resolveProvider?: (provider: string, model: string) => Promise<string>;
   /** Fallback reply lookup when turn_ended carries no assistant text. */
   fetchLastReply?: (agentId: string) => Promise<string | null>;
+  /** How long run() idle waits for turn_ended before the registry falls back; tests shorten it. */
+  turnFallbackMs?: number;
   /**
    * Fallback attachment lookup: newer daemons blank `turn_ended.timeline`, so
    * the dispatcher refetches after the reply to find `present` calls.
@@ -800,6 +802,7 @@ export function createDispatcher(options: DispatcherOptions) {
     resolveProvider: options.resolveProvider,
     fetchLastReply: options.fetchLastReply,
     topicStorePath: options.topicStorePath,
+    ...(options.turnFallbackMs !== undefined ? { turnFallbackMs: options.turnFallbackMs } : {}),
     getStuckBusyMs: () => valuesCache.stuckTurnMinutes * 60_000,
     getWorkspacePerBinding: () => valuesCache.workspacePerBinding,
     getAttachmentHelperPath: () =>
@@ -2361,31 +2364,32 @@ export function createDispatcher(options: DispatcherOptions) {
       // they never enter history, the queue or the rate budget.
       if (allowed && triggered && !blocked) {
         const prompt = extractPrompt(event);
-        // A bare "停止" is the command too. It arrives while the user watches
-        // a turn they want gone; as a prompt it would queue behind that turn.
-        const command = parseCommand(prompt) ?? bareStopCommand(prompt);
+        // A command sent as a fresh group message has no thread of its own;
+        // target the most recently active topic so /status, /stop and /model
+        // act on the conversation the user is looking at.
+        const freshGroupMessage =
+          event.chat_type === "group" && !event.root_id && !event.thread_id && !event.reply_to;
+        const targetTopicKey = freshGroupMessage
+          ? sessions.latestTopicKey(event.chat_id) ?? topicKeyFor(event)
+          : topicKeyFor(event);
+        // A bare "停止" is the command too, but only while this topic has a
+        // turn running or messages queued: that is when, as a prompt, it
+        // would wait behind the very turn the user wants gone. With nothing
+        // pending the word is an ordinary message — a follow-up the user is
+        // adding — and it is the agent's.
+        const command = parseCommand(prompt)
+          ?? (sessions.isPending(targetTopicKey) ? bareStopCommand(prompt) : null);
         if (command) {
-          // A command sent as a fresh group message has no thread of its own;
-          // target the most recently active topic so /status, /stop and /model
-          // act on the conversation the user is looking at.
-          const freshGroupMessage =
-            event.chat_type === "group" && !event.root_id && !event.thread_id && !event.reply_to;
-          const commandTopicKey = freshGroupMessage
-            ? sessions.latestTopicKey(event.chat_id) ?? topicKeyFor(event)
-            : topicKeyFor(event);
-          await handleCommand(cliPath, values, binding, event, commandTopicKey, command);
+          await handleCommand(cliPath, values, binding, event, targetTopicKey, command);
           return;
         }
         // The plugin knows this topic's agent id; a model needs a whole turn
         // to say it, and that turn queues behind whatever is already running.
+        // Idle or not makes no difference here: the answer is a fact, and the
+        // first turn of a session cannot even carry the id yet.
         if (!guestInfo && asksAgentId(prompt)) {
           // Asked in the main stream, it is about the topic the user just left.
-          const freshGroupMessage =
-            event.chat_type === "group" && !event.root_id && !event.thread_id && !event.reply_to;
-          const askedTopic = freshGroupMessage
-            ? sessions.latestTopicKey(event.chat_id) ?? topicKeyFor(event)
-            : topicKeyFor(event);
-          await send(cliPath, event.message_id, agentIdAnswer(askedTopic, event.chat_id), values, "markdown");
+          await send(cliPath, event.message_id, agentIdAnswer(targetTopicKey, event.chat_id), values, "markdown");
           return;
         }
       }

@@ -221,7 +221,13 @@ export function formatTurnOutcome(
     const plain = plainError(raw);
     return plain ? "处理失败：" + clipText(plain) + suffix : "处理失败" + suffix;
   }
-  if (outcome === "canceled") return "本轮处理已取消。";
+  if (outcome === "canceled") {
+    // Why, when the caller knows: a turn that ended before it replied is
+    // canceled too, and "已取消" alone would leave the user wondering
+    // whether their message was read at all.
+    const reason = lastError?.trim();
+    return reason ? `本轮处理已取消：${reason}` : "本轮处理已取消。";
+  }
   return "";
 }
 

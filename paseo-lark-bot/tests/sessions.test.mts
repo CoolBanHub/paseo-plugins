@@ -836,6 +836,200 @@ describe("reply fallbacks", () => {
   });
 });
 
+// The 16:23 incident: a dsh plugin reload cut a turn off before it wrote a
+// reply. run() came back idle with nothing, no turn_ended followed, and the
+// fallback read the timeline — which still ended with the previous turn's
+// answer — and sent that again as this turn's.
+describe("a turn cut off before it replies", () => {
+  const FALLBACK_MS = 20;
+  /** A first turn that answered, then a second whose run() is left open. */
+  async function answeredThenSecondTurn(options: { turnFallbackMs?: number; fetchLastReply?: (agentId: string) => Promise<string | null> } = {}) {
+    const h = makeHarness({ turnFallbackMs: options.turnFallbackMs ?? FALLBACK_MS, fetchLastReply: options.fetchLastReply });
+    // The first turn is driven by agents.create(prompt), so there is no
+    // run() to resolve: it ends when its turn_ended arrives.
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    h.registry.handleTurnEnded("agent-1", completed("上一轮的回答"));
+    await flush();
+    assert.deepEqual(h.replies.map((reply) => reply.outcome.lastText), ["上一轮的回答"]);
+
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+    await flush();
+    assert.equal(h.runCalls.length, 1, "the second turn is a run() left open");
+    return h;
+  }
+  const waitOutFallback = () => new Promise((resolve) => setTimeout(resolve, FALLBACK_MS * 4));
+
+  it("does not resend the previous turn's answer when neither run() nor the stream saw a reply", async () => {
+    let fetched = 0;
+    const h = await answeredThenSecondTurn({
+      fetchLastReply: async () => {
+        fetched += 1;
+        return "上一轮的回答";
+      },
+    });
+    // The turn is cut off: run() resolves idle with no message of its own,
+    // and the stream carried no assistant text for it.
+    h.finishRun({ status: "idle", error: null, lastMessage: null });
+    await waitOutFallback();
+
+    assert.equal(h.replies.length, 2, "the second turn replies once");
+    const reply = h.replies[1]!;
+    assert.equal(reply.messageId, "om_2");
+    // Not completed — there is no answer to accept, review or track — and
+    // not failed either: nothing to retry, and the session is kept.
+    assert.equal(reply.outcome.outcome, "canceled");
+    assert.equal(reply.outcome.lastText, null, "nothing is passed off as an answer");
+    assert.match(reply.outcome.lastError ?? "", /中断/u, "the reason is what the reply carries");
+    assert.notEqual(reply.outcome.lastText, "上一轮的回答", "the old answer is not passed off as this turn's");
+    assert.equal(fetched, 0, "the timeline is not even read: it can hold nothing of this turn's");
+  });
+
+  it("sends the reply the stream carried when run() came back with nothing", async () => {
+    const h = await answeredThenSecondTurn();
+    // The assistant text reached the live stream, as it does while the turn
+    // runs; run()'s own lastMessage alone is missing.
+    h.emitTimeline({ type: "timeline", item: { type: "assistant_message", text: "本轮在流里的回答" } });
+    h.finishRun({ status: "idle", error: null, lastMessage: null });
+    await waitOutFallback();
+
+    assert.equal(h.replies[1]?.outcome.lastText, "本轮在流里的回答");
+  });
+
+  it("takes the last assistant text of this turn, not an earlier line of it", async () => {
+    const h = await answeredThenSecondTurn();
+    h.emitTimeline({ type: "timeline", item: { type: "assistant_message", text: "先说一句" } });
+    h.emitTimeline({ type: "timeline", item: { type: "tool_call", name: "bash", status: "completed" } });
+    h.emitTimeline({ type: "timeline", item: { type: "assistant_message", text: "  最后的结论  " } });
+    h.finishRun({ status: "idle", error: null, lastMessage: null });
+    await waitOutFallback();
+
+    assert.equal(h.replies[1]?.outcome.lastText, "最后的结论");
+  });
+
+  it("does not count text the stream carried while the topic was idle", async () => {
+    // The previous turn's last line can reach the stream after its turn_ended
+    // is handled, and a manual Paseo turn writes to the same stream while no
+    // turn of this plugin's is running. Neither is the next turn's reply.
+    const h = makeHarness({ turnFallbackMs: FALLBACK_MS });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    h.registry.handleTurnEnded("agent-1", completed("上一轮的回答"));
+    await flush();
+    assert.equal(h.registry.sessionInfo("om_1", "oc_group").busy, false);
+
+    h.emitTimeline({ type: "timeline", item: { type: "assistant_message", text: "空闲时到达的文本" } });
+    h.emitTimeline({ type: "turn_canceled", reason: "a manual Paseo turn stopped" });
+    await flush();
+
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+    await flush();
+    h.finishRun({ status: "idle", error: null, lastMessage: null });
+    await waitOutFallback();
+
+    assert.equal(h.replies[1]?.messageId, "om_2");
+    assert.equal(h.replies[1]?.outcome.outcome, "canceled", "a manual turn's cancel is not this turn's; its own lack of a reply is");
+    assert.equal(h.replies[1]?.outcome.lastText, null);
+    assert.match(h.replies[1]?.outcome.lastError ?? "", /中断/u);
+  });
+
+  it("counts text the stream carried while this turn was running", async () => {
+    // The same event, arriving inside the turn's own window, is its reply.
+    const h = await answeredThenSecondTurn();
+    h.emitTimeline({ type: "timeline", item: { type: "assistant_message", text: "第二轮的文本" } });
+    await flush();
+    h.finishRun({ status: "idle", error: null, lastMessage: null });
+    await waitOutFallback();
+
+    assert.equal(h.replies[1]?.messageId, "om_2");
+    assert.equal(h.replies[1]?.outcome.lastText, "第二轮的文本");
+  });
+
+  it("reports a turn the stream saw canceled as canceled, with no reply", async () => {
+    const h = await answeredThenSecondTurn();
+    h.emitTimeline({ type: "timeline", item: { type: "assistant_message", text: "写了一半的话" } });
+    h.emitTimeline({ type: "turn_canceled", reason: "stopped" });
+    h.finishRun({ status: "idle", error: null, lastMessage: null });
+    await waitOutFallback();
+
+    assert.equal(h.replies[1]?.outcome.outcome, "canceled", "not completed: there is no answer to send");
+    assert.equal(h.registry.sessionInfo("om_1", "oc_group").busy, false, "and the topic is released");
+  });
+
+  it("reports a turn the stream saw fail as failed, with its error", async () => {
+    const h = await answeredThenSecondTurn();
+    h.emitTimeline({ type: "turn_failed", error: "provider down" });
+    h.finishRun({ status: "idle", error: null, lastMessage: null });
+    await waitOutFallback();
+
+    assert.equal(h.replies[1]?.outcome.outcome, "failed");
+    assert.equal(h.replies[1]?.outcome.lastError, "provider down", "the stream's error is the failure's");
+  });
+
+  it("retries a transient failure the stream reported, like one turn_ended carried", async () => {
+    const h = makeHarness({ turnRetryDelaysMs: [10, 10], turnFallbackMs: FALLBACK_MS });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const agent = h.currentAgent();
+    h.registry.handleTurnEnded(agent.id, completed("第一轮答复"));
+    await flush();
+
+    h.registry.enqueue("om_1", "oc_group", "om_2", "第二条", binding);
+    await flush();
+    // The stream says the turn failed, turn_ended never comes, and run()
+    // returns idle with no error of its own. Without the stream's error text
+    // this would read as a fatal failure and cost the session its agent.
+    h.emitTimeline({ type: "turn_failed", error: "HTTP 429" });
+    h.finishRun({ status: "idle", error: null, lastMessage: null });
+    await waitOutFallback();
+    assert.equal(h.replies.length, 1, "no failure reply yet");
+    assert.equal(h.registry.ownsAgent(agent.id), true, "transient failure keeps the agent");
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(h.runCalls.length, 2, "the same turn was retried");
+    h.finishRun({ status: "idle", error: null, lastMessage: "重试后的答复" });
+    h.registry.handleTurnEnded(agent.id, completed("重试后的答复"));
+    await flush();
+    assert.equal(h.replies[h.replies.length - 1]?.messageId, "om_2");
+  });
+
+  it("starts each turn with a clean slate", async () => {
+    const h = await answeredThenSecondTurn();
+    h.emitTimeline({ type: "timeline", item: { type: "assistant_message", text: "第二轮在流里的回答" } });
+    h.finishRun({ status: "idle", error: null, lastMessage: null });
+    await waitOutFallback();
+    assert.equal(h.replies[1]?.outcome.lastText, "第二轮在流里的回答");
+
+    // A third turn that is cut off must not inherit the second's text.
+    h.registry.enqueue("om_1", "oc_group", "om_3", "第三条", binding);
+    await flush();
+    h.finishRun({ status: "idle", error: null, lastMessage: null });
+    await waitOutFallback();
+
+    assert.equal(h.replies[2]?.messageId, "om_3");
+    assert.doesNotMatch(h.replies[2]?.outcome.lastText ?? "", /第二轮在流里的回答/u);
+  });
+
+  it("keeps refetching the timeline when turn_ended itself arrives without text", async () => {
+    // A real turn_ended is the daemon saying the turn completed; its
+    // timeline projection occasionally lacks the final text, which the
+    // refetch supplies. That path is not the fallback's and stays as it was.
+    let fetched = 0;
+    const h = await answeredThenSecondTurn({
+      fetchLastReply: async () => {
+        fetched += 1;
+        return "时间线里的本轮回答";
+      },
+    });
+    h.finishRun({ status: "idle", error: null, lastMessage: null });
+    h.registry.handleTurnEnded("agent-1", { outcome: "completed", lastText: null, lastError: null });
+    await flush();
+
+    assert.equal(fetched, 1);
+    assert.equal(h.replies[1]?.outcome.lastText, "时间线里的本轮回答");
+  });
+});
+
 describe("session titles", () => {
   it("names new sessions with the AI one-liner when enabled", async () => {
     const h = makeHarness({ aiTitle: true });

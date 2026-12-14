@@ -5983,16 +5983,79 @@ describe("stopping a turn from the chat", () => {
     assert.ok(!h.replies.some((reply) => reply.text.includes("迟到的回复")));
   });
 
-  it("stops a p2p conversation on 停止 without a slash or a mention", async () => {
-    const h = makeHarness();
+  it("stops a p2p conversation on 停止 without a slash, while a turn is running", async () => {
+    const p = resumablePaseo();
+    const h = makeHarness(baseValues(), { paseo: p.paseo });
     await h.dispatch.handleMessageEvent(groupEvent({ chat_type: "p2p", mentions: undefined, content: "你好" }));
     await flush();
+    assert.equal(h.dispatch.status().sessions[0]?.busy, true);
 
     await h.dispatch.handleMessageEvent(
       groupEvent({ chat_type: "p2p", mentions: undefined, message_id: "om_2", content: "停止！" }),
     );
-    assert.deepEqual(sentReplies(h).at(-1), ["om_2", UNCONFIRMED, "markdown"]);
+    assert.deepEqual(p.reloads, ["reloaded"], "the running turn is interrupted");
     assert.deepEqual(h.runCalls, []);
+    // The agent may still finish the turn, so its late reply is discarded.
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "迟到的回复"));
+    await flush();
+    assert.ok(!h.replies.some((reply) => reply.text.includes("迟到的回复")));
+  });
+
+  it("leaves a bare 停止 to the agent while the topic is idle", async () => {
+    // The word is the stop command only while a turn is running or messages
+    // wait. With nothing to stop it is an ordinary message — a follow-up the
+    // user is adding to the conversation — and must reach the agent.
+    const h = makeHarness();
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "第一轮答复"));
+    await flush();
+    assert.equal(h.dispatch.status().sessions[0]?.busy, false);
+
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_2", root_id: "om_1", thread_id: "omt_1", content: "@_user_1 停止" }),
+    );
+    await flush();
+    assert.deepEqual(
+      h.runCalls.map((call) => call.text.replace(/^[\s\S]*?【本次消息】/, "")),
+      ["停止"],
+      "the word reaches the agent as this turn's prompt",
+    );
+    assert.ok(
+      !h.replies.some((reply) => reply.text.includes("没有正在处理的轮次")),
+      "the agent is not told there is nothing to stop; it never saw the word",
+    );
+  });
+
+  it("leaves a bare 停 to the agent when the topic has never been used", async () => {
+    const h = makeHarness();
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_9", content: "@_user_1 停" }),
+    );
+    await flush();
+    assert.deepEqual(h.created.map((created) => created.prompt), ["停"]);
+    assert.deepEqual(
+      h.replies.filter((reply) => reply.text.includes("没有正在处理的轮次")),
+      [],
+    );
+  });
+
+  it("takes a bare 停止 as the command while messages only wait in the queue", async () => {
+    const h = makeHarness();
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_2", root_id: "om_1", thread_id: "omt_1", content: "@_user_1 排在后面的消息" }),
+    );
+    await flush();
+    assert.equal(h.dispatch.status().sessions[0].queued, 1);
+
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_3", root_id: "om_1", thread_id: "omt_1", content: "@_user_1 停止" }),
+    );
+    await flush();
+    assert.equal(sentReplies(h).at(-1)?.[0], "om_3");
+    assert.match(sentReplies(h).at(-1)?.[1] ?? "", /已停止/u);
   });
 
   it("answers /stop with nothing to do when the topic is idle", async () => {
@@ -6120,6 +6183,148 @@ describe("agents archived in Paseo", () => {
   });
 });
 
+// The 16:23 incident, end to end: a plugin reload cut a turn off before it
+// wrote a reply. run() came back idle with nothing, no turn_ended followed,
+// and the fallback read the timeline — which still ended with the previous
+// turn's answer — and sent that again as this turn's.
+describe("a turn cut off before it replies", () => {
+  const FALLBACK_MS = 20;
+  const OLD_ANSWER = "已重新编译上传，版本保持不变。";
+
+  /** One agent whose timeline ends with the first turn's answer; run() resolves on demand. */
+  function cutOffPaseo() {
+    let timelineHandler: ((event: unknown) => void) | null = null;
+    let pendingRun: ((result: { status: "idle"; error: null; lastMessage: string | null }) => void) | null = null;
+    let timelineReads = 0;
+    let created = 0;
+    let runs = 0;
+    const handle = {
+      id: "agent-1",
+      send: async () => {},
+      run: () => {
+        runs += 1;
+        return new Promise<{ status: "idle"; error: null; lastMessage: string | null }>((resolve) => {
+          pendingRun = resolve;
+        });
+      },
+      timeline: {
+        refetch: async () => {
+          timelineReads += 1;
+          return { entries: [{ item: { type: "assistant_message", text: OLD_ANSWER } }] };
+        },
+        subscribe: (handler: (event: unknown) => void) => {
+          timelineHandler = handler;
+          return { unsubscribe: () => undefined };
+        },
+      },
+    } as unknown as SessionAgentHandle;
+    const paseo = {
+      agents: {
+        create: async () => {
+          created += 1;
+          return handle;
+        },
+        ref: () => handle,
+      },
+    } as unknown as SessionPaseoApi;
+    return {
+      paseo,
+      cutOff: () => {
+        assert.ok(pendingRun, "no run in flight");
+        pendingRun({ status: "idle", error: null, lastMessage: null });
+        pendingRun = null;
+      },
+      // The assistant text arrives live while the turn works, as it does on a real host.
+      said: (text: string) => timelineHandler?.({ type: "timeline", item: { type: "assistant_message", text } }),
+      timelineReads: () => timelineReads,
+      created: () => created,
+      runs: () => runs,
+    };
+  }
+
+  /** A first turn that answered normally, then a second left to run(). */
+  async function answeredThenSecondMessage(values: BotValues = baseValues()) {
+    const p = cutOffPaseo();
+    const h = makeHarness(values, {
+      paseo: p.paseo,
+      fetchLastReply: async () => OLD_ANSWER,
+      turnFallbackMs: FALLBACK_MS,
+    });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, OLD_ANSWER));
+    await flush();
+    assert.deepEqual(sentReplies(h), [["om_1", OLD_ANSWER, "markdown"]]);
+
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_2", root_id: "om_1", thread_id: "omt_1", content: "@_user_1 看一下第二张图" }),
+    );
+    await flush();
+    assert.equal(h.replies.length, 1, "the second turn has not replied yet");
+    return { h, p };
+  }
+
+  it("tells the topic the turn was cut off instead of resending the previous answer", async () => {
+    const { h, p } = await answeredThenSecondMessage();
+    // The turn is cut off: run() resolves idle with nothing of its own and
+    // the stream carried no assistant text for it.
+    p.cutOff();
+    await new Promise((resolve) => setTimeout(resolve, FALLBACK_MS * 4));
+
+    assert.equal(h.replies.length, 2, "the second turn replies exactly once");
+    const [messageId, text] = sentReplies(h).at(-1)!;
+    assert.equal(messageId, "om_2");
+    assert.match(text, /^本轮处理已取消：/u);
+    assert.match(text, /中断/u, "the user learns why there is no answer");
+    assert.ok(!text.includes(OLD_ANSWER), "the previous turn's answer is not passed off as this turn's");
+    assert.equal(p.timelineReads(), 0, "the timeline is not read for a reply this turn never wrote");
+    assert.equal(h.dispatch.status().sessions[0]?.busy, false, "the topic is released");
+  });
+
+  it("sends the reply the live stream carried when run() came back with nothing", async () => {
+    const { h, p } = await answeredThenSecondMessage();
+    p.said("第二轮在流里的回答");
+    p.cutOff();
+    await new Promise((resolve) => setTimeout(resolve, FALLBACK_MS * 4));
+
+    assert.deepEqual(sentReplies(h).at(-1), ["om_2", "第二轮在流里的回答", "markdown"]);
+    assert.equal(h.dispatch.status().sessions[0]?.busy, false);
+  });
+
+  it("sends no completion @ for a turn that has no answer", async () => {
+    // The group this happened in @-mentions the sender on completion, which
+    // pings them. A turn that was cut off has no answer to be called to.
+    const { h, p } = await answeredThenSecondMessage(
+      baseValues({
+        chats: baseValues().chats.map((chat) => ({ ...chat, mentionOnReply: "sender" as const })),
+      }),
+    );
+    p.cutOff();
+    await new Promise((resolve) => setTimeout(resolve, FALLBACK_MS * 4));
+
+    const forThisTurn = sentReplies(h).filter(([messageId]) => messageId === "om_2");
+    assert.equal(forThisTurn.length, 1, "the notice alone");
+    assert.match(forThisTurn[0]![1], /^本轮处理已取消：/u);
+    assert.ok(!sentReplies(h).some(([, text]) => text.includes("已完成，结果见上方回复")));
+  });
+
+  it("carries on with the same session for the next message", async () => {
+    // Nothing failed: the agent and its history are worth keeping.
+    const { h, p } = await answeredThenSecondMessage();
+    p.cutOff();
+    await new Promise((resolve) => setTimeout(resolve, FALLBACK_MS * 4));
+    assert.equal(h.dispatch.status().sessions[0]?.busy, false, "the cut-off turn released the topic");
+
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_3", root_id: "om_1", thread_id: "omt_1", content: "@_user_1 重新发一下这条" }),
+    );
+    await flush();
+    assert.equal(p.created(), 1, "no replacement session is created");
+    assert.equal(p.runs(), 2, "the message goes to the same agent: one run per message, no rebuild");
+    assert.equal(h.dispatch.status().sessions[0]?.agentId, "agent-1");
+  });
+});
+
 describe("asking for the agent id", () => {
   it("answers from the registry without starting or queueing a turn", async () => {
     const h = makeHarness();
@@ -6151,6 +6356,29 @@ describe("asking for the agent id", () => {
       ["om_9", "本话题还没有创建 Paseo 智能体，暂时没有 ID；发一条要处理的消息后才会创建。", "markdown"],
     ]);
     assert.equal(h.created.length, 0);
+  });
+
+  it("answers from the registry while the topic is idle too", async () => {
+    // Unlike a bare "停止", this is a question with one factual answer, not a
+    // follow-up for the agent. Left to a model it costs a turn, and the first
+    // turn of a new session cannot carry the id yet.
+    const h = makeHarness();
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "第一轮答复"));
+    await flush();
+    assert.equal(h.dispatch.status().sessions[0]?.busy, false);
+    const repliesBefore = h.replies.length;
+    const turnsBefore = h.created.length + h.runCalls.length;
+
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_2", root_id: "om_1", thread_id: "omt_1", content: "@_user_1 你的 agent id 是什么" }),
+    );
+    await flush();
+    assert.deepEqual(sentReplies(h).slice(repliesBefore), [
+      ["om_2", "本话题的 Paseo 智能体 ID：`agent-1`\n状态：空闲", "markdown"],
+    ]);
+    assert.equal(h.created.length + h.runCalls.length, turnsBefore, "the question costs no turn");
   });
 
   it("leaves a message that only carries the words to the agent", async () => {

@@ -198,6 +198,10 @@ describe("formatTurnOutcome", () => {
     assert.equal(formatTurnOutcome("canceled", null), "本轮处理已取消。");
   });
 
+  it("gives the reason when a cancellation has one", () => {
+    assert.equal(formatTurnOutcome("canceled", "  这一轮在写出结果前中断了。 "), "本轮处理已取消：这一轮在写出结果前中断了。");
+  });
+
   it("leaves completed turns to the caller", () => {
     assert.equal(formatTurnOutcome("completed", null), "");
   });
