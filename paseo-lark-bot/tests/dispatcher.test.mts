@@ -5363,109 +5363,6 @@ describe("issue card review clicks", () => {
   });
 });
 
-describe("issue helper release gate", () => {
-  function helperHarness(summary: string | null, requireRelease: boolean) {
-    const dir = mkdtempSync(join(tmpdir(), "lark-bot-issue-outbox-"));
-    const record: IssueRecord = {
-      recordId: "rec_helper",
-      chatId: "oc_group",
-      rootMessageId: "om_1",
-      threadId: "omt_1",
-      requesterOpenId: "ou_user",
-      title: "客服提示",
-      status: "处理中",
-      baseToken: "bascnTest",
-      tableId: "tblTest",
-      lastActiveAt: 1,
-      messageCount: 1,
-      mediaSynced: [],
-      chatSyncedAt: 0,
-      updatedAt: 1,
-    };
-    let markDoneCalls = 0;
-    const progress: (string | null)[] = [];
-    const tracker = {
-      observe: () => {},
-      recordForTopic: () => record,
-      markDone: async () => {
-        markDoneCalls += 1;
-        return { ...record, status: "待验收" as const };
-      },
-      updateProgress: (input: { summary: string | null }) => {
-        progress.push(input.summary);
-      },
-    } as unknown as IssueTracker;
-    const values = baseValues();
-    values.chats[0] = {
-      ...values.chats[0]!,
-      issueTracking: "auto",
-      issueRequireRelease: requireRelease,
-    };
-    const h = makeHarness(values, { issueTracker: tracker, issueOutboxDir: dir });
-    // The watcher's startup tick is still in flight here; queue only after it
-    // settles so the request is drained on demand, not by the interval timer.
-    const queue = async (): Promise<void> => {
-      await flush();
-      writeFileSync(
-        join(dir, "req-1.json"),
-        JSON.stringify({ version: 1, action: "done", chatId: "oc_group", topicKey: "omt_1", summary }),
-      );
-    };
-    return { h, dir, queue, markDoneCalls: () => markDoneCalls, progress };
-  }
-
-  it("keeps 处理中 when the helper summary reports no release", async () => {
-    const { h, dir, queue, markDoneCalls, progress } = helperHarness("代码改完了，单测通过", true);
-    try {
-      await queue();
-      await h.dispatch.drainIssueOutbox();
-      assert.equal(markDoneCalls(), 0, "finished code is not a release");
-      assert.equal(h.cards.length, 0);
-      assert.deepEqual(progress, ["代码改完了，单测通过"], "the summary is still kept as progress");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("does not send the acceptance card from the helper before the final reply", async () => {
-    const { h, dir, queue, markDoneCalls, progress } = helperHarness("已发布到生产环境：修复客服提示", true);
-    try {
-      await queue();
-      await h.dispatch.drainIssueOutbox();
-      assert.equal(markDoneCalls(), 0);
-      assert.equal(h.cards.length, 0);
-      assert.deepEqual(progress, ["已发布到生产环境：修复客服提示"]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("keeps a test-release helper summary in 处理中", async () => {
-    const { h, dir, queue, markDoneCalls } = helperHarness("已上测试环境：修复客服提示", true);
-    try {
-      await queue();
-      await h.dispatch.drainIssueOutbox();
-      assert.equal(markDoneCalls(), 0);
-      assert.equal(h.cards.length, 0);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("keeps helper output as progress when the release requirement is off too", async () => {
-    const { h, dir, queue, markDoneCalls, progress } = helperHarness("代码改完了，单测通过", false);
-    try {
-      await queue();
-      await h.dispatch.drainIssueOutbox();
-      assert.equal(markDoneCalls(), 0);
-      assert.equal(h.cards.length, 0);
-      assert.deepEqual(progress, ["代码改完了，单测通过"]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
 describe("recalled messages", () => {
   const RECALLED = "这条消息已被撤回，已停止处理，不会再回复。";
   const RECALLED_LEDGER = "这条消息已被撤回，已停止处理，并已从问题跟踪表删除对应的问题记录。";
@@ -6037,13 +5934,15 @@ describe("stopping a turn from the chat", () => {
     await flush();
     assert.equal(h.dispatch.status().sessions[0]?.busy, true);
 
-    await h.dispatch.handleMessageEvent(
+    const stop = h.dispatch.handleMessageEvent(
       groupEvent({ chat_type: "p2p", mentions: undefined, message_id: "om_2", content: "停止！" }),
     );
+    await flush();
     assert.deepEqual(p.reloads, ["reloaded"], "the running turn is interrupted");
     assert.deepEqual(h.runCalls, []);
     // The agent may still finish the turn, so its late reply is discarded.
     h.dispatch.handleTurnEnded(turnEnded(h.agentId, "迟到的回复"));
+    await stop;
     await flush();
     assert.ok(!h.replies.some((reply) => reply.text.includes("迟到的回复")));
   });

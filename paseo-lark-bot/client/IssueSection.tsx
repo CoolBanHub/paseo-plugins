@@ -274,13 +274,13 @@ export function IssuesSection({ ctx }: { ctx: BindingContext }) {
             />
             <Toggle
               label="生产发布后才可验收"
-              hint="只有明确报告改动已发布到生产环境才会自动转待验收并发卡片；测试/预发不触发，只改完代码、测试/构建通过或已合并也不触发。轮次或评论出现该信号后会由 AI 复核；helper 只记进展，不会提前发卡；/issue done 仍可人工强制标记"
+              hint="只有明确报告改动已发布到生产环境才会自动转待验收并发卡片；测试/预发不触发，只改完代码、测试/构建通过或已合并也不触发。最终回复送达后由 AI 复核并发卡，不需要手动推进状态"
               value={chat.issueRequireRelease}
               onChange={(issueRequireRelease) => patch({ issueRequireRelease })}
             />
             <Toggle
               label="AI 判断是否可验收"
-              hint="评论或每轮最终回答出现完成/发布信号时，AI 判断是否真的可验收（开启「生产发布后才可验收」时即是否已发布到生产）；只设计/讨论方案不会发验收卡片。AI 失败时保持处理中，可用 /issue done 兜底；已修复/已发布仍需人确认"
+              hint="评论或每轮最终回答出现完成/发布信号时，AI 判断是否真的可验收（开启「生产发布后才可验收」时即是否已发布到生产）；只设计/讨论方案不会发验收卡片。AI 未确认时保持处理中；已修复/已发布仍需人确认"
               value={chat.issueAiStatusReview}
               onChange={(issueAiStatusReview) => patch({ issueAiStatusReview })}
             />

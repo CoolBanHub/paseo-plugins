@@ -38,7 +38,6 @@ import { classifyIssueWithModel } from "./server/issue-classifier.ts";
 import { ensureWorkspace, workspaceTitleFor } from "./server/workspace.ts";
 import {
   createIssueTracker,
-  installIssueHelper,
   issueAiHelperConfig,
   issueAiModelChoice,
   type IssueTracker,
@@ -169,15 +168,6 @@ function ensureDispatcher(
         error instanceof Error ? error.message : String(error),
       );
     }
-    let issueHelperPath: string | null = null;
-    try {
-      issueHelperPath = installIssueHelper(PLUGIN_DATA_ROOT, process.execPath);
-    } catch (error) {
-      console.log(
-        "[lark-bot] 问题跟踪 helper 安装失败",
-        error instanceof Error ? error.message : String(error),
-      );
-    }
     const trackerLog = (message: string, detail?: unknown) =>
       console.log("[lark-bot] " + message, detail === undefined ? "" : detail);
     issueTracker = createIssueTracker({
@@ -244,9 +234,7 @@ function ensureDispatcher(
       attachmentOutboxDir: join(PLUGIN_DATA_ROOT, "outbox"),
       ...(helperPath ? { attachmentHelperPath: helperPath } : {}),
       ...(membersHelperPath ? { membersHelperPath } : {}),
-      ...(issueHelperPath ? { issueHelperPath } : {}),
       issueTracker,
-      issueOutboxDir: join(PLUGIN_DATA_ROOT, "outbox", "issues"),
       cronStorePath: join(PLUGIN_DATA_ROOT, "cron-jobs.json"),
       paseo: api,
       readValues,

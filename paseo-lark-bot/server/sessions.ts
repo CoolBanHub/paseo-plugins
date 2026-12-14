@@ -174,30 +174,17 @@ function defaultSystemPrompt(
   context: { chatId: string; topicKey: string } | undefined,
   membersHelperPath: string | null | undefined,
   larkCliPath: string | null | undefined,
-  issueHelperPath: string | null | undefined,
   issueTracking: boolean,
   issueRequireRelease = true,
 ): string {
   const parts = [DEFAULT_TOPIC_SYSTEM_PROMPT];
-  if (issueHelperPath && issueTracking) {
-    // Mirrors the plugin-side gate: with a release required, a `done` whose
-    // summary does not say the change reached production is ignored.
+  if (issueTracking) {
     parts.push(
       "\n\n### 问题跟踪\n" +
-        "本会话已开启问题跟踪。" +
-        "产品问题可能涉及小程序/H5、多个应用、测试/预发/生产等不同目标；处理前先根据对话和可读证据核对产品、版本、应用及环境。只在缺少的关键信息会改变操作范围时一次性询问，不要先按猜测执行再补问。\n" +
+        "本会话已开启问题跟踪。产品问题可能涉及小程序/H5、多个应用、测试/预发/生产等不同目标；处理前先根据对话和可读证据核对产品、版本、应用及环境。只在缺少的信息会改变操作范围时一次性询问，不要先按猜测执行再补问。\n" +
         (issueRequireRelease
-          ? "测试或预发环境发布后只请相关人员先行验证，保持「处理中」，不要发最终验收请求。生产发布必须等用户在话题里明确要求；发布完成并核实后，在回复和 done 摘要里明确写「已发布到生产环境（具体环境名）」，插件才会通知提出人做最终验收。\n"
-          : "") +
-        (issueRequireRelease
-          ? "**只有在你确认修改已经发布到生产环境之后**"
-          : "**只有在你确认代码/配置已改完，并完成必要的验证之后**") +
-        "，才运行：\n" +
-        `  ${issueHelperPath} done --summary "一句话说明改了什么${issueRequireRelease ? "、已发布到生产环境" : ""}"\n` +
-        "这只会把记录推进到「待验收」，不会标记「已修复」；提出人会在卡片上确认。\n" +
-        (issueRequireRelease
-          ? "只是回答问题、给建议、测试/预发已发布但生产尚未发布时，不要调用。"
-          : "只是回答问题、给建议或还没有实际修改时，不要调用。"),
+          ? "测试或预发环境发布后只请相关人员先行验证，保持「处理中」，不要发最终验收请求。生产发布必须等用户在话题里明确要求；发布完成并核实后，在最终回复中明确写出具体生产环境。插件会在回复送达后自动判断并通知提出人验收，不需要手动推进状态。"
+          : "实现和验证完成后，插件会在最终回复送达后自动判断是否进入验收。"),
     );
   }
   if (helperPath) {
@@ -239,7 +226,6 @@ function providerCreateConfig(
   memberDirectory?: string | null,
   membersHelperPath?: string | null,
   larkCliPath?: string | null,
-  issueHelperPath?: string | null,
   guest?: GuestTurn,
 ): {
   provider: string;
@@ -289,7 +275,6 @@ function providerCreateConfig(
       attachmentContext,
       mentionHelper,
       larkCliPath,
-      issueHelperPath,
       binding.issueTracking === "auto",
       binding.issueRequireRelease,
     );
@@ -1006,8 +991,6 @@ export function createSessionRegistry(options: {
   getMemberDirectory?: (chatId: string, replyFormat: ReplyFormat) => Promise<string | null>;
   /** Absolute path of the member-search helper, quoted in @ instructions. */
   getMembersHelperPath?: () => string | null;
-  /** Absolute path of the issue-done helper, quoted when tracking is on. */
-  getIssueHelperPath?: () => string | null;
 }) {
   const resolveProvider =
     options.resolveProvider ??
@@ -2215,7 +2198,6 @@ export function createSessionRegistry(options: {
         memberDirectory,
         options.getMembersHelperPath?.() ?? null,
         options.getLarkCliPath?.() ?? null,
-        options.getIssueHelperPath?.() ?? null,
         guestTurn,
       ),
       title: guestTurn

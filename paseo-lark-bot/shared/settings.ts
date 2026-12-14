@@ -394,9 +394,9 @@ export const chatBindingSchema = z.object({
   issueAiClassify: z.boolean().default(true),
   /**
    * Only a change that already reached production may become 待验收
-   * automatically. Gates every automatic path (completed-turn review,
-   * ambient comments, the helper); test/staging releases keep 处理中.
-   * The explicit /issue done command stays the human override.
+   * automatically. Gates completed-turn review and ambient comments;
+   * test/staging releases keep 处理中.
+   * The user does not need to advance acceptance status manually.
    */
   issueRequireRelease: z.boolean().default(true),
   /** Let the model advance 待处理/处理中 → 待验收 from comments and completed turns. */

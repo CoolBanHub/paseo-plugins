@@ -140,13 +140,11 @@ import {
 } from "./issue-card.ts";
 import {
   classifyIssueType,
-  createIssueOutboxWatcher,
   formatIssueList,
   issueAiHelperConfig,
   issueAiModelChoice,
   issueRecordUrl,
   type IssueAiTarget,
-  type IssueHelperRequest,
   type IssueRecord,
   type IssueStatus,
   type IssueTracker,
@@ -284,10 +282,6 @@ export interface DispatcherOptions {
   membersHelperPath?: string;
   /** Optional topic → Bitable ledger. */
   issueTracker?: IssueTracker;
-  /** Absolute path of the generated lark-bot-issue helper. */
-  issueHelperPath?: string;
-  /** Directory the issue-done helper writes into. */
-  issueOutboxDir?: string;
   /** Persisted scheduled-task store; omitted means in-memory only. */
   cronStorePath?: string;
   /**
@@ -498,8 +492,7 @@ const ISSUE_PROMOTION_HINT =
  * "开始实施" before it creates a worktree or touches code. Treating that turn
  * as done sends a premature acceptance card. Keep 处理中 while the answer is
  * still asking for a start decision; a later turn that reports a real result
- * advances the record. A false negative only costs a manual `/issue done`,
- * while a false positive notifies the requester before anything was fixed.
+ * advances the record. A false negative simply leaves the record in 处理中, while a false positive notifies the requester before anything was fixed.
  */
 const CONFIRM_BEFORE_WORK = [
   /(?:回复|请|需要|等你|等待|待你|你|您)[^。！？\n]{0,16}(?:确认|同意|授权)[^。！？\n]{0,16}(?:开始|实施|执行|动工|动手|动代码|开发)/u,
@@ -819,7 +812,6 @@ export function createDispatcher(options: DispatcherOptions) {
         ? memberDirectoryFor(chatId).then((directory) => directory?.text ?? null)
         : Promise.resolve(null),
     getMembersHelperPath: () => options.membersHelperPath ?? null,
-    getIssueHelperPath: () => options.issueHelperPath ?? null,
     callbacks: {
       onReply: (chatId, messageId, outcome, topicKey) => {
         finishProgress(topicKey, outcome);
@@ -2048,33 +2040,6 @@ export function createDispatcher(options: DispatcherOptions) {
                 values,
                 options.issueTracker!.isConsultation(event.chat_id, topicKey),
               ),
-            done: async (summary) => {
-              const current = options.issueTracker!.recordForTopic(event.chat_id, topicKey);
-              if (!current) return "本话题还没有登记到问题跟踪表，无法标记待验收。";
-              const updated = await options.issueTracker!.markDone({
-                chatId: event.chat_id,
-                topicKey,
-                summary: summary || null,
-                values,
-              });
-              if (!updated) return "当前记录状态不允许标记为待验收。";
-              if (updated.status !== "待验收") {
-                return `当前状态是「${updated.status}」，不能标记为待验收。`;
-              }
-              // Asked for explicitly: send a new card even if this trigger
-              // already got one.
-              const sent = await sendIssueAcceptanceCard(
-                cliPath,
-                values,
-                updated,
-                topicKey,
-                summary || null,
-                { binding, fresh: true },
-              );
-              return sent
-                ? "已标记为「待验收」，验收卡片已发到本话题。"
-                : "已标记为「待验收」，但验收卡片发送失败，请到跟踪表查看。";
-            },
             release: async () => {
               const current = options.issueTracker!.recordForTopic(event.chat_id, topicKey);
               if (!current) return "本话题还没有登记到问题跟踪表。";
@@ -4349,52 +4314,6 @@ export function createDispatcher(options: DispatcherOptions) {
 
   // ── Issue ledger helper ────────────────────────────────────────
 
-  async function processIssueHelperRequest(request: IssueHelperRequest): Promise<void> {
-    const tracker = options.issueTracker;
-    if (!tracker) return;
-    const values = await currentValues();
-    const binding = values.chats.find((chat) => chat.chatId === request.chatId);
-    if (!binding || binding.issueTracking !== "auto") {
-      log("问题跟踪未启用，忽略 helper 请求");
-      return;
-    }
-    const current = tracker.recordForTopic(request.chatId, request.topicKey);
-    if (!current) {
-      log("问题 helper 找不到对应记录，忽略");
-      return;
-    }
-    if (
-      current.status !== "处理中" &&
-      current.status !== "待处理" &&
-      current.status !== "待验收"
-    ) {
-      return;
-    }
-    if (binding.issueRequireRelease && !mentionsProductionRelease(request.summary)) {
-      log("问题 helper 摘要没有生产发布信号，保留在处理中：" + (request.summary ?? "（空）"));
-    }
-    // Keep helper output as progress only. Sending a card here can notify the
-    // requester before the agent's final reply lands. Turn-end review owns the
-    // single status transition and acceptance card.
-    tracker.updateProgress({
-      chatId: request.chatId,
-      topicKey: request.topicKey,
-      summary: request.summary,
-      agentId: sessions.agentIdForTopic(request.topicKey),
-      values,
-    });
-    log("问题 helper 已记录进展，等待本轮最终回复后统一判断验收：" + current.title);
-  }
-
-  const issueOutboxWatcher = options.issueOutboxDir
-    ? createIssueOutboxWatcher({
-        dir: options.issueOutboxDir,
-        onRequest: processIssueHelperRequest,
-        log,
-      })
-    : null;
-  issueOutboxWatcher?.start();
-
   // ── Scheduled prompts ──────────────────────────────────────────
 
   async function runScheduledJob(job: CronJob): Promise<void> {
@@ -4693,13 +4612,11 @@ export function createDispatcher(options: DispatcherOptions) {
     resetIdentity,
     /** Test hooks: drive the outbox, cron and recall schedulers deterministically. */
     drainOutbox: () => outboxWatcher?.tick() ?? Promise.resolve(),
-    drainIssueOutbox: () => issueOutboxWatcher?.tick() ?? Promise.resolve(),
     runCronTick: () => cron.tick(),
     checkRecalls: () => recallWatcher?.tick() ?? Promise.resolve(0),
     dispose: () => {
       persistPendingNow();
       outboxWatcher?.stop();
-      issueOutboxWatcher?.stop();
       recallWatcher?.stop();
       options.issueTracker?.flush();
       cron.stop();

@@ -180,7 +180,6 @@ function makeHarness(
     workspacePerBinding?: boolean;
     getMemberDirectory?: (chatId: string, replyFormat: string) => Promise<string | null>;
     getLarkCliPath?: () => string | null;
-    getIssueHelperPath?: () => string | null;
     reload?: SessionAgentHandle["reload"];
     /** What the fake handle reports as its archive state; null (not archived) unless set. */
     archivedAt?: () => string | null;
@@ -316,7 +315,6 @@ function makeHarness(
     getWorkspacePerBinding: () => options?.workspacePerBinding ?? false,
     getMemberDirectory: options?.getMemberDirectory,
     getLarkCliPath: options?.getLarkCliPath,
-    getIssueHelperPath: options?.getIssueHelperPath,
     turnRetryDelaysMs: options?.turnRetryDelaysMs,
     stuckBusyMs: options?.stuckBusyMs,
     fetchLastReply: options?.fetchLastReply,
@@ -375,7 +373,7 @@ async function flush(): Promise<void> {
 
 describe("createSessionRegistry", () => {
   it("keeps test and production release stages separate in the issue instructions", async () => {
-    const h = makeHarness({ getIssueHelperPath: () => "/plugin/bin/lark-bot-issue" });
+    const h = makeHarness();
     h.registry.enqueue(
       "omt_issue",
       "oc_group",
@@ -387,9 +385,9 @@ describe("createSessionRegistry", () => {
     const prompt = h.created[0]?.config.systemPrompt ?? "";
     assert.match(prompt, /测试或预发环境发布后只请相关人员先行验证/u);
     assert.match(prompt, /生产发布必须等用户在话题里明确要求/u);
-    assert.match(prompt, /已发布到生产环境（具体环境名）/u);
-    assert.match(prompt, /确认修改已经发布到生产环境之后/u);
-    assert.match(prompt, /已发布到生产环境/u);
+    assert.match(prompt, /最终回复中明确写出具体生产环境/u);
+    assert.match(prompt, /插件会在回复送达后自动判断并通知提出人验收/u);
+    assert.doesNotMatch(prompt, /issue done/u);
     assert.match(prompt, /产品、版本、应用及环境/u);
   });
 

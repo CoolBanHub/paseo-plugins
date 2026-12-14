@@ -117,6 +117,7 @@ describe("command parsing", () => {
     assert.match(commandHelp(), /\/cron add/);
     assert.match(commandHelp(), /\/stop` 停止本话题正在处理的轮次/);
     assert.match(commandHelp(), /直接发「停止」/);
+    assert.doesNotMatch(commandHelp(), /\/issue done/u);
   });
 
   it("reads a bare stop word as /stop and leaves everything else alone", () => {
@@ -353,10 +354,6 @@ describe("command handlers", () => {
         return `list:${filter}`;
       },
       status: async () => "status",
-      done: async (summary: string) => {
-        calls.push(`done:${summary}`);
-        return "done";
-      },
       release: async () => "release",
       card: async () => {
         calls.push("card");
@@ -379,9 +376,9 @@ describe("command handlers", () => {
     await runCommand(issues.value);
     assert.equal(issues.replies[0], "list:pending");
 
-    const done = context({ command: { name: "issue", args: "done 已改完" }, issue });
-    await runCommand(done.value);
-    assert.equal(done.replies[0], "done");
+    const removed = context({ command: { name: "issue", args: "done 已改完" }, issue });
+    await runCommand(removed.value);
+    assert.match(removed.replies[0] ?? "", /用法：.*issue release/u);
 
     const card = context({ command: { name: "issue", args: "card" }, issue });
     await runCommand(card.value);
@@ -398,7 +395,7 @@ describe("command handlers", () => {
     const track = context({ command: { name: "issue", args: "track" }, issue });
     await runCommand(track.value);
     assert.equal(track.replies[0], "track");
-    assert.deepEqual(calls, ["query:pending", "done:已改完", "card", "close:重复问题", "type:需求", "track"]);
+    assert.deepEqual(calls, ["query:pending", "card", "close:重复问题", "type:需求", "track"]);
 
     const missing = context({ command: { name: "issues", args: "" } });
     await runCommand(missing.value);
