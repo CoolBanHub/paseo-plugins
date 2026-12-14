@@ -2348,10 +2348,9 @@ export function createDispatcher(options: DispatcherOptions) {
           await handleCommand(cliPath, values, binding, event, targetTopicKey, command);
           return;
         }
-        // The plugin knows this topic's agent id; a model needs a whole turn
-        // to say it, and that turn queues behind whatever is already running.
-        // Idle or not makes no difference here: the answer is a fact, and the
-        // first turn of a session cannot even carry the id yet.
+        // The plugin knows this topic's agent id; a model does not, and has
+        // to go looking for it — a long turn that queues behind whatever is
+        // already running.
         if (!guestInfo && asksAgentId(prompt)) {
           // Asked in the main stream, it is about the topic the user just left.
           await send(cliPath, event.message_id, agentIdAnswer(targetTopicKey, event.chat_id), values, "markdown");
@@ -2697,20 +2696,13 @@ export function createDispatcher(options: DispatcherOptions) {
 
   /**
    * Neutralize the prompt's section markers inside user-supplied text, so a
-   * message cannot spoof a 【本次消息】 boundary, the guard line, or the
-   * identity footer that names the agent's own id. The current instruction is
-   * deliberately not passed through this.
+   * message cannot spoof a 【本次消息】 boundary or the guard line. The current
+   * instruction is deliberately not passed through this.
    */
   function neutralizeTranscript(text: string): string {
     return text
-      .replace(
-        /【\s*(本次消息|话题主题|话题历史|最近对话|上次消息之后|卡片操作|你的\s*Paseo\s*身份|参考数据[^】]*)\s*】/g,
-        "［$1］",
-      )
-      .replace(
-        /\[\s*(本次消息|话题主题|话题历史|最近对话|上次消息之后|卡片操作|你的\s*Paseo\s*身份|参考数据[^\]]*)\s*\]/g,
-        "［$1］",
-      );
+      .replace(/【\s*(本次消息|话题主题|话题历史|最近对话|上次消息之后|卡片操作|参考数据[^】]*)\s*】/g, "［$1］")
+      .replace(/\[\s*(本次消息|话题主题|话题历史|最近对话|上次消息之后|卡片操作|参考数据[^\]]*)\s*\]/g, "［$1］");
   }
 
   function clipContext(text: string, limit = 400): string {

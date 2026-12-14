@@ -60,20 +60,6 @@ export function sanitizeOverrides(value: unknown): TopicOverrides {
   return output;
 }
 
-/**
- * Paseo does not tell an agent its own id, so a model asked for it goes
- * looking — list agents, read the environment, run the CLI — and that is a
- * long turn for one line. Later turns carry the id at the end of the prompt,
- * the way the chat memory does. The first turn cannot: agents.create() only
- * learns the id once it has already sent the prompt.
- */
-function withAgentIdentity(prompt: string, agentId: string): string {
-  return (
-    `${prompt}\n\n【你的 Paseo 身份】你在 Paseo 中的智能体 ID：\`${agentId}\`。` +
-    "用户问你的 agent id（智能体 ID、会话 ID）时，直接回答这一串，不要调用工具去查。"
-  );
-}
-
 /** dsh permission preset ids are the only values accepted for that provider. */
 function dshPermissionPreset(permission: string): string {
   return permission.trim() || DSH_DEFAULT_PERMISSION;
@@ -1795,10 +1781,7 @@ export function createSessionRegistry(options: {
       // A restored handle may have emitted a completion for its previous turn
       // before reattach; it belongs to no current turn, so do not retain it.
       deferredTurnEnds.delete(handle.id);
-      const result = await handle.run(withAgentIdentity(item.prompt, handle.id), {
-        timeoutMs: RUN_TIMEOUT_MS,
-        images: item.images,
-      });
+      const result = await handle.run(item.prompt, { timeoutMs: RUN_TIMEOUT_MS, images: item.images });
       if (state.activeTurn !== turn) return;
       // A withdrawn turn is closed by its cancellation (or the withdraw timer).
       if (state.withdrawnTurn === turn) return;

@@ -52,8 +52,6 @@ interface Harness {
   /** workspace ids handed back via workspaces.ref(). */
   wsRefs: string[];
   runCalls: { agentId: string; text: string }[];
-  /** Every run() text exactly as sent, identity footer included. */
-  rawRuns: { agentId: string; text: string }[];
   activities: { agentId: string; topicKey: string; activity: { kind: string; text: string; tool?: string; status?: string } }[];
   emitTimeline: (event: unknown) => void;
   agentCounter: number;
@@ -67,15 +65,6 @@ interface Harness {
   archivedTurns: import("../server/sessions.ts").ArchivedTurn[];
   /** onAgentUnarchived calls. */
   unarchived: { chatId: string; topicKey: string; messageId: string; agentId: string }[];
-}
-
-/**
- * The registry tells an agent its own Paseo id on every turn after the first.
- * Tests that are about something else read the prompt without that footer.
- */
-const IDENTITY_FOOTER = /\n\n【你的 Paseo 身份】[^\n]*$/;
-function withoutIdentity(text: string): string {
-  return text.replace(IDENTITY_FOOTER, "");
 }
 
 interface WorkspacesFakeOptions {
@@ -197,7 +186,6 @@ function makeHarness(
   const wsCreated: Harness["wsCreated"] = [];
   const wsRefs: string[] = [];
   const runCalls: Harness["runCalls"] = [];
-  const rawRuns: Harness["rawRuns"] = [];
   const archivedTurns: Harness["archivedTurns"] = [];
   const unarchived: Harness["unarchived"] = [];
   const activities: Harness["activities"] = [];
@@ -222,8 +210,7 @@ function makeHarness(
           }
         : {}),
       run: (text) => {
-        rawRuns.push({ agentId: current!.id, text });
-        runCalls.push({ agentId: current!.id, text: withoutIdentity(text) });
+        runCalls.push({ agentId: current!.id, text });
         if (options?.runError) return Promise.reject(new Error(options.runError));
         return new Promise<SessionRunResult>((resolve) => {
           pendingRun = resolve;
@@ -341,7 +328,6 @@ function makeHarness(
     wsCreated,
     wsRefs,
     runCalls,
-    rawRuns,
     archivedTurns,
     unarchived,
     activities,
@@ -531,7 +517,7 @@ describe("createSessionRegistry", () => {
             id: `agent-${created}`,
             send: async () => {},
             run: async (text: string) => {
-              runCalls.push(withoutIdentity(text));
+              runCalls.push(text);
               return { status: "idle", error: null, lastMessage: "ok" };
             },
           };
@@ -1569,7 +1555,7 @@ describe("binding directory changes", () => {
               id,
               send: async () => {},
               run: async (text: string) => {
-                runCalls.push(withoutIdentity(text));
+                runCalls.push(text);
                 return { status: "idle", error: null, lastMessage: "ok" };
               },
             }),
@@ -2138,7 +2124,7 @@ describe("topic agent store", () => {
               return {
                 ...handle,
                 run: async (text: string) => {
-                  runCalls.push(withoutIdentity(text));
+                  runCalls.push(text);
                   return { status: "idle", error: null, lastMessage: "ok" };
                 },
               };
@@ -2181,7 +2167,7 @@ describe("topic agent store", () => {
               id,
               send: async () => {},
               run: async (text: string) => {
-                runCalls.push(withoutIdentity(text));
+                runCalls.push(text);
                 return { status: "idle", error: null, lastMessage: "ok" };
               },
             }),
@@ -3468,7 +3454,7 @@ describe("agents archived in Paseo", () => {
                 return snapshot();
               },
               run: async (text) => {
-                runs.push(withoutIdentity(text));
+                runs.push(text);
                 return { status: "idle", error: null, lastMessage: "接着上次的说" };
               },
             }),
@@ -3570,50 +3556,5 @@ describe("agents archived in Paseo", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-});
-
-describe("agent identity", () => {
-  const completedTurn = (lastText: string): TurnOutcome => ({ outcome: "completed", lastText, lastError: null });
-
-  it("tells the agent its own Paseo id on every turn after the first", async () => {
-    const h = makeHarness();
-    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
-    await flush();
-    // The first turn rides on agents.create(), which only learns the id once
-    // the prompt is already out.
-    assert.equal(h.created[0].prompt, "第一条");
-    assert.equal(h.rawRuns.length, 0, "the first turn rides on create(), so run() is not called");
-
-    h.registry.handleTurnEnded(h.currentAgent().id, completedTurn("答复"));
-    await flush();
-    h.registry.enqueue("om_1", "oc_group", "om_2", "当前这个paseo的agent id发给我一下", binding);
-    await flush();
-    assert.deepEqual(
-      h.rawRuns.map((call) => call.text),
-      [
-        "当前这个paseo的agent id发给我一下\n\n【你的 Paseo 身份】你在 Paseo 中的智能体 ID：`agent-1`。" +
-          "用户问你的 agent id（智能体 ID、会话 ID）时，直接回答这一串，不要调用工具去查。",
-      ],
-    );
-  });
-
-  it("names the agent that actually runs the turn, not one it replaced", async () => {
-    const h = makeHarness();
-    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
-    await flush();
-    h.registry.handleTurnEnded(h.currentAgent().id, completedTurn("答复"));
-    h.registry.resetTopicForCommand("om_1", true);
-    h.registry.enqueue("om_1", "oc_group", "om_2", "新会话的第一条", binding);
-    await flush();
-    assert.equal(h.currentAgent().id, "agent-2");
-    h.registry.handleTurnEnded(h.currentAgent().id, completedTurn("答复"));
-    await flush();
-
-    h.registry.enqueue("om_1", "oc_group", "om_3", "你的 agent id 是什么", binding);
-    await flush();
-    const text = h.rawRuns.at(-1)?.text ?? "";
-    assert.match(text, /智能体 ID：`agent-2`/u);
-    assert.doesNotMatch(text, /agent-1/u);
   });
 });
