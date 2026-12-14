@@ -9,6 +9,7 @@ import { baseline, fails, parseArgs, repoRoot, sizesOf, themesOf, verdict, views
 import { configFor, descendsFrom, init, isolatedEnv, layout, pluginsOf, status, withPlugins } from "./ui-shots/instance.mjs";
 import { pageCode } from "./ui-shots/driver.mjs";
 import { HOST, OVERLAYS } from "./ui-shots/host.mjs";
+import { larkBot } from "./ui-shots/fixtures/lark-bot.mjs";
 import { compareHtml, compareMd, galleryHtml, indexMd, introduced, pairsOf, totals } from "./ui-shots/report.mjs";
 import { CONTRAST, collectInPage, contrast, findings, summarize, wordsIn } from "./ui-shots/scan.mjs";
 import { addProjectStep, scopeOf, startOf } from "./ui-shots/shoot.mjs";
@@ -288,9 +289,9 @@ test("ready 是正则的 source：带斜杠的 String(/…/) 和写坏的正则�
   assert.equal(new RegExp(screen("已加载 \\d").ready).test("已加载 32 / 约 32 条"), true);
 });
 
-test("仓库里的两份导览都能读，格式都对", async () => {
+test("仓库里的导览都能读，格式都对", async () => {
   const tours = await loadTours();
-  assert.deepEqual(tours.map((tour) => tour.id).sort(), ["paseo-claude-models", "paseo-git"]);
+  assert.deepEqual(tours.map((tour) => tour.id).sort(), ["paseo-claude-models", "paseo-git", "paseo-lark-bot"]);
   assert.ok(tours.every((tour) => checkTour(tour, tour.id).length === 0));
   await assert.rejects(loadTours(["paseo-none"]), /没有导览 paseo-none/);
 });
@@ -306,4 +307,17 @@ test("每份导览的每一步、读页面的那一步，拼出来的页面代�
     assert.doesNotThrow(() => new vm.Script(pageCode(head, `return (${collectInPage.toString()})(${JSON.stringify(scopeOf(tour))}, ${JSON.stringify(OVERLAYS)});`)), `${tour.id}：读页面`);
   }
   assert.doesNotThrow(() => new vm.Script(pageCode({ plugin: "paseo", entry: "paseo", ready: "x" }, `${HOST} ${addProjectStep("/tmp/x")}`)), "建工作区");
+});
+
+
+test("lark-bot fixture writes a demo binding only under the isolated home", (t) => {
+  const dir = "/tmp/paseo-ui-shots-test-lark-" + process.pid;
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const place = layout({ dir, port: 6798, debugPort: 9334 });
+  const file = larkBot(place);
+  const settings = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(file.startsWith(place.home), true);
+  assert.equal(settings.version, 4);
+  assert.equal(settings.values.chats[0].chatName, "验收演示群");
+  assert.equal(settings.values.chats[0].issueTracking, "off");
 });

@@ -2060,7 +2060,7 @@ describe("issue card", () => {
     assert.equal(row.columns[1]?.elements[0]?.confirm?.text.content, "确认发布到生产？");
     assert.equal(reject.tag, "button");
     assert.equal(reject.text.content, "还没修好");
-    assert.match(footer.content, /本轮回复后会重新发出本卡片/u);
+    assert.match(footer.content, /本轮回复后会刷新本卡片/u);
     assert.doesNotMatch(JSON.stringify(card), /回滚/u, "actions for other statuses stay off the card");
   });
 

@@ -2784,7 +2784,7 @@ describe("issue acceptance card ordering", () => {
     });
     await h.dispatch.handleMessageEvent(groupEvent());
     await flush();
-    h.dispatch.handleTurnEnded(turnEnded("agent-1", "已处理并部署到 TEST。"));
+    h.dispatch.handleTurnEnded(turnEnded("agent-1", "已部署到生产环境。"));
     await flush();
     assert.deepEqual(order, ["reply", "markDone", "card"]);
   });
@@ -3006,17 +3006,30 @@ describe("issue acceptance card ordering", () => {
 
   it("reviews a reported release against the release criteria", async () => {
     const { h, order, prompts } = turnReviewHarness(
-      '{"done":true,"summary":"已上测试环境","reason":"回答说明已发布"}',
+      '{"done":true,"summary":"已发布到生产环境","reason":"回答说明生产已发布"}',
       { requireRelease: true },
     );
     await h.dispatch.handleMessageEvent(groupEvent());
     await flush();
-    h.dispatch.handleTurnEnded(turnEnded("agent-1", "修复已上测试环境，可以验证了。"));
+    h.dispatch.handleTurnEnded(turnEnded("agent-1", "修复已发布到生产环境，可以开始验收了。"));
     await flush();
     assert.equal(prompts.length, 1);
-    assert.match(prompts[0]!, /已经发布到测试环境或生产环境/u);
-    assert.match(prompts[0]!, /没发布就不能验收/u);
+    assert.match(prompts[0]!, /已经发布到生产环境/u);
+    assert.match(prompts[0]!, /尚未到生产不能发最终验收卡片/u);
     assert.deepEqual(order, ["reply", "markDone", "card"]);
+  });
+
+  it("does not show final acceptance after a test deployment", async () => {
+    const { h, order, prompts } = turnReviewHarness(
+      '{"done":true,"summary":"已上测试环境","reason":"只发布到了测试"}',
+      { requireRelease: true },
+    );
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded("agent-1", "修复已部署到 TEST，测试环境可以验证。"));
+    await flush();
+    assert.equal(prompts.length, 0, "a test deployment must not reach the acceptance model");
+    assert.deepEqual(order, ["reply", "progress"]);
   });
 
   it("does not treat a plan that mentions deploying as a release", async () => {
@@ -3204,21 +3217,21 @@ describe("ambient issue status review", () => {
     const { h, prompts, agentTitles, markDoneCalls } = statusReviewHarness({
       local: true,
       requireRelease: true,
-      lastMessage: '{"done":true,"summary":"提示已上测试环境","reason":"成员回复已上测试"}',
+      lastMessage: '{"done":true,"summary":"提示已发布到生产环境","reason":"成员报告已发生产"}',
     });
     await h.dispatch.handleMessageEvent(
       groupEvent({
         message_id: "om_released_local",
         root_id: "om_root",
         sender_id: "ou_dev",
-        content: "订单头部的提示已上测试环境，麻烦验证",
+        content: "订单头部的提示已发布到生产环境，麻烦最终验收",
         mentions: [],
       }),
     );
     await flush();
     assert.equal(prompts.length, 1);
     assert.match(prompts[0]!, /^当前状态：待处理\n话题根消息：/u);
-    assert.match(prompts[0]!, /最近评论（从旧到新）：\n- .*订单头部的提示已上测试环境/u);
+    assert.match(prompts[0]!, /最近评论（从旧到新）：\n- .*订单头部的提示已发布到生产环境/u);
     assert.deepEqual(agentTitles, [], "a local review creates no agent at all");
     assert.equal(markDoneCalls(), 1);
     assert.equal(h.cards.length, 1);
@@ -3237,7 +3250,7 @@ describe("ambient issue status review", () => {
         message_id: "om_released_local",
         root_id: "om_root",
         sender_id: "ou_dev",
-        content: "订单头部的提示已上测试环境，麻烦验证",
+        content: "订单头部的提示已发布到生产环境，麻烦最终验收",
         mentions: [],
       }),
     );
@@ -3252,14 +3265,14 @@ describe("ambient issue status review", () => {
       local: true,
       switchOff: true,
       requireRelease: true,
-      lastMessage: '{"done":true,"summary":"提示已上测试环境","reason":"成员回复已上测试"}',
+      lastMessage: '{"done":true,"summary":"提示已发布到生产环境","reason":"成员报告已发生产"}',
     });
     await h.dispatch.handleMessageEvent(
       groupEvent({
         message_id: "om_released_dormant",
         root_id: "om_root",
         sender_id: "ou_dev",
-        content: "订单头部的提示已上测试环境，麻烦验证",
+        content: "订单头部的提示已发布到生产环境，麻烦最终验收",
         mentions: [],
       }),
     );
@@ -3373,23 +3386,43 @@ describe("ambient issue status review", () => {
   it("moves a 待处理 record to 待验收 when a comment reports a release", async () => {
     const { h, prompts, markDoneCalls } = statusReviewHarness({
       requireRelease: true,
-      lastMessage: '{"done":true,"summary":"提示已上测试环境","reason":"成员回复已上测试"}',
+      lastMessage: '{"done":true,"summary":"提示已发布到生产环境","reason":"成员报告已发生产"}',
     });
     await h.dispatch.handleMessageEvent(
       groupEvent({
         message_id: "om_released",
         root_id: "om_root",
         sender_id: "ou_dev",
-        content: "订单头部的提示已上测试环境，麻烦验证",
+        content: "订单头部的提示已发布到生产环境，麻烦最终验收",
         mentions: [],
       }),
     );
     await flush();
     assert.equal(prompts.length, 1);
-    assert.match(prompts[0]!, /已经发布到测试环境或生产环境/u);
+    assert.match(prompts[0]!, /已经发布到生产环境/u);
     assert.equal(markDoneCalls(), 1);
     assert.equal(h.cards.length, 1);
     assert.match(JSON.stringify(h.cards[0]?.card), /待验收/u);
+  });
+
+  it("does not show final acceptance for a test-release comment", async () => {
+    const { h, prompts, markDoneCalls } = statusReviewHarness({
+      requireRelease: true,
+      lastMessage: '{"done":true,"summary":"已上测试环境","reason":"只发布到了测试"}',
+    });
+    await h.dispatch.handleMessageEvent(
+      groupEvent({
+        message_id: "om_test_release",
+        root_id: "om_root",
+        sender_id: "ou_dev",
+        content: "订单头部的提示已上测试环境，麻烦先验证",
+        mentions: [],
+      }),
+    );
+    await flush();
+    assert.equal(prompts.length, 0);
+    assert.equal(markDoneCalls(), 0);
+    assert.equal(h.cards.length, 0);
   });
 });
 
@@ -3714,7 +3747,7 @@ describe("review of set-aside topics", () => {
     });
     await h.dispatch.handleMessageEvent(followUp("om_follow", "那改成一次性的"));
     await flush();
-    h.dispatch.handleTurnEnded(turnEnded("agent-1", "已改成一次性邀请码并部署到 TEST。"));
+    h.dispatch.handleTurnEnded(turnEnded("agent-1", "已改成一次性邀请码并部署到生产环境。"));
     await flush();
     // The turn is done but the ledger decision is not: nothing is written yet.
     assert.deepEqual(order, []);
@@ -5394,25 +5427,39 @@ describe("issue helper release gate", () => {
     }
   });
 
-  it("moves to 待验收 when the helper summary reports a release", async () => {
-    const { h, dir, queue, markDoneCalls } = helperHarness("已上测试环境：修复客服提示", true);
+  it("does not send the acceptance card from the helper before the final reply", async () => {
+    const { h, dir, queue, markDoneCalls, progress } = helperHarness("已发布到生产环境：修复客服提示", true);
     try {
       await queue();
       await h.dispatch.drainIssueOutbox();
-      assert.equal(markDoneCalls(), 1);
-      assert.equal(h.cards.length, 1);
+      assert.equal(markDoneCalls(), 0);
+      assert.equal(h.cards.length, 0);
+      assert.deepEqual(progress, ["已发布到生产环境：修复客服提示"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("does not gate the helper when the release requirement is off", async () => {
-    const { h, dir, queue, markDoneCalls } = helperHarness("代码改完了，单测通过", false);
+  it("keeps a test-release helper summary in 处理中", async () => {
+    const { h, dir, queue, markDoneCalls } = helperHarness("已上测试环境：修复客服提示", true);
     try {
       await queue();
       await h.dispatch.drainIssueOutbox();
-      assert.equal(markDoneCalls(), 1);
-      assert.equal(h.cards.length, 1);
+      assert.equal(markDoneCalls(), 0);
+      assert.equal(h.cards.length, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps helper output as progress when the release requirement is off too", async () => {
+    const { h, dir, queue, markDoneCalls, progress } = helperHarness("代码改完了，单测通过", false);
+    try {
+      await queue();
+      await h.dispatch.drainIssueOutbox();
+      assert.equal(markDoneCalls(), 0);
+      assert.equal(h.cards.length, 0);
+      assert.deepEqual(progress, ["代码改完了，单测通过"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

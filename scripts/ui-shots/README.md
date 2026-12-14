@@ -42,7 +42,7 @@ node scripts/ui-shots.mjs run --base main
 | `shoot` | 拍当前加载着的插件，写到 `--tag` 指的目录（默认 `latest`）；有问题或出错时以 1 退出 |
 | `start`、`stop`、`status` | 隔离实例和无头 Chrome：起、停、看 |
 | `init` | 建实例的目录和配置 |
-| `seed` | 建假数据：`--fixture demo-shop`，`--conflict` 留一个没解决的合并 |
+| `seed` | 建假数据：`--fixture demo-shop,lark-bot`，`--conflict` 留一个没解决的合并 |
 | `use` | 把配置指到插件的目录：`--plugin paseo-git`（本检出的）或 `--plugin paseo-git=/别处的/paseo-git` |
 | `workspace` | 给面板导览建工作区（面板所在的那个）；有了就不重做 |
 | `reload <插件 id>` | 插件代码改了之后，在隔离实例里 reload 它 |
@@ -72,7 +72,7 @@ export default {
   id: "paseo-git",
   kind: "panel",                 // "panel"：工作区里的面板；"screen"：插件自己的页面
   workspace: "demo-shop",        // panel 必填：面板所在工作区的文件夹（假 HOME 的 Projects 下）
-  fixtures: ["demo-shop"],       // 要先建的假数据
+  fixtures: ["demo-shop"],       // 要先建的假数据，可用 demo-shop、lark-bot
   ready: /perf: 首屏只加载当前路由的代码|…/.source,   // 画出来之后它说的话：正则的 source（/…/.source，不带两头的斜杠）
   // kind: "screen" 的导览用 entry 代替 workspace：侧栏里入口的名字。
   // sizes: [[1280, 860], [400, 860]]、themes: ["light", "dark"] 可以不写。

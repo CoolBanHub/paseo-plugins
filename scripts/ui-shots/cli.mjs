@@ -4,6 +4,7 @@ import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { demoShop } from "./fixtures/demo-shop.mjs";
+import { larkBot } from "./fixtures/lark-bot.mjs";
 import { init, layout, pluginId, reload, start, status, stop, teardown, tools } from "./instance.mjs";
 import { compareHtml, compareMd, galleryHtml, indexMd, introduced, totals } from "./report.mjs";
 import { ensureWorkspace, shoot } from "./shoot.mjs";
@@ -164,8 +165,13 @@ export function baseline(root, place, tours, { base = "main", fresh = false } = 
 function seed(place, names, { conflict = false } = {}) {
   mkdirSync(place.dir, { recursive: true });
   for (const name of names) {
-    if (name !== "demo-shop") throw new Error(`没有叫 ${name} 的假数据（只有 demo-shop）`);
-    console.log(`假数据：${demoShop(place, { conflict })}`);
+    if (name === "demo-shop") {
+      console.log("假数据：" + demoShop(place, { conflict }));
+    } else if (name === "lark-bot") {
+      console.log("假数据：" + larkBot(place));
+    } else {
+      throw new Error("没有叫 " + name + " 的假数据（有 demo-shop、lark-bot）");
+    }
   }
 }
 

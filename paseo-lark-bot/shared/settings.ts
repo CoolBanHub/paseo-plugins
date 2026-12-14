@@ -393,10 +393,10 @@ export const chatBindingSchema = z.object({
   /** Run a one-shot model gate before recording a new topic. */
   issueAiClassify: z.boolean().default(true),
   /**
-   * Only a change that already reached the test or production environment may
-   * become 待验收 automatically. Gates every automatic path (completed-turn
-   * review, ambient comments, the helper); a finished-but-unreleased answer
-   * keeps 处理中. `/issue done` stays the human override.
+   * Only a change that already reached production may become 待验收
+   * automatically. Gates every automatic path (completed-turn review,
+   * ambient comments, the helper); test/staging releases keep 处理中.
+   * The explicit /issue done command stays the human override.
    */
   issueRequireRelease: z.boolean().default(true),
   /** Let the model advance 待处理/处理中 → 待验收 from comments and completed turns. */

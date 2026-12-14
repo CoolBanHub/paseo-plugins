@@ -273,14 +273,14 @@ export function IssuesSection({ ctx }: { ctx: BindingContext }) {
               onChange={(issueAiClassify) => patch({ issueAiClassify })}
             />
             <Toggle
-              label="发布后才可验收"
-              hint="只有明确报告已发布到测试或生产环境（已上测试、已发布到生产、发布完成等）才会自动转待验收并发验收卡片；只改完代码、测试/构建通过、已合并不算，保持处理中。覆盖轮次回答、评论和 helper 三条路径；可用 /issue done 人工兜底"
+              label="生产发布后才可验收"
+              hint="只有明确报告改动已发布到生产环境才会自动转待验收并发卡片；测试/预发不触发，只改完代码、测试/构建通过或已合并也不触发。轮次或评论出现该信号后会由 AI 复核；helper 只记进展，不会提前发卡；/issue done 仍可人工强制标记"
               value={chat.issueRequireRelease}
               onChange={(issueRequireRelease) => patch({ issueRequireRelease })}
             />
             <Toggle
               label="AI 判断是否可验收"
-              hint="评论或每轮最终回答出现完成/发布信号时，AI 判断是否真的可验收（开启「发布后才可验收」时即是否已发布到测试或生产）；只设计/讨论方案不会发验收卡片。AI 失败时保持处理中，可用 /issue done 兜底；已修复/已发布仍需人确认"
+              hint="评论或每轮最终回答出现完成/发布信号时，AI 判断是否真的可验收（开启「生产发布后才可验收」时即是否已发布到生产）；只设计/讨论方案不会发验收卡片。AI 失败时保持处理中，可用 /issue done 兜底；已修复/已发布仍需人确认"
               value={chat.issueAiStatusReview}
               onChange={(issueAiStatusReview) => patch({ issueAiStatusReview })}
             />
@@ -420,7 +420,7 @@ export function IssuesSection({ ctx }: { ctx: BindingContext }) {
           <Text style={{ ...type.small, color: c.muted }}>
             {"· 待处理：新话题已登记，还没人 @ 机器人处理。"}
             {"\n· 处理中：机器人或人正在处理。"}
-            {"\n· 待验收：改动已发布到测试或生产环境（或人工标记），已发验收卡片；卡片上可直接验收，也可以先执行动作（如发布）再验收。"}
+            {"\n· 待验收：改动已发布到生产环境（或人工标记），已发验收卡片；卡片上可直接验收，也可以先执行处理动作再验收。"}
             {"\n· 已修复：提出人验收通过，但不代表已发布。"}
             {"\n· 已发布：已上线，可在话题里发 /issue release 标记。"}
           </Text>

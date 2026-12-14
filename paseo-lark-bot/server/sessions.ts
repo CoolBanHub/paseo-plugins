@@ -181,18 +181,22 @@ function defaultSystemPrompt(
   const parts = [DEFAULT_TOPIC_SYSTEM_PROMPT];
   if (issueHelperPath && issueTracking) {
     // Mirrors the plugin-side gate: with a release required, a `done` whose
-    // summary does not say the change reached test/production is ignored.
+    // summary does not say the change reached production is ignored.
     parts.push(
       "\n\n### 问题跟踪\n" +
         "本会话已开启问题跟踪。" +
+        "产品问题可能涉及小程序/H5、多个应用、测试/预发/生产等不同目标；处理前先根据对话和可读证据核对产品、版本、应用及环境。只在缺少的关键信息会改变操作范围时一次性询问，不要先按猜测执行再补问。\n" +
         (issueRequireRelease
-          ? "**只有在你确认修改已经发布到测试环境或生产环境之后**"
+          ? "测试或预发环境发布后只请相关人员先行验证，保持「处理中」，不要发最终验收请求。生产发布必须等用户在话题里明确要求；发布完成并核实后，在回复和 done 摘要里明确写「已发布到生产环境（具体环境名）」，插件才会通知提出人做最终验收。\n"
+          : "") +
+        (issueRequireRelease
+          ? "**只有在你确认修改已经发布到生产环境之后**"
           : "**只有在你确认代码/配置已改完，并完成必要的验证之后**") +
         "，才运行：\n" +
-        `  ${issueHelperPath} done --summary "一句话说明改了什么${issueRequireRelease ? "、发布到了哪个环境" : ""}"\n` +
+        `  ${issueHelperPath} done --summary "一句话说明改了什么${issueRequireRelease ? "、已发布到生产环境" : ""}"\n` +
         "这只会把记录推进到「待验收」，不会标记「已修复」；提出人会在卡片上确认。\n" +
         (issueRequireRelease
-          ? "只是回答问题、给建议，或代码写完但还没发布时，不要调用。"
+          ? "只是回答问题、给建议、测试/预发已发布但生产尚未发布时，不要调用。"
           : "只是回答问题、给建议或还没有实际修改时，不要调用。"),
     );
   }

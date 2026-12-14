@@ -2,7 +2,7 @@ import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import type { LarkCardActionEvent, LarkMessageEvent, LarkReactionEvent } from "./lark-events.ts";
 import { normalizeReactionEvent, type NormalizedReactionEvent } from "./lark-events.ts";
 import { reviewConsultationWithModel } from "./issue-classifier.ts";
-import { mentionsRelease, reviewIssueStatusWithModel } from "./issue-status-reviewer.ts";
+import { mentionsProductionRelease, reviewIssueStatusWithModel } from "./issue-status-reviewer.ts";
 import {
   addReaction,
   listChatBots,
@@ -469,7 +469,7 @@ const QUESTION_DONE_NOTE = "✅ 已提交选择：";
 const QUESTION_UNAUTHORIZED_NOTE = "只有该会话白名单内的成员可以回答这个问题。";
 /**
  * Cheap local prefilter before spending a model call on a comment. Only used
- * when the binding does not require a release; then `mentionsRelease` is the
+ * when the binding does not require a release; then `mentionsProductionRelease` is the
  * stronger signal.
  */
 const ISSUE_STATUS_HINT =
@@ -1593,8 +1593,8 @@ export function createDispatcher(options: DispatcherOptions) {
     const text = extractPrompt(event).trim();
     if (!text || text.startsWith("/")) return;
     // Under the release gate "改完了" is not a signal: only a reported
-    // release to test/production may move the record.
-    if (binding.issueRequireRelease ? !mentionsRelease(text) : !ISSUE_STATUS_HINT.test(text)) {
+    // production release may move the record.
+    if (binding.issueRequireRelease ? !mentionsProductionRelease(text) : !ISSUE_STATUS_HINT.test(text)) {
       return;
     }
     const topicKey = topicKeyFor(event);
@@ -1864,10 +1864,10 @@ export function createDispatcher(options: DispatcherOptions) {
       return;
     }
     const requireRelease = binding?.issueRequireRelease ?? true;
-    // With the release gate on, only a reported release is a signal; the old
-    // completion wording (已修复/已完成/测试通过) no longer reaches the model.
+    // With the release gate on, only a reported production release is a signal;
+    // the old completion wording (已修复/已完成/测试通过) no longer reaches the model.
     const acceptable = requireRelease
-      ? mentionsRelease(text)
+      ? mentionsProductionRelease(text)
       : Boolean(text && ISSUE_STATUS_HINT.test(text));
     if (binding?.issueAiStatusReview) {
       // A turn that never claims completion (design, analysis, questions)
@@ -1920,7 +1920,7 @@ export function createDispatcher(options: DispatcherOptions) {
       } finally {
         issueStatusReviewing.delete(current.recordId);
       }
-    } else if (requireRelease && !mentionsRelease(text)) {
+    } else if (requireRelease && !mentionsProductionRelease(text)) {
       // Without the model the local signal is the only gate: unreleased work
       // stays 处理中 even though the turn completed.
       log(`本轮回答没有发布信号，保持处理中：${text?.slice(0, 60) ?? ""}`);
@@ -4358,40 +4358,32 @@ export function createDispatcher(options: DispatcherOptions) {
       log("问题跟踪未启用，忽略 helper 请求");
       return;
     }
-    const cliPath = cliPathFor(values);
-    if (!cliPath) return;
     const current = tracker.recordForTopic(request.chatId, request.topicKey);
     if (!current) {
       log("问题 helper 找不到对应记录，忽略");
       return;
     }
-    // Repeated helper calls must not resend the acceptance card; the first
-    // transition is the one that matters.
-    if (current.status !== "处理中" && current.status !== "待处理") return;
-    if (binding.issueRequireRelease && !mentionsRelease(request.summary)) {
-      // Finished code is not a release. Keep the status; the turn-end review
-      // decides once the final answer is in the topic.
-      log(`问题 helper 摘要没有发布信号，保持${current.status}：${request.summary ?? "（空）"}`);
-      tracker.updateProgress({
-        chatId: request.chatId,
-        topicKey: request.topicKey,
-        summary: request.summary,
-        values,
-      });
+    if (
+      current.status !== "处理中" &&
+      current.status !== "待处理" &&
+      current.status !== "待验收"
+    ) {
       return;
     }
-    const updated = await tracker.markDone({
+    if (binding.issueRequireRelease && !mentionsProductionRelease(request.summary)) {
+      log("问题 helper 摘要没有生产发布信号，保留在处理中：" + (request.summary ?? "（空）"));
+    }
+    // Keep helper output as progress only. Sending a card here can notify the
+    // requester before the agent's final reply lands. Turn-end review owns the
+    // single status transition and acceptance card.
+    tracker.updateProgress({
       chatId: request.chatId,
       topicKey: request.topicKey,
       summary: request.summary,
+      agentId: sessions.agentIdForTopic(request.topicKey),
       values,
     });
-    if (updated) {
-      await sendIssueAcceptanceCard(cliPath, values, updated, request.topicKey, request.summary, {
-        binding,
-      });
-      log(`问题已转待验收：${updated.title}`);
-    }
+    log("问题 helper 已记录进展，等待本轮最终回复后统一判断验收：" + current.title);
   }
 
   const issueOutboxWatcher = options.issueOutboxDir
