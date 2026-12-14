@@ -324,11 +324,46 @@ export class DshSkillsService {
   }
 
   /**
+   * Asks every live session for the skills it resolves now, so the list shown
+   * with no session carries what their dsh has installed since. A session
+   * whose process is closing or whose bridge does not answer leaves the list
+   * as it was; the others' answers still count.
+   */
+  private async refreshLive(): Promise<void> {
+    await Promise.allSettled([...this.sessions].map(async ([sessionId, session]) => {
+      this.rememberLive(sessionId, await session.list());
+    }));
+  }
+
+  /** Keeps a live session's answer the way the bridge's own report is kept. */
+  private rememberLive(sessionId: string, state: DshSkillsState): void {
+    this.remember(sessionId, this.directories.get(sessionId), {
+      // The list a hosted session answers with is already the one it shows,
+      // with each skill's switch applied; dsh offers more than `active` says
+      // only when the plugin itself switched the skill off.
+      skills: state.skills.map((skill) => ({
+        name: skill.name,
+        description: skill.description,
+        source: skill.source,
+        path: skill.location || undefined,
+        modelInvocable: skill.active || !skill.enabled,
+        userInvocable: true,
+      })),
+      injected: state.injected,
+      supported: state.supported,
+    });
+  }
+
+  /**
    * A session's skills. One whose process is closed shows what its dsh
    * resolved when it was last open, or what a session in its directory did;
    * with neither, and for the settings screen, what sessions have reported.
+   * A settings-screen list asked to `refresh` first asks every live session
+   * for the skills it resolves now, so a skill installed since shows without
+   * reopening a session.
    */
-  async list(sessionId?: string): Promise<DshSkillsListResult> {
+  async list(sessionId?: string, options: { refresh?: boolean } = {}): Promise<DshSkillsListResult> {
+    if (sessionId === undefined && options.refresh === true) await this.refreshLive();
     const session = sessionId === undefined ? undefined : this.sessions.get(sessionId);
     if (session) {
       try {

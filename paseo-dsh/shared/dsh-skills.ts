@@ -39,7 +39,7 @@ const skillsResult = z.object({
   live: z.boolean(),
 });
 
-const listInput = z.object({
+const targetInput = z.object({
   /** The Paseo session id; omit for the settings screen. */
   sessionId: z.string().optional(),
 });
@@ -47,13 +47,19 @@ const listInput = z.object({
 /** The skills a session's dsh resolves, or without a session the ones sessions have reported. */
 export const listDshSkillsRpc = defineRpc({
   name: "dsh.skills.list",
-  input: listInput,
+  input: targetInput.extend({
+    /**
+     * Ask every live dsh session what it resolves now before answering; only
+     * a list with no session needs it, one with a session already asks it.
+     */
+    refresh: z.boolean().optional(),
+  }),
   output: skillsResult,
 });
 
 /** Replaces the skills switched off for every dsh session. */
 export const saveDshSkillsRpc = defineRpc({
   name: "dsh.skills.save",
-  input: listInput.extend({ disabled: z.array(dshSkillNameSchema).max(2000) }),
+  input: targetInput.extend({ disabled: z.array(dshSkillNameSchema).max(2000) }),
   output: skillsResult,
 });

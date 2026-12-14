@@ -28,7 +28,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(listDshSkillsRpc, async (input) => {
     try {
-      return { ok: true as const, error: null, ...(await skills.list(input.sessionId)) };
+      return { ok: true as const, error: null, ...(await skills.list(input.sessionId, { refresh: input.refresh === true })) };
     } catch (error) {
       return failed(error);
     }

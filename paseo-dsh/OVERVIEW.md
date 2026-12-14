@@ -244,7 +244,11 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
     settings screen are one list: the skills the session's dsh resolves,
     grouped by the source dsh reports (project and user `.agents/skills` and
     `.dsh/skills`, custom, dsh's bundled and runtime skills), with a switch
-    per skill, a search box and all-at-once actions. Each row has the skill's
+    per skill, a search box, a 「刷新」 button and all-at-once actions. 刷新
+    reads the list again: with no session open, it first asks every live dsh
+    session for the skills it resolves now, so a skill installed since shows
+    without reopening a session; with no live session it re-reads what
+    sessions have reported. Each row has the skill's
     name, location and description on the left and its switch on the right,
     named after the skill for assistive technology. A switch moves when it is
     pressed and the switched-off list is saved right after it; switches

@@ -65,10 +65,11 @@ function SkillsPane({ target, dialog = false }: { target: SkillsTarget; dialog?:
   const [loadFailure, setLoadFailure] = useState<string | null>(null);
   const [saveFailure, setSaveFailure] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (refresh = false) => {
     try {
-      const result = await listRpc(target);
+      const result = await listRpc(refresh ? { ...target, refresh } : target);
       if (result.ok) {
         setListing(result);
         setLoadFailure(null);
@@ -84,6 +85,16 @@ function SkillsPane({ target, dialog = false }: { target: SkillsTarget; dialog?:
 
   useEffect(() => {
     void reload();
+  }, [reload]);
+
+  /** Reads the list again; a settings-screen list also asks the live sessions for their skills. */
+  const refresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await reload(true);
+    } finally {
+      setRefreshing(false);
+    }
   }, [reload]);
 
   /** Writes the whole switched-off list, showing the result before dsh confirms it. */
@@ -190,13 +201,26 @@ function SkillsPane({ target, dialog = false }: { target: SkillsTarget; dialog?:
       {saveFailure ? <Notice tone="danger">{`保存失败：${saveFailure}`}</Notice> : null}
       {toolbar ? (
         <>
-          <SearchField
-            value={query}
-            onChange={setQuery}
-            placeholder="搜索 skills…"
-            label="搜索 skills"
-            autoFocus={dialog}
-          />
+          {/* The list's own read action sits with the search box, leaving the count line to the bulk switches. */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <SearchField
+                value={query}
+                onChange={setQuery}
+                placeholder="搜索 skills…"
+                label="搜索 skills"
+                autoFocus={dialog}
+              />
+            </View>
+            <Button
+              size="sm"
+              icon="RefreshCw"
+              label="刷新"
+              busy={refreshing}
+              disabled={!loaded}
+              onPress={() => { void refresh(); }}
+            />
+          </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             {loaded ? (
               <Text numberOfLines={1} style={{ ...type.small, ...nums, color: c.muted, flex: 1 }}>

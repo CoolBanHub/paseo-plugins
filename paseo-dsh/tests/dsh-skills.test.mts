@@ -150,6 +150,49 @@ test("a session is read through its connector while it is hosted, and from the r
   await assert.rejects(service.list("paseo-2"), /会话尚未就绪/);
 });
 
+test("a settings refresh asks every live session and keeps what they answer", async () => {
+  const service = new DshSkillsService(join(home, "refresh", "skills.json"));
+  service.locate("paseo-1", "/work/refresh");
+  let listed = [docs];
+  let calls = 0;
+  const remove = service.host("paseo-1", {
+    list: async () => {
+      calls += 1;
+      return { skills: sessionSkillViews(service.disabled(), listed), injected: true, supported: true };
+    },
+  });
+  // A session whose bridge does not answer does not fail the refresh.
+  service.locate("paseo-2", "/work/refresh");
+  const removeFailing = service.host("paseo-2", { list: async () => { throw new Error("会话尚未就绪，暂时读不到 skills"); } });
+
+  // Without asking, the settings screen shows only what was reported.
+  assert.deepEqual(await service.list(), { skills: [], injected: null, supported: true, live: false });
+  assert.equal(calls, 0);
+
+  // A skill installed since the session opened is what its dsh resolves now.
+  listed = [docs, mail];
+  const refreshed = await service.list(undefined, { refresh: true });
+  assert.equal(calls, 1);
+  assert.deepEqual(refreshed.skills.map(({ name, enabled, active }) => [name, enabled, active]), [
+    ["lark-doc", true, true],
+    ["lark-mail", true, true],
+  ]);
+  assert.deepEqual([refreshed.injected, refreshed.supported, refreshed.live], [null, true, false]);
+
+  // What the live session answered is kept for its closed session and directory.
+  assert.deepEqual((await service.list("paseo-1")).skills.map(({ name }) => name), ["lark-doc", "lark-mail"]);
+  removeFailing();
+  assert.equal((await service.list("paseo-2")).skills.length, 2, "the session of that directory shows it too");
+
+  // A list with a session is asked for that session anyway; the flag repeats nothing.
+  assert.equal((await service.list("paseo-1", { refresh: true })).live, true);
+  assert.equal(calls, 3);
+  remove();
+  // A live session that just answered, removed: the refresh keeps the last list.
+  const again = await service.list(undefined, { refresh: true });
+  assert.deepEqual(again.skills.map(({ name }) => name), ["lark-doc", "lark-mail"]);
+});
+
 test("a session whose process is closed shows what its dsh resolved when it was last open", async () => {
   const service = new DshSkillsService(join(home, "closed", "skills.json"));
   const reported = { skills: [], injected: null, supported: true, live: false };
