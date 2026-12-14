@@ -4187,7 +4187,7 @@ describe("completion mentions", () => {
     return values;
   }
 
-  it("mentions the trigger sender as a separate text message", async () => {
+  it("mentions the trigger sender inside the answer itself", async () => {
     const h = makeHarness(mentionValues("sender"), {
       readThreadRootDetail: async (_cli, messageId) =>
         messageId === "om_mention"
@@ -4201,11 +4201,13 @@ describe("completion mentions", () => {
     h.dispatch.handleTurnEnded(turnEnded("agent-1", "看完了"));
     await flush();
 
-    assert.equal(h.replies.length, 2, "answer + completion mention");
+    assert.equal(h.replies.length, 1, "answer and mention share one reply");
     assert.equal(h.replies[0]?.format, "markdown");
-    assert.equal(h.replies[1]?.format, "text");
-    assert.match(h.replies[1]?.text ?? "", /<at user_id="ou_user">张三<\/at>/);
-    assert.match(h.replies[1]?.text ?? "", /已完成/);
+    assert.match(h.replies[0]?.text ?? "", /看完了/);
+    assert.match(h.replies[0]?.text ?? "", /<at user_id="ou_user">张三<\/at> 已完成，结果见上方回复。/);
+    const position = (h.replies[0]?.text ?? "").indexOf("看完了");
+    const mentionPosition = (h.replies[0]?.text ?? "").indexOf("<at user_id=");
+    assert.ok(position >= 0 && mentionPosition > position, "mention rides at the end of the answer");
   });
 
   it("says 已回复 instead of 已完成 when the turn awaits approval", async () => {
@@ -4223,9 +4225,9 @@ describe("completion mentions", () => {
     );
     await flush();
 
-    assert.equal(h.replies.length, 2, "answer + completion mention");
-    assert.match(h.replies[1]?.text ?? "", /已回复/);
-    assert.ok(!h.replies[1]?.text.includes("已完成"), "must not claim completion before the work starts");
+    assert.equal(h.replies.length, 1, "answer and mention share one reply");
+    assert.match(h.replies[0]?.text ?? "", /已回复，结果见上方回复。/);
+    assert.ok(!h.replies[0]?.text.includes("已完成"), "must not claim completion before the work starts");
   });
 
   it("mentions the topic starter rather than a later replier", async () => {

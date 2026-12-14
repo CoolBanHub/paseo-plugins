@@ -3547,6 +3547,8 @@ export function createDispatcher(options: DispatcherOptions) {
     values: BotValues,
     format: ReplyFormat,
     footer?: string,
+    /** Completion mention paragraph; pinned to the final part after split/clip. */
+    suffix?: string,
   ): Promise<boolean> {
     const body = footer ? text + "\n\n" + footer : text;
     let chunks: string[];
@@ -3571,8 +3573,11 @@ export function createDispatcher(options: DispatcherOptions) {
     const total = chunks.length;
     for (let index = 0; index < total; index += 1) {
       const chunk = chunks[index] ?? "";
-      const part = total > 1 ? chunk + `\n\n（${index + 1}/${total}）` : chunk;
+      let part = total > 1 ? chunk + `\n\n（${index + 1}/${total}）` : chunk;
       if (!part.trim() && total > 1) continue;
+      if (index === total - 1 && suffix) {
+        part = part.trimEnd() + (part.trim() ? "\n\n" : "") + suffix;
+      }
       const ok = await sendPart(cliPath, messageId, part, values, format, index);
       if (!ok) return false;
     }
@@ -3747,13 +3752,14 @@ export function createDispatcher(options: DispatcherOptions) {
   }
 
   /**
-   * Send a short text mention after the answer. Feishu only delivers mention
-   * notifications for text messages, not post/card, so this is a separate
-   * message; the answer keeps its configured markdown/post format.
+   * Build the completion mention appended to the end of the answer itself, so
+   * one bubble carries both the result and the @. App bots trigger mention
+   * notifications from text and post (markdown replies are post) alike, so the
+   * answer keeps its configured format and no separate reminder is needed.
+   * Returns null when nothing should be mentioned.
    */
-  async function sendCompletionMention(options: {
+  async function completionMentionSuffix(options: {
     cliPath: string;
-    values: BotValues;
     binding: BotValues["chats"][number];
     chatId: string;
     topicKey: string | null;
@@ -3761,10 +3767,10 @@ export function createDispatcher(options: DispatcherOptions) {
     outcome: TurnOutcome;
     /** The answer still asks the user to approve the start, not a fix. */
     awaitingConfirmation?: boolean;
-  }): Promise<void> {
+  }): Promise<string | null> {
     const mode = options.binding.mentionOnReply;
-    if (mode === "off") return;
-    if ((chatTypes.get(options.chatId) ?? "p2p") !== "group") return;
+    if (mode === "off") return null;
+    if ((chatTypes.get(options.chatId) ?? "p2p") !== "group") return null;
 
     const candidates: { openId: string; name: string | null; isBot: boolean }[] = [];
     const add = (candidate: { openId: string; name: string | null; isBot: boolean } | undefined): void => {
@@ -3793,7 +3799,7 @@ export function createDispatcher(options: DispatcherOptions) {
         }
       }
     }
-    if (candidates.length === 0) return;
+    if (candidates.length === 0) return null;
 
     // The trigger's name lookup starts after enqueue; give it a short window
     // so a fast turn can still mention the real display name.
@@ -3818,7 +3824,7 @@ export function createDispatcher(options: DispatcherOptions) {
         mentionWarningLogged = true;
         log("没有解析到发送者姓名，跳过完成 @（检查消息读取权限）");
       }
-      return;
+      return null;
     }
 
     const tags = targets
@@ -3832,14 +3838,7 @@ export function createDispatcher(options: DispatcherOptions) {
           : options.awaitingConfirmation
             ? "已回复，结果见上方回复。"
             : "已完成，结果见上方回复。";
-    const ok = await send(
-      options.cliPath,
-      options.messageId,
-      tags + " " + status,
-      options.values,
-      "text",
-    );
-    if (!ok) log("发送完成提醒失败");
+    return tags + " " + status;
   }
 
   /**
@@ -3942,7 +3941,22 @@ export function createDispatcher(options: DispatcherOptions) {
         usage: meta.outcome.usage ?? null,
       });
     }
-    const sent = await send(cliPath, messageId, body, values, format, footer);
+    // Guest answers never @ anyone: the room already knows who asked, and the
+    // owner's mention preference was not written for guest turns. The mention
+    // is resolved before sending so it rides at the end of the answer bubble.
+    const mention =
+      meta && binding && !isGuestTopicKey(meta.topicKey ?? topicKey)
+        ? await completionMentionSuffix({
+            cliPath,
+            binding,
+            chatId,
+            topicKey: meta.topicKey ?? topicKey,
+            messageId,
+            outcome: meta.outcome,
+            awaitingConfirmation,
+          })
+        : null;
+    const sent = await send(cliPath, messageId, body, values, format, footer, mention ?? undefined);
     if (sent && binding && meta && !guestTopic && values.attachmentSend && meta.outcome.outcome === "completed") {
       let presented = meta.outcome.presentedFiles ?? [];
       if (presented.length === 0 && options.fetchPresentedFiles && meta.outcome.agentId) {
@@ -3962,20 +3976,6 @@ export function createDispatcher(options: DispatcherOptions) {
           paths: presented,
         });
       }
-    }
-    // Guest answers never @ anyone: the room already knows who asked, and the
-    // owner's mention preference was not written for guest turns.
-    if (sent && meta && binding && !isGuestTopicKey(meta.topicKey ?? topicKey)) {
-      await sendCompletionMention({
-        cliPath,
-        values,
-        binding,
-        chatId,
-        topicKey: meta.topicKey ?? topicKey,
-        messageId,
-        outcome: meta.outcome,
-        awaitingConfirmation,
-      });
     }
     const issueTopicKey = meta?.topicKey ?? topicKey;
     if (sent && meta && issueTopicKey) {
