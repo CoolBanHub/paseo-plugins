@@ -247,8 +247,12 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
     per skill, a search box, a 「刷新」 button and all-at-once actions. 刷新
     reads the list again: with no session open, it first asks every live dsh
     session for the skills it resolves now, so a skill installed since shows
-    without reopening a session; with no live session it re-reads what
-    sessions have reported. Each row has the skill's
+    without reopening a session, and it drops every remembered skill whose
+    instruction file is gone from both the reported list and the
+    switched-off list, so an uninstalled skill disappears even with no live
+    session (a name only switched off and never reported stays, so it can be
+    switched on again); with no live session it re-reads what sessions have
+    reported. Each row has the skill's
     name, location and description on the left and its switch on the right,
     named after the skill for assistive technology. A switch moves when it is
     pressed and the switched-off list is saved right after it; switches

@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AcpVendorUpdate } from "@getpaseo/plugin/server/acp";
@@ -98,6 +98,27 @@ export function abbreviateHome(path: string): string {
   return path === home || path.startsWith(home + "/") ? `~${path.slice(home.length)}` : path;
 }
 
+/** The absolute path of a skill location the list wrote with `~`; undefined when it is neither. */
+function absoluteLocation(location: string): string | undefined {
+  if (location === "~") return homeDirectory();
+  if (location.startsWith("~/")) return join(homeDirectory(), location.slice(2));
+  return location.startsWith("/") ? location : undefined;
+}
+
+/** True when a skill's instruction file is gone; an unreadable path is not called gone. */
+export function skillFileGone(location: string): boolean {
+  if (!location) return false;
+  const path = absoluteLocation(location);
+  if (!path) return false;
+  try {
+    statSync(path);
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR";
+  }
+}
+
 function write(file: string, value: SkillsFile): void {
   // The list can be changed before any dsh session has created the directory.
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -194,6 +215,28 @@ export class DshSkillsStore {
   /** Replaces the switched-off skills; what sessions reported about each skill stays. */
   save(disabled: readonly string[]): void {
     write(this.file, { ...this.read(), disabled: [...new Set(disabled)].slice(0, LIST_MAX) });
+  }
+
+  /**
+   * Drops what sessions reported whose instruction file has disappeared, so a
+   * refresh no longer lists an uninstalled skill. A name only switched off and
+   * never reported stays, so it can be switched on again.
+   */
+  pruneMissing(): string[] {
+    const current = this.read();
+    const gone = new Set<string>();
+    for (const [name, known] of Object.entries(current.known)) {
+      if (skillFileGone(known.location)) gone.add(name);
+    }
+    if (gone.size === 0) return [];
+    const known = { ...current.known };
+    for (const name of gone) delete known[name];
+    write(this.file, {
+      version: 1,
+      disabled: current.disabled.filter((name) => !gone.has(name)),
+      known,
+    });
+    return [...gone];
   }
 
   /** Records what a session listed; true when the file changed. */
@@ -354,20 +397,42 @@ export class DshSkillsService {
     });
   }
 
+  /** Drops remembered skills whose instruction file has disappeared since. */
+  private pruneMissing(): void {
+    const gone = new Set(this.store.pruneMissing());
+    const prune = (snapshot: DshSkillsSnapshot): DshSkillsSnapshot => {
+      const offered = snapshot.offered.filter((skill) => !gone.has(skill.name) && !skillFileGone(skill.path ?? ""));
+      return offered.length === snapshot.offered.length ? snapshot : { ...snapshot, offered };
+    };
+    for (const [sessionId, snapshot] of this.snapshots) this.snapshots.set(sessionId, prune(snapshot));
+    for (const [directory, snapshot] of this.byDirectory) this.byDirectory.set(directory, prune(snapshot));
+  }
+
   /**
    * A session's skills. One whose process is closed shows what its dsh
    * resolved when it was last open, or what a session in its directory did;
    * with neither, and for the settings screen, what sessions have reported.
-   * A settings-screen list asked to `refresh` first asks every live session
-   * for the skills it resolves now, so a skill installed since shows without
+   * A list asked to `refresh` first asks every live session for the skills it
+   * resolves now (with no session open), then drops skills whose instruction
+   * file is gone, so a skill installed or uninstalled since shows without
    * reopening a session.
    */
   async list(sessionId?: string, options: { refresh?: boolean } = {}): Promise<DshSkillsListResult> {
-    if (sessionId === undefined && options.refresh === true) await this.refreshLive();
+    if (options.refresh === true) {
+      if (sessionId === undefined) await this.refreshLive();
+      this.pruneMissing();
+    }
     const session = sessionId === undefined ? undefined : this.sessions.get(sessionId);
     if (session) {
       try {
-        return { ...(await session.list()), live: true };
+        const state = await session.list();
+        if (options.refresh === true) {
+          // The bridge may have reported a skill whose file vanished before
+          // dsh's watcher settled; refresh checks the files as it answers.
+          this.pruneMissing();
+          return { ...state, skills: state.skills.filter((skill) => !skillFileGone(skill.location)), live: true };
+        }
+        return { ...state, live: true };
       } catch (error) {
         // Asked as the session's process was closing: dsh takes a moment to
         // exit, and its bridge is gone before the connector withdraws. Once it

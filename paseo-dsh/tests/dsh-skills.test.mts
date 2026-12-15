@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   DshSkillsService,
   DshSkillsStore,
@@ -31,10 +31,14 @@ const mail: DshSkillInfo = {
   name: "lark-mail",
   description: "Mail.",
   source: "user-agents",
-  path: "/opt/skills/lark-mail/SKILL.md",
+  path: join(user, ".agents", "skills", "lark-mail", "SKILL.md"),
   modelInvocable: true,
   userInvocable: true,
 };
+for (const skill of [docs, mail]) {
+  mkdirSync(dirname(skill.path!), { recursive: true });
+  writeFileSync(skill.path!, `# ${skill.name}\n`);
+}
 const read = (file: string) => JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
 
 test("a skill name is dsh's own kebab-case grammar", () => {
@@ -83,12 +87,12 @@ test("a list with no session shows what sessions reported, each switched off or 
   assert.equal(service.note([docs]), false, "the same report again writes nothing");
   assert.deepEqual(read(service.file).known, {
     "lark-doc": { description: "Docs.", source: "user-agents", location: "~/.agents/skills/lark-doc/SKILL.md" },
-    "lark-mail": { description: "Mail.", source: "user-agents", location: "/opt/skills/lark-mail/SKILL.md" },
+    "lark-mail": { description: "Mail.", source: "user-agents", location: "~/.agents/skills/lark-mail/SKILL.md" },
   });
   assert.deepEqual(await service.list(), {
     skills: [
       { name: "lark-doc", description: "Docs.", source: "user-agents", location: "~/.agents/skills/lark-doc/SKILL.md", enabled: true, active: true },
-      { name: "lark-mail", description: "Mail.", source: "user-agents", location: "/opt/skills/lark-mail/SKILL.md", enabled: true, active: true },
+      { name: "lark-mail", description: "Mail.", source: "user-agents", location: "~/.agents/skills/lark-mail/SKILL.md", enabled: true, active: true },
     ],
     injected: null,
     supported: true,
@@ -101,7 +105,7 @@ test("a list with no session shows what sessions reported, each switched off or 
   assert.deepEqual(listed.skills, [
     { name: "gone-skill", description: "", source: "", location: "", enabled: false, active: false },
     { name: "lark-doc", description: "Docs.", source: "user-agents", location: "~/.agents/skills/lark-doc/SKILL.md", enabled: false, active: false },
-    { name: "lark-mail", description: "Mail.", source: "user-agents", location: "/opt/skills/lark-mail/SKILL.md", enabled: true, active: true },
+    { name: "lark-mail", description: "Mail.", source: "user-agents", location: "~/.agents/skills/lark-mail/SKILL.md", enabled: true, active: true },
   ]);
   // A session the daemon does not host reads the same way.
   assert.deepEqual(await service.list("paseo-gone"), { ...listed, live: false });
@@ -118,7 +122,7 @@ test("a session's list is the plugin's switches against what its dsh resolves no
   ];
   assert.deepEqual(sessionSkillViews(["lark-doc"], skills), [
     { name: "lark-doc", description: "Docs.", source: "user-agents", location: "~/.agents/skills/lark-doc/SKILL.md", enabled: false, active: false },
-    { name: "lark-mail", description: "Mail.", source: "user-agents", location: "/opt/skills/lark-mail/SKILL.md", enabled: true, active: true },
+    { name: "lark-mail", description: "Mail.", source: "user-agents", location: "~/.agents/skills/lark-mail/SKILL.md", enabled: true, active: true },
     { name: "secret", description: "Kept from the model.", source: "custom", location: "", enabled: true, active: false },
   ]);
   // A name on the list that dsh does not resolve is not a skill of this session.
@@ -193,6 +197,63 @@ test("a settings refresh asks every live session and keeps what they answer", as
   assert.deepEqual(again.skills.map(({ name }) => name), ["lark-doc", "lark-mail"]);
 });
 
+test("a refresh drops skills whose instruction file is gone", async () => {
+  const removedDir = join(user, ".agents", "skills", "insforge-cli");
+  const removedPath = join(removedDir, "SKILL.md");
+  mkdirSync(removedDir, { recursive: true });
+  writeFileSync(removedPath, "# insforge-cli\n");
+  const removed: DshSkillInfo = {
+    name: "insforge-cli",
+    description: "InsForge CLI.",
+    source: "user-agents",
+    path: removedPath,
+    modelInvocable: true,
+    userInvocable: true,
+  };
+  const service = new DshSkillsService(join(home, "prune", "skills.json"));
+  service.locate("paseo-prune", "/work/prune");
+  service.remember("paseo-prune", "/work/prune", { skills: [docs, removed], injected: true, supported: true });
+  await service.save({ sessionId: "paseo-prune", disabled: ["insforge-cli", "never-reported"] });
+  assert.deepEqual((await service.list("paseo-prune")).skills.map(({ name }) => name), ["insforge-cli", "lark-doc"]);
+
+  rmSync(removedDir, { recursive: true, force: true });
+
+  // The settings screen with no live session checks the files sessions remembered.
+  const listed = await service.list(undefined, { refresh: true });
+  assert.deepEqual(listed.skills.map(({ name, enabled }) => [name, enabled]), [
+    ["lark-doc", true],
+    ["never-reported", false],
+  ]);
+  assert.deepEqual(read(service.file).disabled, ["never-reported"], "a switched-off name that vanished is dropped");
+  assert.equal("insforge-cli" in (read(service.file).known as Record<string, unknown>), false);
+  // A closed session no longer shows it either.
+  assert.deepEqual((await service.list("paseo-prune")).skills.map(({ name }) => name), ["lark-doc"]);
+
+  // A session's own refresh checks its files even when the settings refresh did not run first.
+  const secondDir = join(user, ".agents", "skills", "gone-session-skill");
+  const secondPath = join(secondDir, "SKILL.md");
+  mkdirSync(secondDir, { recursive: true });
+  writeFileSync(secondPath, "# gone\n");
+  const second: DshSkillInfo = { ...removed, name: "gone-session-skill", path: secondPath };
+  service.remember("paseo-prune", "/work/prune", { skills: [docs, second], injected: true, supported: true });
+  rmSync(secondDir, { recursive: true, force: true });
+  const closed = await service.list("paseo-prune", { refresh: true });
+  assert.deepEqual(closed.skills.map(({ name }) => name), ["lark-doc"]);
+  assert.equal("gone-session-skill" in (read(service.file).known as Record<string, unknown>), false);
+
+  // A live session whose bridge still reports a vanished skill filters it on refresh.
+  const liveService = new DshSkillsService(join(home, "prune-live", "skills.json"));
+  liveService.host("paseo-live", {
+    list: async () => ({
+      skills: sessionSkillViews([], [docs, { ...removed, name: "vanished", path: join(home, "no-such-skill", "SKILL.md") }]),
+      injected: true,
+      supported: true,
+    }),
+  });
+  const live = await liveService.list("paseo-live", { refresh: true });
+  assert.deepEqual(live.skills.map(({ name }) => name), ["lark-doc"]);
+});
+
 test("a session whose process is closed shows what its dsh resolved when it was last open", async () => {
   const service = new DshSkillsService(join(home, "closed", "skills.json"));
   const reported = { skills: [], injected: null, supported: true, live: false };
@@ -210,7 +271,7 @@ test("a session whose process is closed shows what its dsh resolved when it was 
   // A session elsewhere shows what sessions have reported, and still notes what it listed.
   assert.deepEqual(read(service.file).known, {
     "lark-doc": { description: "Docs.", source: "user-agents", location: "~/.agents/skills/lark-doc/SKILL.md" },
-    "lark-mail": { description: "Mail.", source: "user-agents", location: "/opt/skills/lark-mail/SKILL.md" },
+    "lark-mail": { description: "Mail.", source: "user-agents", location: "~/.agents/skills/lark-mail/SKILL.md" },
   });
 
   // A skill switched off since is no longer active; saving reads the closed session back the same way.
