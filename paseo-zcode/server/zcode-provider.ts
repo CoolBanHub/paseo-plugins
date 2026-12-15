@@ -94,10 +94,10 @@ const SKILLS_OFF = "false";
 
 /**
  * The composer setting for skills, drawn by Paseo from the option key. A
- * two-choice select, so the current choice stays on the composer: Paseo
- * draws a toggle for a provider setting as an icon whose state only shows in
- * its tooltip. ZCode builds the skills listing only when the session has the
- * Skill tool.
+ * two-choice select, so the Features sheet spells the current choice out:
+ * Paseo draws a toggle for a provider setting as an icon whose state only
+ * shows in its tooltip. ZCode builds the skills listing only when the session
+ * has the Skill tool.
  */
 const SKILLS_CONTROL = {
   type: "select",

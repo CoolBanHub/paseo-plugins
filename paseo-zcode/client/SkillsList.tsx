@@ -183,7 +183,7 @@ function SkillsPane({ target, dialog = false }: { target: SkillsTarget; dialog?:
 
   let note: Note | null = null;
   if (listing.injected === false) {
-    note = { tone: "warning", text: "这个会话的「注入 Skills」是「Skills 关」，下面的清单不会注入模型；在输入框里改成「Skills 开」后恢复" };
+    note = { tone: "warning", text: "这个会话的「注入 Skills」是「Skills 关」，下面的清单不会注入模型；在输入框的 Features 里改成「Skills 开」后恢复" };
   } else if (listing.injected === null && target.sessionId !== undefined) {
     note = { tone: "info", text: "没找到这个会话的 ZCode 连接，显示的是通用清单，不含项目内的 skills" };
   } else if (listing.pending) {

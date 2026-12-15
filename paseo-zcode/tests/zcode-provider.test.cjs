@@ -531,8 +531,8 @@ test("a session injects skills by default, behind a composer setting", async (t)
   assert.ok(agentOpens(f).every((params) => !("toolDenylist" in params)));
   assert.ok(f.calls("session/send").every((params) => !("toolDenylist" in params)));
   assert.equal(f.config().providerOptions.zcodeSkills, "true");
-  // A select, so the current choice stays on the composer: Paseo draws a
-  // toggle for a provider setting as an icon whose state only shows in a tooltip.
+  // A select, so the Features sheet spells the current choice out: Paseo
+  // draws a toggle for a provider setting as an icon whose state only shows in a tooltip.
   assert.deepEqual(
     f.config().controls.map(({ type, key, label, defaultValue, choices }) => [type, key, label, defaultValue, choices.map((choice) => choice.label)]),
     [["select", "zcodeSkills", "注入 Skills", "true", [composerPillLabel("Skills 开"), composerPillLabel("Skills 关")]]],
@@ -4264,9 +4264,18 @@ test("a subagent's transcript read as its parent closed shows nothing", async (t
   assert.deepEqual(rowIds(f, "sess_subagent_b"), []);
 });
 
-test("composer option labels carry Paseo's CJK width pad without changing the text", () => {
-  assert.equal(composerPillLabel("Skills 开").replace(/\u200b/g, ""), "Skills 开");
-  assert.equal(composerPillLabel("Skills 开"), "Skills 开\u200b");
-  assert.equal(composerPillLabel("自动审查"), "自\u200b动\u200b审\u200b查\u200b");
-  assert.equal(composerPillLabel("Auto review"), "Auto review", "Latin labels already match Paseo's estimate");
+test("composer option labels are padded past the width of any Paseo control row", () => {
+  // Paseo's widest composer layout budgets 7px per code point of the selected
+  // label, and only folds the setting into its Features sheet when that
+  // layout does not fit: the setting alone has to be wider than the row.
+  const padded = composerPillLabel("Skills 开");
+  assert.equal(padded.replace(/\u200b/g, ""), "Skills 开", "the text a reader sees is unchanged");
+  assert.ok(padded.startsWith("Skills 开"), "the padding trails the text, so nothing is inserted inside it");
+  assert.equal(/^[\u200b]*$/.test(padded.slice("Skills 开".length)), true, "only zero-width spaces are added");
+  assert.ok(Array.from(padded).length * 7 >= 4096, "wider than any control row: Paseo caps the composer at 820 CSS px");
+  assert.equal(
+    Array.from(composerPillLabel("Auto review")).length,
+    Array.from(composerPillLabel("Skills 关")).length,
+    "every option is the same length, whichever is selected",
+  );
 });
