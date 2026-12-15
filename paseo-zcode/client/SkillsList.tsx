@@ -72,6 +72,7 @@ function SkillsPane({ target, dialog = false }: { target: SkillsTarget; dialog?:
   const [saveFailure, setSaveFailure] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [polls, setPolls] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
 
   const reload = useCallback(async () => {
     try {
@@ -101,6 +102,17 @@ function SkillsPane({ target, dialog = false }: { target: SkillsTarget; dialog?:
     }, PENDING_POLL_MS);
     return () => clearTimeout(timer);
   }, [listing.pending, polls, reload]);
+
+  /** Reads the list again; a pending session gets fresh follow-up polls. */
+  const refresh = useCallback(async () => {
+    setRefreshing(true);
+    setPolls(0);
+    try {
+      await reload();
+    } finally {
+      setRefreshing(false);
+    }
+  }, [reload]);
 
   /** Writes the whole list of switched-off skills, showing the result before ZCode confirms it. */
   const saver = useMemo(() => createImmediateSave<Change, Listing>({
@@ -197,13 +209,26 @@ function SkillsPane({ target, dialog = false }: { target: SkillsTarget; dialog?:
       {saveFailure ? <Notice tone="danger">{`保存失败：${saveFailure}`}</Notice> : null}
       {toolbar ? (
         <>
-          <SearchField
-            value={query}
-            onChange={setQuery}
-            placeholder="搜索 skills…"
-            label="搜索 skills"
-            autoFocus={dialog}
-          />
+          {/* The list's own read action sits with the search box, leaving the count line to the bulk switches. */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <SearchField
+                value={query}
+                onChange={setQuery}
+                placeholder="搜索 skills…"
+                label="搜索 skills"
+                autoFocus={dialog}
+              />
+            </View>
+            <Button
+              size="sm"
+              icon="RefreshCw"
+              label="刷新"
+              busy={refreshing}
+              disabled={!loaded}
+              onPress={() => { void refresh(); }}
+            />
+          </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             {loaded ? (
               <Text numberOfLines={1} style={{ ...type.small, ...nums, color: c.muted, flex: 1 }}>
