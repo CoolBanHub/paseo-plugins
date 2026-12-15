@@ -96,8 +96,9 @@ the plugin process down with every running dsh session.
 
 ## Project modes
 
-Paseo's native Agent mode selector offers dsh's **标准模式**, **PTC 模式**,
-**极简模式**, and **创造模式**. Each selection mounts the matching dsh
+Paseo's native Agent mode selector offers dsh's **标准**, **PTC**,
+**极简**, and **创造** modes (labeled compactly so the composer pill shows
+the whole mode). Each selection mounts the matching dsh
 agent-preset composition, so PTC changes the tool presentation and Minimal
 and Creator load their dsh-defined tool and prompt sets. Paseo stores the
 selection in the project agent configuration and passes it to the ACP process
@@ -107,8 +108,9 @@ new session to use another mode.
 The dsh permission preset is exposed as a separate **权限** session
 setting. It uses dsh's live permission-preset catalog and service, so changing
 it updates that dsh session's sandbox and approval policy without changing its
-Agent preset. Option labels mirror the dsh desktop app's zh-CN strings
-(仅可查看 / 工作区内修改 / 完全权限) while the underlying values passed to
+Agent preset. Option labels follow the dsh desktop app's zh-CN strings,
+with 工作区内修改 shortened to fit the composer pill
+(仅可查看 / 工作区修改 / 完全权限), while the underlying values passed to
 dsh stay protocol-level (`read-only` / `workspace-write` /
 `danger-full-access`). Paseo remembers the selection by project path and
 applies it to new dsh sessions opened in that project. Paseo persists
@@ -177,7 +179,7 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   channel, so plan review renders the plan in the timeline and accepts
   approve / keep-planning / feedback.
 - Plan mode has no composer toggle — dsh itself enters it only through `/plan`
-  and leaves with `/plan off`, so Paseo does not inject one (the 极简模式
+  and leaves with `/plan off`, so Paseo does not inject one (the 极简
   preset does not even include plan mode). Entering or leaving through dsh's
   own commands renders as a timeline notice. dsh's command registry is
   published as Paseo slash commands (`/plan`, `/compact`, `/goal`,
@@ -187,7 +189,7 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
 - dsh Agent Teams (使用智能体团队) is a **智能体团队** composer setting beside
   the 权限 setting, offered only where the installed dsh provides the service
   (the base-backed `acp` profile does). It is a two-choice select
-  (**团队已开启** / **团队已关闭**) rather than a toggle: Paseo draws a toggle
+  (**团队开启** / **团队关闭**) rather than a toggle: Paseo draws a toggle
   for a provider setting as an icon whose state only appears in a tooltip,
   while a select keeps the current choice on the composer. dsh owns the
   selection: the choice is applied by the bridge plugin through
@@ -217,8 +219,8 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   the session's dsh resolves.
   - **注入 Skills** is a composer setting beside 智能体团队, per session and
     on by default, offered only where the session's dsh composition has a
-    `skill` tool. Like Agent Teams it is a two-choice select (**Skills
-    已开启** / **Skills 已关闭**), so the current choice stays on the
+    `skill` tool. Like Agent Teams it is a two-choice select
+    (**Skills 开** / **Skills 关**), so the current choice stays on the
     composer; the bridge and dsh deal in a boolean, and a write that still
     sends one is accepted. Unlike Agent Teams the setting is Paseo's own: dsh
     has no switch for one session's Skill tool, so the bridge plugin takes

@@ -166,7 +166,7 @@ function SkillsPane({ target, dialog = false }: { target: SkillsTarget; dialog?:
   // A session that injects no skills is told above the list; the others only say how the list was read.
   let note: Note | null = null;
   if (listing.injected === false) {
-    note = { tone: "warning", text: "这个会话的「注入 Skills」是「Skills 已关闭」，下面的清单不会注入模型；在输入框里改成「Skills 已开启」后恢复" };
+    note = { tone: "warning", text: "这个会话的「注入 Skills」是「Skills 关」，下面的清单不会注入模型；在输入框里改成「Skills 开」后恢复" };
   } else if (!listing.live && listing.injected !== null && target.sessionId !== undefined) {
     note = { tone: "info", text: "这个会话的 dsh 当前没有在运行，显示的是它上次运行时的 skills；改动会保存，下次运行时套用" };
   } else if (listing.injected === null && target.sessionId !== undefined) {

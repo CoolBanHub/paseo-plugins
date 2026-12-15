@@ -264,10 +264,10 @@ test("connector adapts dsh ACP for Paseo", async (t) => {
       permissions.options.map((option) => "value" in option ? { value: option.value, name: option.name } : undefined),
       [
         { value: "read-only", name: "仅可查看" },
-        { value: "workspace-write", name: "工作区内修改" },
+        { value: "workspace-write", name: "工作区修改" },
         { value: "danger-full-access", name: "完全权限" },
       ],
-      "permission labels mirror the dsh desktop app's zh-CN strings while values stay dsh-level",
+      "permission labels stay short enough for composer pills while values stay dsh-level",
     );
     const modelChange = await first.connection.setSessionConfigOption({
       sessionId: real.sessionId,
@@ -714,7 +714,7 @@ test("the Agent Teams toggle is saved by dsh and reported back through the provi
     assert.equal(offered?.value, "false", "a new session starts with Agent Teams off, as in dsh");
     assert.deepEqual(
       offered?.options.map((option) => option.label),
-      ["团队已开启", "团队已关闭"],
+      ["团队开启", "团队关闭"],
       "both choices name the state on the control",
     );
     assert.ok(permissionValue(first.events) !== undefined, "the permission setting sits beside the toggle");
@@ -913,7 +913,7 @@ test("the 注入 Skills setting is switched inside dsh, and the Skills list read
     assert.equal(offered?.value, "true");
     assert.deepEqual(
       offered?.options.map((option) => option.label),
-      ["Skills 已开启", "Skills 已关闭"],
+      ["Skills 开", "Skills 关"],
       "both choices name the state on the control",
     );
     // Every session open has the bridge apply what Paseo saved for the agent.
@@ -1154,7 +1154,7 @@ test("a session's skills come with what the bridge published as it opened, so th
     await open(first, "agent-published");
     await ready(first.events);
     assert.deepEqual([setting(first.events)?.value, setting(first.events)?.options.map((option) => option.label)],
-      ["true", ["Skills 已开启", "Skills 已关闭"]]);
+      ["true", ["Skills 开", "Skills 关"]]);
     assert.deepEqual(askedSince(waiting), []);
     // While the process lives, the list is read from it.
     const reading = skills.list("agent-published");

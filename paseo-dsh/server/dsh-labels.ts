@@ -1,16 +1,18 @@
 /**
  * Presentation tables this plugin hardcodes into discovery results: the
  * Agent mode list, the permission preset setting, the Agent Teams toggle
- * and the Skills toggle. Labels mirror the dsh desktop app's zh-CN strings;
- * the accompanying values are dsh-protocol level and are forwarded to dsh
- * verbatim, never parsed back from labels.
+ * and the Skills toggle. Labels stay compact so Paseo's composer pills show
+ * the whole choice instead of an ellipsis; descriptions keep the full
+ * wording from the dsh desktop app's zh-CN strings. The accompanying values
+ * are dsh-protocol level and are forwarded to dsh verbatim, never parsed
+ * back from labels.
  */
 
 export const DSH_MODES = [
-  { id: "standard", name: "标准模式", description: "日常编码任务的标准工具组合。" },
-  { id: "ptc", name: "PTC 模式", description: "使用 dsh 的 PTC 工具呈现处理批量工具任务。" },
-  { id: "minimal", name: "极简模式", description: "使用 dsh 的精简工具组合。" },
-  { id: "cordis", name: "创造模式", description: "使用 dsh 的创造者工具组合。" },
+  { id: "standard", name: "标准", description: "日常编码任务的标准工具组合。" },
+  { id: "ptc", name: "PTC", description: "使用 dsh 的 PTC 工具呈现处理批量工具任务。" },
+  { id: "minimal", name: "极简", description: "使用 dsh 的精简工具组合。" },
+  { id: "cordis", name: "创造", description: "使用 dsh 的创造者工具组合。" },
 ] as const;
 
 export type DshModeId = (typeof DSH_MODES)[number]["id"];
@@ -19,18 +21,20 @@ export const PERMISSION_SETTING_ID = "paseo_dsh_permission_preset";
 export const PERMISSION_SETTING_NAME = "权限";
 export const PERMISSION_SETTING_DESCRIPTION = "选择此项目会话的 dsh 权限模式。";
 
-// Permission labels mirror the dsh desktop app's zh-CN strings
-// (preset.readOnly / preset.workspaceWrite / preset.fullAccess); values stay
-// dsh-protocol-level and are passed to dsh's permissionPresets verbatim.
-// dsh's zh locale keeps "auto" in English, so it is not translated here.
+// Permission labels follow the dsh desktop app's zh-CN strings
+// (preset.readOnly / preset.workspaceWrite / preset.fullAccess), with
+// "工作区内修改" shortened to "工作区修改" to fit Paseo's composer pill;
+// values stay dsh-protocol-level and are passed to dsh's permissionPresets
+// verbatim. dsh's zh locale keeps "auto" in English, so it is not
+// translated here.
 export const DEFAULT_PERMISSION_OPTIONS = [
   { value: "read-only", name: "仅可查看" },
-  { value: "workspace-write", name: "工作区内修改" },
+  { value: "workspace-write", name: "工作区修改" },
   { value: "danger-full-access", name: "完全权限" },
 ];
 export const PERMISSION_LABELS: Record<string, string> = {
   "read-only": "仅可查看",
-  "workspace-write": "工作区内修改",
+  "workspace-write": "工作区修改",
   "danger-full-access": "完全权限",
   auto: "Auto review",
 };
@@ -48,19 +52,19 @@ export const TEAM_SETTING_CATEGORY = "dsh_agent_team";
 export const TEAM_SETTING_NAME = "智能体团队";
 export const TEAM_SETTING_DESCRIPTION = "开启后主会话与子代理通过共享任务板协作。";
 export const TEAM_SETTING_OPTIONS = [
-  { value: "true", name: "团队已开启" },
-  { value: "false", name: "团队已关闭" },
+  { value: "true", name: "团队开启" },
+  { value: "false", name: "团队关闭" },
 ] as const;
 
-// The same label as the ZCode plugin's switch, so one wording serves both.
-// A select for the same reason as Agent Teams above.
+// A select for the same reason as Agent Teams above. The labels drop dsh's
+// "已" so the choice fits the composer pill whole.
 export const SKILLS_SETTING_ID = "paseo_dsh_skills_inject";
 export const SKILLS_SETTING_CATEGORY = "dsh_skills";
 export const SKILLS_SETTING_NAME = "注入 Skills";
 export const SKILLS_SETTING_DESCRIPTION = "把可用 skills 的清单放进模型上下文，并让模型能按需加载 skill。";
 export const SKILLS_SETTING_OPTIONS = [
-  { value: "true", name: "Skills 已开启" },
-  { value: "false", name: "Skills 已关闭" },
+  { value: "true", name: "Skills 开" },
+  { value: "false", name: "Skills 关" },
 ] as const;
 
 /**
