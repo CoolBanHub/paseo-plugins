@@ -64,6 +64,7 @@ import {
 import { resolveZcodeSessionMcpServers, type ZcodeSessionMcpServer } from "./zcode-mcp-servers";
 import { requestSkillCatalog, type ZcodeCatalogRequest, type ZcodeSkillsRegistry } from "./zcode-skills";
 import { ZCODE_SKILLS_OPTION_KEY } from "../shared/zcode-skills";
+import { composerPillLabel } from "./composer-labels";
 
 const SUPPORTED_CAPABILITIES = [
   "prompt.message",
@@ -106,8 +107,8 @@ const SKILLS_CONTROL = {
   icon: "Sparkles",
   defaultValue: SKILLS_ON,
   choices: [
-    { value: SKILLS_ON, label: "Skills 已开启" },
-    { value: SKILLS_OFF, label: "Skills 已关闭" },
+    { value: SKILLS_ON, label: composerPillLabel("Skills 开") },
+    { value: SKILLS_OFF, label: composerPillLabel("Skills 关") },
   ],
 } as const;
 

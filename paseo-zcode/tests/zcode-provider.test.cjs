@@ -19,6 +19,7 @@ const taskIndex = require("../server/zcode-task-index.ts");
 const images = require("../server/zcode-images.ts");
 const { createZcodeProvider, prepareZcodePrompt, rewindOutcome, subagentSyncTiming, toolImageTiming, zcodeHistoryTimelineItems } = require("../server/zcode-provider.ts");
 const { ZcodeSkillsRegistry } = require("../server/zcode-skills.ts");
+const { composerPillLabel } = require("../server/composer-labels.ts");
 const { PROVIDER_PROTOCOL_VERSION } = require("@getpaseo/plugin/server/provider");
 
 const ACCOUNT = "account:bigmodel-individual-coding-plan";
@@ -534,7 +535,7 @@ test("a session injects skills by default, behind a composer setting", async (t)
   // toggle for a provider setting as an icon whose state only shows in a tooltip.
   assert.deepEqual(
     f.config().controls.map(({ type, key, label, defaultValue, choices }) => [type, key, label, defaultValue, choices.map((choice) => choice.label)]),
-    [["select", "zcodeSkills", "注入 Skills", "true", ["Skills 已开启", "Skills 已关闭"]]],
+    [["select", "zcodeSkills", "注入 Skills", "true", [composerPillLabel("Skills 开"), composerPillLabel("Skills 关")]]],
   );
 });
 
@@ -4261,4 +4262,11 @@ test("a subagent's transcript read as its parent closed shows nothing", async (t
   release(historyImagesOf("child-read", "zcode-artifact://sess_subagent_b/art-1"));
   await flush();
   assert.deepEqual(rowIds(f, "sess_subagent_b"), []);
+});
+
+test("composer option labels carry Paseo's CJK width pad without changing the text", () => {
+  assert.equal(composerPillLabel("Skills 开").replace(/\u200b/g, ""), "Skills 开");
+  assert.equal(composerPillLabel("Skills 开"), "Skills 开\u200b");
+  assert.equal(composerPillLabel("自动审查"), "自\u200b动\u200b审\u200b查\u200b");
+  assert.equal(composerPillLabel("Auto review"), "Auto review", "Latin labels already match Paseo's estimate");
 });
