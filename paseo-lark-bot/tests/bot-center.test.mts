@@ -14,6 +14,7 @@ import {
   findProvider,
   issueMissingFieldHint,
   knownNames,
+  layoutX,
   ledgerState,
   modelChoices,
   modelSummary,
@@ -409,4 +410,12 @@ test("a save that throws does not keep the next one from going out", async () =>
   const queue = createSaveQueue();
   assert.deepEqual(await queue.add(async () => { throw new Error("boom"); }), { ok: false, error: "boom" });
   assert.deepEqual(await queue.add(async () => ({ ok: true })), { ok: true });
+});
+
+test("a chip's layout position is read from the event itself, not from the event object after React Native recycles it", () => {
+  assert.equal(layoutX({ nativeEvent: { layout: { x: 42 } } }), 42);
+  assert.equal(layoutX({ nativeEvent: { layout: { x: 0 } } }), 0);
+  // A state updater runs after the handler; by then the event carries no layout.
+  assert.equal(layoutX({ nativeEvent: null }), null);
+  assert.equal(layoutX(null), null);
 });

@@ -32,6 +32,17 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * The x where a chip was laid out, from its onLayout event. React Native
+ * recycles the event object: `nativeEvent` can be null by the time a state
+ * updater reads the event it was made from. Read the number at the event, and
+ * treat an event without a layout (a view already gone) as no measurement.
+ */
+export function layoutX(event: { nativeEvent?: { layout?: { x?: number } } | null } | null | undefined): number | null {
+  const x = event?.nativeEvent?.layout?.x;
+  return typeof x === "number" ? x : null;
+}
+
 /** Saves sent one at a time, in the order they were made. */
 export interface SaveQueue {
   /**

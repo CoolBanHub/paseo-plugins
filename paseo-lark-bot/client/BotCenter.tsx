@@ -49,6 +49,7 @@ import {
   errorMessage,
   findBinding,
   findProvider,
+  layoutX,
   newBinding,
   permissionLabel,
   workload,
@@ -588,8 +589,11 @@ function NavChips({
     if (selected !== "list") scroller.current?.scrollTo({ x: Math.max(0, (starts[selected] ?? 0) - 16), animated: false });
   }, [selected, starts]);
 
-  const measured = (id: string) => (event: LayoutChangeEvent) =>
-    setStarts((now) => (now[id] === event.nativeEvent.layout.x ? now : { ...now, [id]: event.nativeEvent.layout.x }));
+  const measured = (id: string) => (event: LayoutChangeEvent) => {
+    const x = layoutX(event);
+    if (x === null) return;
+    setStarts((now) => (now[id] === x ? now : { ...now, [id]: x }));
+  };
 
   return (
     // A scroller with no height of its own loops with its content over who is
