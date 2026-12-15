@@ -1,11 +1,11 @@
 /**
  * Presentation tables this plugin hardcodes into discovery results: the
  * Agent mode list, the permission preset setting, the Agent Teams toggle
- * and the Skills toggle. Labels stay compact so Paseo's composer pills show
- * the whole choice instead of an ellipsis; descriptions keep the full
- * wording from the dsh desktop app's zh-CN strings. The accompanying values
- * are dsh-protocol level and are forwarded to dsh verbatim, never parsed
- * back from labels.
+ * and the Skills toggle. Labels stay compact for the rows and menus of
+ * Paseo's Features sheet, where these settings are shown (see
+ * composer-labels.ts); descriptions keep the full wording from the dsh
+ * desktop app's zh-CN strings. The accompanying values are dsh-protocol
+ * level and are forwarded to dsh verbatim, never parsed back from labels.
  */
 
 export const DSH_MODES = [
@@ -23,7 +23,7 @@ export const PERMISSION_SETTING_DESCRIPTION = "选择此项目会话的 dsh 权�
 
 // Permission labels follow the dsh desktop app's zh-CN strings
 // (preset.readOnly / preset.workspaceWrite / preset.fullAccess), with
-// "工作区内修改" shortened to "工作区修改" to fit Paseo's composer pill;
+// "工作区内修改" shortened to "工作区修改" to keep the choice compact;
 // values stay dsh-protocol-level and are passed to dsh's permissionPresets
 // verbatim. dsh's zh locale keeps "auto" in English, so it is not
 // translated here.
@@ -44,9 +44,9 @@ export const PERMISSION_LABELS: Record<string, string> = {
 // Paseo draws a boolean provider setting as an icon-only control: the icon
 // keeps the same muted colour in both states, and only its tooltip names the
 // state, so a toggle for a non-built-in setting is invisible at a glance.
-// A select setting keeps its value on the composer next to 权限 instead, so
-// Team mode is offered as two choices with self-describing labels while the
-// dsh protocol keeps using a boolean.
+// A select setting spells its value out in the Features sheet next to 权限
+// instead, so Team mode is offered as two choices with self-describing labels
+// while the dsh protocol keeps using a boolean.
 export const TEAM_SETTING_ID = "paseo_dsh_agent_team";
 export const TEAM_SETTING_CATEGORY = "dsh_agent_team";
 export const TEAM_SETTING_NAME = "智能体团队";
@@ -57,7 +57,7 @@ export const TEAM_SETTING_OPTIONS = [
 ] as const;
 
 // A select for the same reason as Agent Teams above. The labels drop dsh's
-// "已" so the choice fits the composer pill whole.
+// "已" so the choice stays compact.
 export const SKILLS_SETTING_ID = "paseo_dsh_skills_inject";
 export const SKILLS_SETTING_CATEGORY = "dsh_skills";
 export const SKILLS_SETTING_NAME = "注入 Skills";

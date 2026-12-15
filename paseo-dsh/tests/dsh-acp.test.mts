@@ -689,7 +689,7 @@ test("the Agent Teams toggle is saved by dsh and reported back through the provi
   type ConfigEvent = Extract<ProviderEvent, { type: "session.config" }>;
   const configs = (events: ProviderEvent[]) => events.filter((event): event is ConfigEvent => event.type === "session.config");
   // The composer setting the daemon draws for Agent Teams. It is a select so
-  // the current choice stays visible on the composer instead of an icon-only
+  // the Features sheet spells the current choice out instead of an icon-only
   // toggle whose state only shows in a tooltip.
   const teamSetting = (events: ProviderEvent[]) => {
     const setting = configs(events).at(-1)?.config.settings?.find((entry) => entry.id === "paseo_dsh_agent_team");
@@ -886,8 +886,9 @@ test("the 注入 Skills setting is switched inside dsh, and the Skills list read
   const configs = (events: ProviderEvent[]) => events.filter((event): event is ConfigEvent => event.type === "session.config");
   const skillsSetting = (events: ProviderEvent[]) => {
     const setting = configs(events).at(-1)?.config.settings?.find((entry) => entry.id === "paseo_dsh_skills_inject");
-    // A select, so the current choice stays on the composer: Paseo draws a
-    // toggle for a provider setting as an icon whose state only shows in a tooltip.
+    // A select, so the Features sheet spells the current choice out: Paseo
+    // draws a toggle for a provider setting as an icon whose state only shows
+    // in a tooltip.
     return setting?.type === "select" ? setting : undefined;
   };
   type NoticeEvent = Extract<ProviderEvent, { type: "session.notice" }>;
@@ -2112,24 +2113,41 @@ test("revertFilesFromReceiptLog reports a failed receipt-log rewrite without hid
   assert.match(result.skipped[0], /收据日志更新失败/);
 });
 
-test("composer option labels carry Paseo's CJK width pad without changing the text", () => {
-  assert.equal(composerPillLabel("工作区修改").replace(/\u200b/g, ""), "工作区修改");
-  assert.equal(composerPillLabel("工作区修改"), "工\u200b作\u200b区\u200b修\u200b改\u200b");
-  assert.equal(composerPillLabel("Skills 开"), "Skills 开\u200b");
-  assert.equal(composerPillLabel("Auto review"), "Auto review", "Latin labels already match Paseo's estimate");
-  const state = { models: [], modes: [], thinkingOptions: [], settings: [{
+test("composer option labels are padded past the width of any Paseo control row", () => {
+  // Paseo's widest composer layout budgets 7px per code point of the selected
+  // label, and only folds the settings into its Features sheet when that
+  // layout does not fit: one dsh setting alone has to be wider than the row.
+  const padded = composerPillLabel("工作区修改");
+  assert.equal(padded.replace(/\u200b/g, ""), "工作区修改", "the text a reader sees is unchanged");
+  assert.ok(padded.startsWith("工作区修改"), "the padding trails the text, so nothing is inserted inside it");
+  assert.equal(/^[\u200b]*$/.test(padded.slice("工作区修改".length)), true, "only zero-width spaces are added");
+  assert.ok(Array.from(padded).length * 7 >= 4096, "wider than any control row: Paseo caps the composer at 820 CSS px");
+  assert.equal(
+    Array.from(composerPillLabel("Auto review")).length,
+    Array.from(composerPillLabel("Skills 开")).length,
+    "every option is the same length, whichever is selected",
+  );
+  const skills = {
     type: "select" as const,
     id: "paseo_dsh_skills_inject",
     label: "注入 Skills",
     value: "true",
     options: [{ label: "Skills 开", value: "true" }, { label: "Skills 关", value: "false" }],
-  }] };
-  const padded = dshComposerLabelsTransformer.config?.(state, { sessionId: "s" });
-  assert.deepEqual(padded?.settings?.[0], {
-    ...state.settings[0],
+  };
+  const toggle = { type: "toggle" as const, id: "other", label: "Other", value: true };
+  const state = { models: [], modes: [], thinkingOptions: [], settings: [skills, toggle] };
+  const paddedState = dshComposerLabelsTransformer.config?.(state, { sessionId: "s" });
+  assert.deepEqual(paddedState?.settings?.[0], {
+    ...skills,
     options: [
-      { label: "Skills 开\u200b", value: "true" },
-      { label: "Skills 关\u200b", value: "false" },
+      { label: composerPillLabel("Skills 开"), value: "true" },
+      { label: composerPillLabel("Skills 关"), value: "false" },
     ],
   });
+  assert.equal(paddedState?.settings?.[1], toggle, "a toggle has no label to pad");
+  assert.deepEqual(
+    skills.options.map((option) => option.label),
+    ["Skills 开", "Skills 关"],
+    "the state Paseo sent is not mutated",
+  );
 });

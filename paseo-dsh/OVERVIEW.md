@@ -109,13 +109,21 @@ The dsh permission preset is exposed as a separate **权限** session
 setting. It uses dsh's live permission-preset catalog and service, so changing
 it updates that dsh session's sandbox and approval policy without changing its
 Agent preset. Option labels follow the dsh desktop app's zh-CN strings,
-with 工作区内修改 shortened to fit the composer pill
+with 工作区内修改 shortened to 工作区修改
 (仅可查看 / 工作区修改 / 完全权限), while the underlying values passed to
 dsh stay protocol-level (`read-only` / `workspace-write` /
-`danger-full-access`). The CJK option labels reach Paseo padded with
-zero-width spaces so Paseo's 7px-per-character width estimate matches their
-rendered width: when the settings would not fit inline, Paseo folds them
-into its Features sheet instead of clipping them with ellipses. Paseo remembers the selection by project path and
+`danger-full-access`). Like every dsh setting below, it lives in the
+composer's **Features** sheet instead of on the composer's control row,
+whatever the window width. Paseo offers no switch for that: it walks five
+control-row layouts from the widest and takes the first whose estimated width
+fits, and folds the settings into the Features sheet only when the widest one
+does not. So every option label leaves the plugin padded with zero-width
+spaces to a length that Paseo's estimate (7px per code point) puts past
+4096px; Paseo caps a composer at 820 CSS px however wide the window is, so
+its control row never comes near that. The padding takes no room
+where Paseo lays real text out, so the sheet and its menus read the same; a
+Paseo that measures text instead of estimating it ignores the padding, and the
+settings then return to the row when it has room. Paseo remembers the selection by project path and
 applies it to new dsh sessions opened in that project. Paseo persists
 discovered settings per agent and only re-discovers when the catalog cache
 key changes, so the key hashes the plugin's own server sources and
@@ -189,12 +197,13 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   `/permission`, …). A slash command is executed by dsh's command service
   through the bridge instead of being sent to the model; the command's text
   result appears as a Paseo notice.
-- dsh Agent Teams (使用智能体团队) is a **智能体团队** composer setting beside
-  the 权限 setting, offered only where the installed dsh provides the service
+- dsh Agent Teams (使用智能体团队) is a **智能体团队** setting beside
+  the 权限 setting in the composer's Features sheet, offered only where the
+  installed dsh provides the service
   (the base-backed `acp` profile does). It is a two-choice select
   (**团队开启** / **团队关闭**) rather than a toggle: Paseo draws a toggle
   for a provider setting as an icon whose state only appears in a tooltip,
-  while a select keeps the current choice on the composer. dsh owns the
+  while a select spells the current choice out on its sheet row. dsh owns the
   selection: the choice is applied by the bridge plugin through
   `ctx.agentTeams.setEnabled` on the session's root agent and saved as a
   `team/mode` event in the root session's log, so it survives a reopen and
@@ -220,11 +229,12 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
   conversation before the model's first step) are shown and selectable: one
   **注入 Skills** setting per session, and a **Skills** list of every skill
   the session's dsh resolves.
-  - **注入 Skills** is a composer setting beside 智能体团队, per session and
+  - **注入 Skills** is a setting beside 智能体团队 in the composer's Features
+    sheet, per session and
     on by default, offered only where the session's dsh composition has a
     `skill` tool. Like Agent Teams it is a two-choice select
-    (**Skills 开** / **Skills 关**), so the current choice stays on the
-    composer; the bridge and dsh deal in a boolean, and a write that still
+    (**Skills 开** / **Skills 关**), so the current choice stays spelled out
+    on its sheet row; the bridge and dsh deal in a boolean, and a write that still
     sends one is accepted. Unlike Agent Teams the setting is Paseo's own: dsh
     has no switch for one session's Skill tool, so the bridge plugin takes
     the tool away with `ctx.tools.restrict`, the service dsh's own preset
@@ -245,7 +255,8 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
     change and leaves the setting where it was; each change renders as a
     timeline notice. The setting is not written to dsh's session log, and
     dsh Web loads no bridge: a session continued there has its usual tools.
-  - The **Skills** button in a dsh agent's composer and the **dsh Skills**
+  - The **Skills** button in a dsh agent's composer (in its Features sheet,
+    under the settings) and the **dsh Skills**
     settings screen are one list: the skills the session's dsh resolves,
     grouped by the source dsh reports (project and user `.agents/skills` and
     `.dsh/skills`, custom, dsh's bundled and runtime skills), with a switch
