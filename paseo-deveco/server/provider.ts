@@ -8,6 +8,7 @@ import { devecoTransformer } from "./deveco-transformers.ts";
 import { devecoCatalogCacheKey } from "./catalog-key.ts";
 import { createDevecoInstallation } from "./installation.ts";
 import { wrapDevecoConnection } from "./connection.ts";
+import { createLazyDevecoConnection } from "./lazy-connection.ts";
 
 export interface CreateDevecoProviderOptions extends ResolveDevecoOptions {
   now?: () => number;
@@ -61,17 +62,22 @@ export function createDevecoProvider(options: CreateDevecoProviderOptions = {}):
     transformers: [devecoTransformer],
   });
 
-  const baseConnect = acp.connect;
+  const baseConnect = acp.connect.bind(acp);
   return {
     ...acp,
-    connect: async (request) =>
-      wrapDevecoConnection(await baseConnect(request), {
+    connect: async (request) => {
+      const lazy = createLazyDevecoConnection(
+        () => baseConnect(request),
+        request.capabilities,
+      );
+      return wrapDevecoConnection(lazy, {
         launch: request.launch,
         now: options.now,
         catalogCacheFile: options.catalogCacheFile,
         catalogCacheTtlMs: options.catalogCacheTtlMs,
         paseoHome: options.paseoHome,
-      }),
+      });
+    },
     getCatalogCacheKey: async (catalogOptions) => devecoCatalogCacheKey(catalogOptions),
     docsUrl: "https://gitcode.com/openharmony-sig/deveco-code",
     installation: createDevecoInstallation(),

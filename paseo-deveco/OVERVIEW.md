@@ -12,7 +12,7 @@
 - **模型目录**：从 ACP `session/new` 返回的 `configOptions` 读取模型、推理强度档位和模式。DevEco Code 只为当前模型列出档位（例如 GLM-5.3 没有 Medium，DeepSeek-V4.1-Flash 有 low/medium/high/max），因此开启按模型探测推理档位。目录缓存键包含 CLI 二进制、用户配置文件、登录状态和本插件源码，CLI 升级或配置变化后刷新目录会重新探测；没有项目 `deveco.jsonc` 的工作区共用全局目录，避免 Paseo 给每个工作区各启动一次 `deveco acp`。
 - **显示名称**：模型名去掉 `DevEco Code/` 前缀；`build` / `goal` / `plan` 显示为「构建 / 目标 / 计划」并带中文说明，未知模式原样保留。
 - **工具行**：DevEco Code 的 `write` 工具以 ACP `edit` 上报，但参数是 `content` 而不是 old/new 字符串，插件改成 Paseo 的 Write 行；Shell 工具从 `rawOutput.metadata.exit` 读取退出码。Read / Edit / Search / Fetch 等其余工具沿用 Paseo 的 ACP 标准映射。
-- **会话启动与缓存**：Paseo 没有 DevEco Code 的文件回退入口，而大仓库里 DevEco 首次建立工作区快照会让首轮多等一分钟左右。插件在启动会话时通过 `DEVECO_CONFIG_CONTENT` 合并 `{"snapshot":false}`（用户自己设置了该变量时不覆盖），并默认关闭 DevEco 的自动更新与内部版本检查；同时缓存最近一次成功的模型目录（内存 + `plugin-data/deveco/catalog-cache.json`，10 分钟有效），模型刷新不再额外启动一个 `deveco acp` 进程。缓存键仍包含 CLI、用户配置、登录状态、项目配置和插件源码，变化后会重新探测。
+- **会话启动与缓存**：Paseo 没有 DevEco Code 的文件回退入口，而大仓库里 DevEco 首次建立工作区快照会让首轮多等一分钟左右。插件在启动会话时通过 `DEVECO_CONFIG_CONTENT` 合并 `{"snapshot":false}`（用户自己设置了该变量时不覆盖），并默认关闭 DevEco 的自动更新与内部版本检查；同时缓存最近一次成功的模型目录（内存 + `plugin-data/deveco/catalog-cache.json`，10 分钟有效），模型刷新不再额外启动一个 `deveco acp` 进程。缓存键仍包含 CLI、用户配置、登录状态、项目配置和插件源码，变化后会重新探测。provider 连接本身延迟到第一次真正需要 ACP 时才建立，目录缓存命中时完全不启动进程，避免 DevEco 自身初始化偶发超过 Paseo 30 秒连接时限导致 provider 连接失败；首次冷启动探测则使用 Paseo 的 120 秒目录刷新时限。
 - **Token 用量与速度**：每轮结束时在时间线追加一条 `Token 用量：输入 … · 缓存读 … · 输出 … · 速度 … tok/s` 通知，与 dsh / ZCode 的展示一致。速度按本轮首个内容块到最后一个内容块计算（工具调用会切分窗口，多段窗口耗时相加）；单块突发回复没有可观测量时退回整轮时间跨度；超过 1000 tok/s 的异常值不显示速度。
 - **安装与诊断**：provider 设置里通过 `deveco --version` 显示已安装版本，并向 npm registry 查询 `@deveco/deveco-code` 最新版本；状态诊断报告解析到的命令、`DEVECO_HOME` 和华为账号登录文件是否存在。
 
