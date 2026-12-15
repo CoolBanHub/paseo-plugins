@@ -12,6 +12,8 @@
 - **模型目录**：从 ACP `session/new` 返回的 `configOptions` 读取模型、推理强度档位和模式。DevEco Code 只为当前模型列出档位（例如 GLM-5.3 没有 Medium，DeepSeek-V4.1-Flash 有 low/medium/high/max），因此开启按模型探测推理档位。目录缓存键包含 CLI 二进制、用户配置文件、登录状态和本插件源码，CLI 升级或配置变化后刷新目录会重新探测；没有项目 `deveco.jsonc` 的工作区共用全局目录，避免 Paseo 给每个工作区各启动一次 `deveco acp`。
 - **显示名称**：模型名去掉 `DevEco Code/` 前缀；`build` / `goal` / `plan` 显示为「构建 / 目标 / 计划」并带中文说明，未知模式原样保留。
 - **工具行**：DevEco Code 的 `write` 工具以 ACP `edit` 上报，但参数是 `content` 而不是 old/new 字符串，插件改成 Paseo 的 Write 行；Shell 工具从 `rawOutput.metadata.exit` 读取退出码。Read / Edit / Search / Fetch 等其余工具沿用 Paseo 的 ACP 标准映射。
+- **会话启动与缓存**：Paseo 没有 DevEco Code 的文件回退入口，而大仓库里 DevEco 首次建立工作区快照会让首轮多等一分钟左右。插件在启动会话时通过 `DEVECO_CONFIG_CONTENT` 合并 `{"snapshot":false}`（用户自己设置了该变量时不覆盖），并默认关闭 DevEco 的自动更新与内部版本检查；同时缓存最近一次成功的模型目录（内存 + `plugin-data/deveco/catalog-cache.json`，10 分钟有效），模型刷新不再额外启动一个 `deveco acp` 进程。缓存键仍包含 CLI、用户配置、登录状态、项目配置和插件源码，变化后会重新探测。
+- **Token 用量与速度**：每轮结束时在时间线追加一条 `Token 用量：输入 … · 缓存读 … · 输出 … · 速度 … tok/s` 通知，与 dsh / ZCode 的展示一致。速度按本轮首个内容块到最后一个内容块计算（工具调用会切分窗口，多段窗口耗时相加）；单块突发回复没有可观测量时退回整轮时间跨度；超过 1000 tok/s 的异常值不显示速度。
 - **安装与诊断**：provider 设置里通过 `deveco --version` 显示已安装版本，并向 npm registry 查询 `@deveco/deveco-code` 最新版本；状态诊断报告解析到的命令、`DEVECO_HOME` 和华为账号登录文件是否存在。
 
 ## 环境要求
@@ -30,7 +32,7 @@
 - 会话列表与导入：使用 ACP `session/list`、`session/load`，`session/load` 在响应前完整回放历史消息和工具调用；Paseo 持久化的 session 可直接重新打开。
 - 命令与 Skills：DevEco Code 在 `available_commands_update` 中发布的命令和 skills 会出现在输入框斜杠命令里，由 DevEco Code 自己执行或加载。
 - 权限与问题：ACP `session/request_permission` 映射为 Paseo 权限卡片；`elicitation/create` 表单映射为 Paseo 的问题表单。
-- 用量与上下文：`usage_update` 和 prompt 结束时的 usage 进入 Paseo 的上下文用量/统计。
+- 用量与上下文：`usage_update` 和 prompt 结束时的 usage 进入 Paseo 的上下文用量/统计；每轮追加一条带 `速度 … tok/s` 的 `Token 用量` 时间线通知。
 - 安装信息：provider 设置显示 CLI 版本、是否有新版本及更新说明链接；不提供「自动更新」按钮，更新请在终端执行 `deveco upgrade`。
 - 插件以 Paseo daemon 用户身份运行，直接复用已有的 DevEco Code 登录状态和 `deveco.jsonc`，不读取或上传额外的凭据；会话数据保存在 DevEco Code 自己的存储（`~/.local/share/deveco` 等）中。
 
@@ -42,7 +44,9 @@
 - **不支持会话回退和归档**：Paseo 的对话/文件回退、归档/取消归档需要 provider 显式实现对应能力，当前 ACP 适配器未提供，插件未实现。
 - **Paseo 会话级 system prompt 不会下发**：DevEco Code ACP 没有 system prompt 字段。需要使用指令时，请写在项目的 `AGENTS.md` 或 DevEco Code 自己的配置里。
 - **MCP 服务器透传未做端到端验收**：Paseo 会按 ACP 把会话配置中的 MCP 服务器传给 `session/new`，DevEco Code 声明支持 stdio / HTTP / SSE；本版只在协议层确认了能力声明，未验证具体 MCP 工具调用。
-- **首次启动可能较慢**：DevEco Code 启动时会刷新令牌、检查协议与初始化服务，网络不佳时 `initialize` 可能超过 10 秒；插件把 ACP 启动超时设为 100 秒（Paseo 的目录刷新总时限为 120 秒）。若首次尚未登录，请先在终端完成 `deveco auth login`。
+- **首次启动可能较慢**：DevEco Code 启动时会刷新令牌、检查协议与初始化服务，网络不佳时 `initialize` 可能超过 10 秒；插件把 ACP 启动超时设为 100 秒（Paseo 的目录刷新总时限为 120 秒）。若首次尚未登录，请先在终端完成 `deveco auth login`。插件已为 Paseo 会话关闭快照、自动更新和内部版本检查，并复用模型目录缓存；如果 DevEco CLI 自身仍在初始化阶段等待网络，首轮仍可能比后续回合慢。
+- **Token 速度按轮统计**：DevEco Code 的 ACP 只在 prompt 结束时给出该轮 token 汇总，不提供每个模型请求的 usage；因此每轮只有一条 `Token 用量` 行，速度按本轮内容块跨度（或整轮时间跨度）估算。`thoughtTokens` 等 ACP 未转发的字段不显示。
+- **Paseo 会话不记录 DevEco 快照**：为了消除首轮建快照的等待，Paseo 启动的 DevEco 会话设置 `snapshot:false`，所以 DevEco 自己的文件快照/文件撤销不会记录这些会话的改动（Paseo 本来也不支持 DevEco 的回退入口）；如果用户自己在环境里设置了 `DEVECO_CONFIG_CONTENT`，插件不会覆盖，用户可按需保留快照。
 - **未测试 Windows 真实客户端**：插件在 macOS 上通过真实 Paseo 隔离实例完成了模型目录、会话、真实对话和工具调用验收；Windows 的 `.cmd` 定位与运行未在真机验证。
 
 ## 开发

@@ -7,6 +7,14 @@ import { resolveDevecoLaunch, type ResolveDevecoOptions } from "./deveco-command
 import { devecoTransformer } from "./deveco-transformers.ts";
 import { devecoCatalogCacheKey } from "./catalog-key.ts";
 import { createDevecoInstallation } from "./installation.ts";
+import { wrapDevecoConnection } from "./connection.ts";
+
+export interface CreateDevecoProviderOptions extends ResolveDevecoOptions {
+  now?: () => number;
+  catalogCacheFile?: string | null;
+  catalogCacheTtlMs?: number;
+  paseoHome?: string;
+}
 
 function authFilePresent(env: NodeJS.ProcessEnv, home = homedir()): boolean {
   const dataHome = env.XDG_DATA_HOME ? join(env.XDG_DATA_HOME, "deveco") : join(home, ".local", "share", "deveco");
@@ -29,7 +37,7 @@ function commandPresent(launch: ProviderLaunch): boolean {
   return false;
 }
 
-export function createDevecoProvider(options: ResolveDevecoOptions = {}): ProviderRegistration {
+export function createDevecoProvider(options: CreateDevecoProviderOptions = {}): ProviderRegistration {
   const resolved = resolveDevecoLaunch(options);
   const command = resolved
     ? [resolved.command, ...resolved.args, "acp"] as const
@@ -53,8 +61,17 @@ export function createDevecoProvider(options: ResolveDevecoOptions = {}): Provid
     transformers: [devecoTransformer],
   });
 
+  const baseConnect = acp.connect;
   return {
     ...acp,
+    connect: async (request) =>
+      wrapDevecoConnection(await baseConnect(request), {
+        launch: request.launch,
+        now: options.now,
+        catalogCacheFile: options.catalogCacheFile,
+        catalogCacheTtlMs: options.catalogCacheTtlMs,
+        paseoHome: options.paseoHome,
+      }),
     getCatalogCacheKey: async (catalogOptions) => devecoCatalogCacheKey(catalogOptions),
     docsUrl: "https://gitcode.com/openharmony-sig/deveco-code",
     installation: createDevecoInstallation(),
