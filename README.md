@@ -7,7 +7,6 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 | 目录 | 插件 ID | 说明 | 额外依赖 |
 | --- | --- | --- | --- |
 | [`paseo-dsh/`](paseo-dsh/) | `dsh` | 通过 dsh 的 ACP 接口（`dsh --profile acp`）把 DeepSeek 编码智能体 [dsh](https://www.npmjs.com/package/@deepseek-ai/dsh) 接入 Paseo：独立切换 Agent 模式（标准 / PTC / 极简 / 创造）与权限预设，PTC 模式下每个子工具调用都展开为独立时间线行，工具读取的图片直接显示在时间线里；输入框可按会话开关「注入 Skills」，并在 Skills 列表里查看、逐个启停 skills | dsh（npx 缓存 / 全局 / `DSH_BIN`）、DeepSeek 账号、Node 版本见环境要求 |
-| [`paseo-deveco/`](paseo-deveco/) | `deveco` | 通过 DevEco Code CLI 的 ACP 接口（`deveco acp`）把 HarmonyOS 编码智能体 DevEco Code 接入 Paseo：支持模型与按模型变化的推理档位、Build / Goal / Plan 模式、会话导入与历史回放、斜杠命令、权限与问题表单，把写入、Shell 等工具调用渲染为结构化时间线行，并在每轮显示 Token 用量与 tok/s 速度 | `deveco` CLI（`@deveco/deveco-code`，安装需 Node.js 22+）、华为账号登录或第三方模型配置；HarmonyOS 构建/设备能力需 DevEco Studio 6.1+ 与 `DEVECO_HOME`；CLI 支持 macOS 与 Windows x64 |
 | [`paseo-git/`](paseo-git/) | `git-manager` | IDEA 风格的 Git 面板：左侧分支 / 标签 / Worktree 树，右侧提交图谱（车道着色、合并斜线、徽章）与提交详情，筛选条（分支 / 作者 / 日期 / 路径 / 文本），fetch / pull，以及可配置的网络代理设置 | `git` 在 PATH 上 |
 | [`paseo-zcode/`](paseo-zcode/) | `zcode` | 通过本地 `zcode app-server --stdio` 协议把 ZCode（GLM）接入 Paseo，会话与桌面端共享，工具读取的图片直接显示在时间线里；附带智谱 Coding Plan 配额的用量展示，以及可选的额度用完自动切换账号（默认关闭）；输入框可按会话开关「注入 Skills」，并在 Skills 列表里查看、逐个启停 skills（逐个启停写入 ZCode 配置，桌面端同步生效） | macOS + ZCode 桌面端（`zcode login`）；Coding Plan 以 API Key 接入 |
 | [`paseo-lark-bot/`](paseo-lark-bot/) | `lark-bot` | 飞书群机器人接入 Paseo：按会话绑定 provider，群里 @ 机器人（或单聊直发）即由对应智能体处理并以话题回复返回；支持话题内命令、进度卡片、附件回传、定时任务、可配置的完成 @ 提醒、按会话生效的 `/remember` 纠正记忆、限时只读的访客协作，以及把群话题登记到多维表格的问题跟踪台账（未 @ 也采集，验收/发布分离，可按会话把话题聊天全文同步进记录），权限请求默认只在 Paseo 内处理，可选用通知到群 | `lark-cli`（长连接事件订阅 + 机器人入群，详见 OVERVIEW） |
@@ -23,7 +22,6 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 | 目录 | 插件 ID | 显示名称 | Paseo 要求 | 开发 SDK | 额外 Node 要求 |
 | --- | --- | --- | --- | --- | --- |
 | [paseo-claude-models/](paseo-claude-models/) | `claude-models` | Claude 自定义模型 | `>=0.18.2` | `0.18.2` | — |
-| [paseo-deveco/](paseo-deveco/) | `deveco` | DevEco Code | `>=0.21.4` | `0.21.4` | — |
 | [paseo-dsh/](paseo-dsh/) | `dsh` | dsh (DeepSeek) | `>=0.18.2` | `0.18.2` | `>=22.15.0` |
 | [paseo-git/](paseo-git/) | `git-manager` | Git 管理 | `>=0.18.2` | `0.18.2` | — |
 | [paseo-lark-bot/](paseo-lark-bot/) | `lark-bot` | 飞书机器人 | `>=0.18.2` | `0.18.2` | — |
@@ -34,7 +32,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 
 ## 安装
 
-在 Paseo 中把这些目录作为本地插件添加（Paseo 设置 > Plugins > 添加本地插件，指向对应插件目录），或直接把本仓库克隆到 Paseo 的插件目录。插件 ID 分别为 `dsh`、`deveco`、`git-manager`、`zcode`、`lark-bot`、`claude-models`。
+在 Paseo 中把这些目录作为本地插件添加（Paseo 设置 > Plugins > 添加本地插件，指向对应插件目录），或直接把本仓库克隆到 Paseo 的插件目录。插件 ID 分别为 `dsh`、`git-manager`、`zcode`、`lark-bot`、`claude-models`。
 
 ## 开发
 
@@ -43,7 +41,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 每个插件是独立的 npm 包，在各自目录内安装依赖并开发：
 
 ```bash
-cd paseo-dsh   # 或 paseo-deveco / paseo-git / paseo-zcode / paseo-lark-bot / paseo-claude-models
+cd paseo-dsh   # 或 paseo-git / paseo-zcode / paseo-lark-bot / paseo-claude-models
 npm install
 npm test          # 回归测试（git 插件使用临时目录内的真实 git 仓库作为 fixture）
 npm run typecheck # TypeScript 检查
@@ -77,7 +75,6 @@ echo "refs/heads/main $(git rev-parse HEAD) refs/heads/main $(git rev-parse orig
 
 - `git-manager`：直接 reload 即可；
 - `dsh`：每个会话对应一个 `dsh --profile acp` 子进程，reload 会中断进行中的 dsh 回合；会话由 dsh 持久化，重新打开可接着聊。建议避开活跃会话；
-- `deveco`：每个会话对应一个 `deveco acp` 子进程，reload 会中断进行中的 DevEco Code 回合；会话由 DevEco Code 持久化，重新打开可接着聊。建议避开活跃会话；
 - `lark-bot`：reload 会重启事件监听并中断所有进行中的轮次等待，不影响 Paseo 里已有的智能体会话；
 - `claude-models`：reload 会重启本机代理桥（自动恢复端口与路由），建议避开正在流式输出的自定义模型会话；
 - `zcode`：reload 会断开所有进行中的 ZCode 会话，建议使用 `npm run reload:check` 检查存活智能体、`npm run reload` 安全重载（有智能体运行时、或找不到任何 ZCode 智能体无法确认状态时都会拒绝重载，后者需手动确认后直接 reload）。
@@ -90,7 +87,6 @@ echo "refs/heads/main $(git rev-parse HEAD) refs/heads/main $(git rev-parse orig
 paseo-plugins/
 ├── paseo-claude-models/ # 自定义模型注入插件（claude-models）
 ├── paseo-dsh/    # dsh (DeepSeek) provider 插件
-├── paseo-deveco/ # DevEco Code provider 插件
 ├── paseo-git/    # Git 管理面板插件（git-manager）
 ├── paseo-lark-bot/    # 飞书群机器人插件（lark-bot）
 ├── paseo-zcode/  # ZCode (GLM) provider 插件
