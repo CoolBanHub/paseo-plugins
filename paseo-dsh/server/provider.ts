@@ -12,6 +12,7 @@ import { withDshQuestions } from "./dsh-questions.ts";
 import { withDshRevert } from "./dsh-revert.ts";
 import { dshSubagentTransformer, withDshSubagents } from "./dsh-subagents.ts";
 import { dshSessionOpenTransformer } from "./session-open.ts";
+import { dshComposerLabelsTransformer } from "./composer-labels.ts";
 
 export type DshLog = (message: string, detail?: unknown) => void;
 
@@ -50,6 +51,7 @@ export function createDshProvider(log: DshLog, skills?: DshSkillsService): Provi
       dshToolTransformer,
       dshEventTransformer,
       dshSubagentTransformer,
+      dshComposerLabelsTransformer,
     ],
     connector: createDshConnector(log, currentDshSessionLaunchContext, reverts, skills),
   });

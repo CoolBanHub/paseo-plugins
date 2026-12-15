@@ -24,6 +24,7 @@ import {
   dshCatalogShape,
 } from "../server/dsh-labels.ts";
 import { dshCatalogCacheKey, resolveModelOverlay, resolvePluginSourceRoot, writeWebModelOverlay } from "../server/dsh-catalog.ts";
+import { composerPillLabel, dshComposerLabelsTransformer } from "../server/composer-labels.ts";
 import { resolveDshQuestion } from "../server/dsh-questions.ts";
 import {
   currentDshSessionLaunchContext,
@@ -714,7 +715,7 @@ test("the Agent Teams toggle is saved by dsh and reported back through the provi
     assert.equal(offered?.value, "false", "a new session starts with Agent Teams off, as in dsh");
     assert.deepEqual(
       offered?.options.map((option) => option.label),
-      ["团队开启", "团队关闭"],
+      [composerPillLabel("团队开启"), composerPillLabel("团队关闭")],
       "both choices name the state on the control",
     );
     assert.ok(permissionValue(first.events) !== undefined, "the permission setting sits beside the toggle");
@@ -913,7 +914,7 @@ test("the 注入 Skills setting is switched inside dsh, and the Skills list read
     assert.equal(offered?.value, "true");
     assert.deepEqual(
       offered?.options.map((option) => option.label),
-      ["Skills 开", "Skills 关"],
+      [composerPillLabel("Skills 开"), composerPillLabel("Skills 关")],
       "both choices name the state on the control",
     );
     // Every session open has the bridge apply what Paseo saved for the agent.
@@ -1154,7 +1155,7 @@ test("a session's skills come with what the bridge published as it opened, so th
     await open(first, "agent-published");
     await ready(first.events);
     assert.deepEqual([setting(first.events)?.value, setting(first.events)?.options.map((option) => option.label)],
-      ["true", ["Skills 开", "Skills 关"]]);
+      ["true", [composerPillLabel("Skills 开"), composerPillLabel("Skills 关")]]);
     assert.deepEqual(askedSince(waiting), []);
     // While the process lives, the list is read from it.
     const reading = skills.list("agent-published");
@@ -2109,4 +2110,26 @@ test("revertFilesFromReceiptLog reports a failed receipt-log rewrite without hid
   assert.equal(readFileSync(file, "utf8"), "v0");
   assert.equal(result.skipped.length, 1);
   assert.match(result.skipped[0], /收据日志更新失败/);
+});
+
+test("composer option labels carry Paseo's CJK width pad without changing the text", () => {
+  assert.equal(composerPillLabel("工作区修改").replace(/\u200b/g, ""), "工作区修改");
+  assert.equal(composerPillLabel("工作区修改"), "工\u200b作\u200b区\u200b修\u200b改\u200b");
+  assert.equal(composerPillLabel("Skills 开"), "Skills 开\u200b");
+  assert.equal(composerPillLabel("Auto review"), "Auto review", "Latin labels already match Paseo's estimate");
+  const state = { models: [], modes: [], thinkingOptions: [], settings: [{
+    type: "select" as const,
+    id: "paseo_dsh_skills_inject",
+    label: "注入 Skills",
+    value: "true",
+    options: [{ label: "Skills 开", value: "true" }, { label: "Skills 关", value: "false" }],
+  }] };
+  const padded = dshComposerLabelsTransformer.config?.(state, { sessionId: "s" });
+  assert.deepEqual(padded?.settings?.[0], {
+    ...state.settings[0],
+    options: [
+      { label: "Skills 开\u200b", value: "true" },
+      { label: "Skills 关\u200b", value: "false" },
+    ],
+  });
 });

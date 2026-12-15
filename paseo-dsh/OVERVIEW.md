@@ -112,7 +112,10 @@ Agent preset. Option labels follow the dsh desktop app's zh-CN strings,
 with 工作区内修改 shortened to fit the composer pill
 (仅可查看 / 工作区修改 / 完全权限), while the underlying values passed to
 dsh stay protocol-level (`read-only` / `workspace-write` /
-`danger-full-access`). Paseo remembers the selection by project path and
+`danger-full-access`). The CJK option labels reach Paseo padded with
+zero-width spaces so Paseo's 7px-per-character width estimate matches their
+rendered width: when the settings would not fit inline, Paseo folds them
+into its Features sheet instead of clipping them with ellipses. Paseo remembers the selection by project path and
 applies it to new dsh sessions opened in that project. Paseo persists
 discovered settings per agent and only re-discovers when the catalog cache
 key changes, so the key hashes the plugin's own server sources and
