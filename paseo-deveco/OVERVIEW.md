@@ -9,7 +9,7 @@
 插件只做 DevEco Code 特有的适配：
 
 - **CLI 定位**：按 `DEVECO_BIN`、`DEVECO_BIN_PATH`、`PATH`、最新的 nvm Node 前缀、常见 npm/Homebrew 位置的顺序查找 `deveco`。npm 安装的 `deveco` 是 Node 包装脚本，插件会优先使用同包内的原生平台二进制，避免依赖 daemon 的 `node`；找不到平台二进制时再通过 `DEVECO_NODE_PATH`、`PATH`、nvm 或 Homebrew 的 Node 运行包装脚本。
-- **模型目录**：从 ACP `session/new` 返回的 `configOptions` 读取模型、推理强度档位和模式。DevEco Code 只为当前模型列出档位（例如 GLM-5.3 没有 Medium，DeepSeek-V4.1-Flash 有 low/medium/high/max），因此开启按模型探测推理档位。目录缓存键包含 CLI 二进制、用户与项目配置文件、登录状态和本插件源码，CLI 升级或配置变化后刷新目录会重新探测。
+- **模型目录**：从 ACP `session/new` 返回的 `configOptions` 读取模型、推理强度档位和模式。DevEco Code 只为当前模型列出档位（例如 GLM-5.3 没有 Medium，DeepSeek-V4.1-Flash 有 low/medium/high/max），因此开启按模型探测推理档位。目录缓存键包含 CLI 二进制、用户配置文件、登录状态和本插件源码，CLI 升级或配置变化后刷新目录会重新探测；没有项目 `deveco.jsonc` 的工作区共用全局目录，避免 Paseo 给每个工作区各启动一次 `deveco acp`。
 - **显示名称**：模型名去掉 `DevEco Code/` 前缀；`build` / `goal` / `plan` 显示为「构建 / 目标 / 计划」并带中文说明，未知模式原样保留。
 - **工具行**：DevEco Code 的 `write` 工具以 ACP `edit` 上报，但参数是 `content` 而不是 old/new 字符串，插件改成 Paseo 的 Write 行；Shell 工具从 `rawOutput.metadata.exit` 读取退出码。Read / Edit / Search / Fetch 等其余工具沿用 Paseo 的 ACP 标准映射。
 - **安装与诊断**：provider 设置里通过 `deveco --version` 显示已安装版本，并向 npm registry 查询 `@deveco/deveco-code` 最新版本；状态诊断报告解析到的命令、`DEVECO_HOME` 和华为账号登录文件是否存在。
@@ -42,7 +42,7 @@
 - **不支持会话回退和归档**：Paseo 的对话/文件回退、归档/取消归档需要 provider 显式实现对应能力，当前 ACP 适配器未提供，插件未实现。
 - **Paseo 会话级 system prompt 不会下发**：DevEco Code ACP 没有 system prompt 字段。需要使用指令时，请写在项目的 `AGENTS.md` 或 DevEco Code 自己的配置里。
 - **MCP 服务器透传未做端到端验收**：Paseo 会按 ACP 把会话配置中的 MCP 服务器传给 `session/new`，DevEco Code 声明支持 stdio / HTTP / SSE；本版只在协议层确认了能力声明，未验证具体 MCP 工具调用。
-- **首次启动可能较慢**：DevEco Code 启动时会刷新令牌、检查协议与初始化服务，网络不佳时 `initialize` 可能超过 10 秒；插件把 ACP 启动超时设为 90 秒。若首次尚未登录，请先在终端完成 `deveco auth login`。
+- **首次启动可能较慢**：DevEco Code 启动时会刷新令牌、检查协议与初始化服务，网络不佳时 `initialize` 可能超过 10 秒；插件把 ACP 启动超时设为 100 秒（Paseo 的目录刷新总时限为 120 秒）。若首次尚未登录，请先在终端完成 `deveco auth login`。
 - **未测试 Windows 真实客户端**：插件在 macOS 上通过真实 Paseo 隔离实例完成了模型目录、会话、真实对话和工具调用验收；Windows 的 `.cmd` 定位与运行未在真机验证。
 
 ## 开发

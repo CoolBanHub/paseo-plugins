@@ -71,10 +71,32 @@ function statSignature(path: string): string {
 }
 
 /**
- * Paseo caches the discovered catalog per agent and re-discovers when this
- * key changes. DevEco Code's models and modes depend on the installed CLI,
- * its user and workspace config files, and this plugin's labels, so the key
- * covers all of them.
+ * Hash a workspace config only when it exists. A workspace without its own
+ * deveco.jsonc must produce the same key as the global catalog, so Paseo
+ * shares one discovery across every such workspace instead of starting a
+ * `deveco acp` process per workspace.
+ */
+function hashProjectConfig(
+  hash: ReturnType<typeof createHash>,
+  cwd: string,
+  relative: string,
+): void {
+  try {
+    const content = readFileSync(join(cwd, relative));
+    hash.update(`project:${relative}`);
+    hash.update(content);
+  } catch {
+    // No project config in this workspace; it shares the global catalog.
+  }
+}
+
+/**
+ * Paseo caches the discovered catalog by this key and shares equal keys
+ * across the global target and every workspace target. DevEco Code's global
+ * models and modes depend on the installed CLI, user config, login state and
+ * this plugin's labels; a workspace only gets its own key when it overrides
+ * the catalog with a project deveco.jsonc, so an ordinary workspace reuses
+ * the global probe instead of spawning another CLI process.
  */
 export function devecoCatalogCacheKey(
   options: ProviderCatalogOptions,
@@ -85,8 +107,6 @@ export function devecoCatalogCacheKey(
   const hash = createHash("sha256");
   hash.update("deveco-acp");
   hash.update(JSON.stringify({
-    scope: options.scope,
-    cwd: options.scope === "workspace" ? options.cwd : undefined,
     command: options.launch?.command,
     args: options.launch?.args,
     env: Object.entries(options.launch?.env ?? {}).sort(([left], [right]) => left.localeCompare(right)),
@@ -120,10 +140,8 @@ export function devecoCatalogCacheKey(
 
   if (options.scope === "workspace") {
     for (const relative of ["deveco.jsonc", join(".deveco", "deveco.jsonc")]) {
-      hashFile(hash, `project:${relative}`, join(options.cwd, relative));
+      hashProjectConfig(hash, options.cwd, relative);
     }
-  } else {
-    hash.update("project:<global>");
   }
 
   return hash.digest("hex");

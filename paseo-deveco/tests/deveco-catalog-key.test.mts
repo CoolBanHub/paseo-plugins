@@ -10,7 +10,7 @@ function write(path: string, content: string): void {
   writeFileSync(path, content);
 }
 
-test("catalog key changes with the CLI, configs, workspace and plugin sources", (t) => {
+test("workspaces without project config share the global catalog key", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "deveco-catalog-key-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -25,13 +25,53 @@ test("catalog key changes with the CLI, configs, workspace and plugin sources", 
   write(join(pluginRoot, "server", "provider.ts"), "export const value = 1;\n");
 
   const cwd = join(dir, "project");
-  write(join(cwd, "deveco.jsonc"), '{ "provider": {} }');
+  mkdirSync(cwd, { recursive: true });
   const binary = join(dir, "bin", "deveco");
   write(binary, "platform binary v1");
+  const launch = { command: binary, args: ["acp"], env: {} };
 
+  const globalKey = devecoCatalogCacheKey({ scope: "global", launch }, pluginRoot, home, env);
+  const workspaceKey = devecoCatalogCacheKey(
+    { scope: "workspace", cwd, launch },
+    pluginRoot,
+    home,
+    env,
+  );
+  assert.equal(workspaceKey, globalKey);
+
+  write(join(cwd, "deveco.jsonc"), '{ "provider": {} }');
+  const projectKey = devecoCatalogCacheKey(
+    { scope: "workspace", cwd, launch },
+    pluginRoot,
+    home,
+    env,
+  );
+  assert.notEqual(projectKey, globalKey);
+
+  write(join(cwd, "deveco.jsonc"), '{ "provider": { "x": {} } }');
+  assert.notEqual(
+    devecoCatalogCacheKey({ scope: "workspace", cwd, launch }, pluginRoot, home, env),
+    projectKey,
+  );
+});
+
+test("catalog key changes with the CLI, user config and plugin sources", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "deveco-catalog-key-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const home = join(dir, "home");
+  const env = {
+    XDG_CONFIG_HOME: join(home, ".config"),
+    XDG_DATA_HOME: join(home, ".local", "share"),
+  };
+  const pluginRoot = join(dir, "plugin");
+  write(join(pluginRoot, "package.json"), '{"name":"deveco"}');
+  write(join(pluginRoot, "index.server.ts"), "export default function contribute() {}\n");
+  write(join(pluginRoot, "server", "provider.ts"), "export const value = 1;\n");
+  const binary = join(dir, "bin", "deveco");
+  write(binary, "platform binary v1");
   const options = {
-    scope: "workspace" as const,
-    cwd,
+    scope: "global" as const,
     launch: { command: binary, args: ["acp"], env: {} },
   };
   const key = () => devecoCatalogCacheKey(options, pluginRoot, home, env);
@@ -39,13 +79,9 @@ test("catalog key changes with the CLI, configs, workspace and plugin sources", 
   const original = key();
   assert.equal(key(), original);
 
-  write(join(cwd, "deveco.jsonc"), '{ "provider": { "x": {} } }');
-  const projectChanged = key();
-  assert.notEqual(projectChanged, original);
-
   write(join(env.XDG_CONFIG_HOME, "deveco", "deveco.jsonc"), '{ "provider": {} }');
   const userConfigChanged = key();
-  assert.notEqual(userConfigChanged, projectChanged);
+  assert.notEqual(userConfigChanged, original);
 
   write(binary, "platform binary v2 - new build");
   const binaryChanged = key();
@@ -55,9 +91,13 @@ test("catalog key changes with the CLI, configs, workspace and plugin sources", 
   const sourceChanged = key();
   assert.notEqual(sourceChanged, binaryChanged);
 
-  const globalOptions = { scope: "global" as const, launch: options.launch };
   assert.notEqual(
-    devecoCatalogCacheKey(globalOptions, pluginRoot, home, env),
+    devecoCatalogCacheKey(
+      { scope: "global", launch: { ...options.launch, env: { FOO: "bar" } } },
+      pluginRoot,
+      home,
+      env,
+    ),
     sourceChanged,
   );
 });

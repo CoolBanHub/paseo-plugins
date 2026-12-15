@@ -43,8 +43,9 @@ export function createDevecoProvider(options: ResolveDevecoOptions = {}): Provid
     command,
     acpOptions: {
       // Token and agreement refreshes can delay initialize well past the
-      // adapter's 10-second default.
-      startupTimeoutMs: 90_000,
+      // adapter's 10-second default. Paseo's own catalog refresh deadline is
+      // 120 seconds, so this leaves room for startup and session discovery.
+      startupTimeoutMs: 100_000,
       // DevEco lists effort choices for the selected model only: GLM has no
       // Medium while DeepSeek does.
       perModelThinkingOptions: true,
