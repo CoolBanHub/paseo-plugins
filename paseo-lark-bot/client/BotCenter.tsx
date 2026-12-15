@@ -599,6 +599,7 @@ function NavChips({
     // A scroller with no height of its own loops with its content over who is
     // the taller, so the row says how tall it is: one 26px chip and its padding.
     <ScrollView
+      ref={scroller}
       horizontal
       showsHorizontalScrollIndicator={false}
       style={{ height: 42, flexGrow: 0 }}
