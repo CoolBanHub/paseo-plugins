@@ -42,7 +42,7 @@ import {
   type,
   useKit,
 } from "./kit";
-import { RAIL_WIDTH, WIDE_MIN_WIDTH, rowWraps } from "./layout";
+import { RAIL_WIDTH, WIDE_MIN_WIDTH, layoutX, rowWraps } from "./layout";
 import { AddModelsDialog, ModelDialog } from "./ModelDialogs";
 import {
   afterList,
@@ -560,8 +560,11 @@ function SourceChips({
     if (sourceId !== null) scroller.current?.scrollTo({ x: Math.max(0, at(sourceId) - 16), animated: false });
   }, [sourceId, starts]);
 
-  const measured = (id: string) => (event: LayoutChangeEvent) =>
-    setStarts((current) => (current[id] === event.nativeEvent.layout.x ? current : { ...current, [id]: event.nativeEvent.layout.x }));
+  const measured = (id: string) => (event: LayoutChangeEvent) => {
+    const x = layoutX(event);
+    if (x === null) return;
+    setStarts((current) => (current[id] === x ? current : { ...current, [id]: x }));
+  };
 
   const chip = (id: string | null, label: string) => (
     <View onLayout={id === null ? undefined : measured(id)}>

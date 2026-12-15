@@ -15,3 +15,15 @@ const ROW_WRAPS_BELOW = 560;
 export function rowWraps(paneWidth: number): boolean {
   return paneWidth < ROW_WRAPS_BELOW;
 }
+
+/**
+ * Where a view that got this layout event starts from the left, or null when
+ * the event carries no layout. React Native recycles its events: once the
+ * handler returns, `nativeEvent` is null, and a state updater runs only after
+ * the handler. So the position is read here, at the event, and never from the
+ * event object later.
+ */
+export function layoutX(event: { nativeEvent?: { layout?: { x?: number } } | null } | null | undefined): number | null {
+  const x = event?.nativeEvent?.layout?.x;
+  return typeof x === "number" ? x : null;
+}
