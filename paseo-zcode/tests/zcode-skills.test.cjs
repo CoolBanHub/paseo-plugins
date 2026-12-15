@@ -315,6 +315,22 @@ test("the registry lists a session's skills through its own app-server, and says
   await assert.rejects(registry.list({ sessionId: "paseo-1" }), /会话尚未打开/);
 });
 
+test("a deleted skill leaves the list even while the session catalog still lists it", async (t) => {
+  const { home, work } = scratch(t);
+  const one = skillFile(home, ".zcode/skills/one");
+  const gone = skillFile(home, ".zcode/skills/gone");
+  fs.rmSync(path.dirname(gone), { recursive: true, force: true });
+  const registry = new ZcodeSkillsRegistry({ home, temporaryRequest: null });
+  registry.registerSession("paseo-1", {
+    cwd: work,
+    injected: () => true,
+    catalog: async (view) => entries(...(view === "session" ? [one, gone] : [one])),
+  });
+  const result = await registry.list({ sessionId: "paseo-1" });
+  assert.deepEqual(result.skills.map(({ name }) => name), ["one"]);
+  assert.equal(result.pending, false, "the vanished skill is not treated as a pending difference");
+});
+
 test("a session the daemon no longer holds falls back to its directory", async (t) => {
   const { home, work } = scratch(t);
   const one = skillFile(home, ".zcode/skills/one");

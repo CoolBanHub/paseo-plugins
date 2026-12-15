@@ -443,9 +443,14 @@ export class ZcodeSkillsRegistry {
       throw error;
     }
     const overrides = readSkillOverrides(cwd, this.home);
-    const skills = buildSkillViews([...fresh, ...(applied ?? [])], overrides);
+    // A session's catalog can keep a skill for a few seconds after its file is
+    // deleted; one whose SKILL.md is gone is no longer a skill ZCode can load.
+    const present = (entries: readonly ZcodeSkillEntry[]) => entries.filter((entry) => existsSync(entry.path));
+    const freshSkills = present(fresh);
+    const appliedSkills = applied === undefined ? undefined : present(applied);
+    const skills = buildSkillViews([...freshSkills, ...(appliedSkills ?? [])], overrides);
     // Without the Skill tool a session applies no list at all, whatever its catalog says.
-    const pending = applied !== undefined && (session?.injected?.() ?? true) && sessionSkillsPending(skills, applied);
+    const pending = appliedSkills !== undefined && (session?.injected?.() ?? true) && sessionSkillsPending(skills, appliedSkills);
     return { skills, pending, injected: session ? (session.injected?.() ?? true) : null, supported: true };
   }
 

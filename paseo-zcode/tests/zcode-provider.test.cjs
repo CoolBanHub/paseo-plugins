@@ -633,7 +633,11 @@ test("an app-server that refuses the toolDenylist opens the session with its MCP
 });
 
 test("the Skills list reads the session's own catalog, and its connection goes when the session does", async (t) => {
-  const f = await fixture(t, { skillsCatalog: [SKILL_CATALOG_ENTRY] });
+  const one = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "zcode-skill-")), "one", "SKILL.md");
+  fs.mkdirSync(path.dirname(one), { recursive: true });
+  fs.writeFileSync(one, "# one\n");
+  t.after(() => fs.rmSync(path.dirname(path.dirname(one)), { recursive: true, force: true }));
+  const f = await fixture(t, { skillsCatalog: [{ ...SKILL_CATALOG_ENTRY, path: one }] });
   await f.open({ providerOptions: { zcodeSkills: "false" } });
   const listed = await f.skills.list({ sessionId: "paseo-session" });
   assert.deepEqual(listed.skills.map(({ name, enabled }) => [name, enabled]), [["one", true]]);
