@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { View } from "react-native";
 import type { LarkBotIssueBase, LarkBotProviderInfo } from "../shared/contracts.ts";
 import type { BotValues, ChatBinding } from "../shared/settings.ts";
-import { ConfirmButton, PaneHeader, Tag } from "./kit";
+import { Button, PaneHeader, Tag } from "./kit";
 import { PageBody, SectionTabs, type MemberCatalog } from "./forms.tsx";
 import { MembersSection, ModelSection, ReplySection, RuntimeSection, type BindingContext } from "./BindingSections.tsx";
 import { IssuesSection } from "./IssueSection.tsx";
@@ -12,15 +12,14 @@ import {
   withBinding,
   withUserAdded,
   withUserRemoved,
-  withoutBinding,
   type Change,
 } from "./store.ts";
 
 /**
  * The settings of one chat binding, a page of its own: what it is and who
  * answers it in the header, and below it one part of its settings at a time.
- * Every control on the page saves as it is used; taking the binding away is
- * the one thing that asks first.
+ * Every control on the page saves as it is used; taking the chat away is the
+ * one thing that asks first, in the 「移除会话」 dialog the list opens too.
  */
 
 type Section = "model" | "runtime" | "reply" | "members" | "issues";
@@ -39,7 +38,7 @@ export function BindingPage({
   providers,
   providersError,
   commit,
-  onRemoved,
+  onRemove,
   /** Whether the window is too narrow for the rail; the header then puts its actions on a second row. */
   narrow,
   memberCatalog,
@@ -55,8 +54,8 @@ export function BindingPage({
   providers: LarkBotProviderInfo[];
   providersError: string | null;
   commit: Change;
-  /** The page to show once the binding is gone. */
-  onRemoved(): void;
+  /** Opens 「移除会话」 for this chat; nothing is taken away until it says so. */
+  onRemove(): void;
   narrow: boolean;
   memberCatalog: MemberCatalog | undefined;
   onLoadMembers(): void;
@@ -91,15 +90,6 @@ export function BindingPage({
     [chatId, commit],
   );
 
-  const remove = async () => {
-    const name = binding.chatName || binding.chatId;
-    const outcome = await commit(
-      (latest) => withoutBinding(latest, chatId),
-      `已移除 ${name}，这个会话里的 @ 不再被处理`,
-    );
-    if (outcome.ok) onRemoved();
-  };
-
   const tracking = binding.issueTracking === "auto" || binding.issueBaseToken.trim();
   /** The ledger is read each time its part opens, and only then: the function changes with every render. */
   const ledgerNow = useRef(onLedger);
@@ -131,7 +121,7 @@ export function BindingPage({
         title={binding.chatName || "未命名会话"}
         subtitle={`${binding.chatId} · ${facts.provider}${facts.model ? ` · ${facts.model}` : ""}`}
         tags={facts.problem ? <Tag label="不在可用列表" tone="warning" /> : undefined}
-        actions={<ConfirmButton size="sm" label="移除绑定" confirmLabel="确认移除" onConfirm={() => void remove()} />}
+        actions={<Button size="sm" tone="danger" icon="Trash2" label="移除会话" onPress={onRemove} />}
         stacked={narrow}
       />
       <SectionTabs parts={SECTIONS} selected={section} onSelect={setSection} />

@@ -134,6 +134,46 @@ export function withoutBinding(values: BotValues, chatId: string): BotValues {
     : values;
 }
 
+/** A record without one key: the same record when the key was never there. */
+export function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const next = { ...record };
+  delete next[key];
+  return next;
+}
+
+/**
+ * The chat 「移除会话」 asks about: the one the page has now, for as long as
+ * it has it — renamed elsewhere, that is the one to name — and, while the
+ * page shows it as already taken away because its removal is being saved,
+ * the one the dialog was opened with. On the page's values alone the dialog
+ * would go away with that optimistic update and come back new, without a
+ * word of how the save came out, once the page rereads.
+ */
+export function chatToAsk(values: BotValues, opened: ChatBinding): ChatBinding {
+  return findBinding(values, opened.chatId) ?? opened;
+}
+
+/**
+ * What 「移除会话」 says for the chat at hand, on top of what is true of
+ * every chat: what this one still has going on that taking it away neither
+ * stops nor erases. Nothing is said before the status was read — nothing is
+ * known then, and nothing is guessed.
+ */
+export function removalNotes(status: Pick<LarkBotStatus, "sessions" | "cron"> | null, chatId: string): string[] {
+  if (!status) return [];
+  const notes: string[] = [];
+  const running = status.sessions.filter((session) => session.chatId === chatId && session.busy).length;
+  if (running > 0) {
+    notes.push(`这个会话还有 ${running} 个话题在处理中，移除不会打断它们，结果仍会回复到话题里。`);
+  }
+  const scheduled = status.cron.filter((job) => job.chatId === chatId).length;
+  if (scheduled > 0) {
+    notes.push(`它的 ${scheduled} 个定时任务会留着，但移除后到点不再执行；重新添加这个会话后恢复。`);
+  }
+  return notes;
+}
+
 /**
  * Adds to a binding's list of people, each once. Names already on the list
  * are kept: the catalog only knows a name after 「读取群成员」.

@@ -40,11 +40,13 @@ import { AddChatDialog } from "./AddChatDialog.tsx";
 import { BindingPage } from "./BindingPage.tsx";
 import { CredentialsPage } from "./CredentialsPage.tsx";
 import { GlobalSettingsPage } from "./GlobalSettingsPage.tsx";
+import { RemoveChatDialog } from "./RemoveChatDialog.tsx";
 import { useBotSettings } from "./useBotSettings.ts";
 import {
   addableChats,
   bindingFacts,
   cardConsumerLabel,
+  chatToAsk,
   consumerLabel,
   errorMessage,
   findBinding,
@@ -55,6 +57,8 @@ import {
   workload,
   withBinding,
   withBindingAdded,
+  withoutBinding,
+  withoutKey,
   type AddableChat,
   type Change,
   type Outcome,
@@ -124,6 +128,8 @@ function BotCenter() {
   const [ledgerErrors, setLedgerErrors] = useState<Record<string, string | null>>({});
   const [page, setPage] = useState<Page>({ kind: "list" });
   const [adding, setAdding] = useState(false);
+  /** The chat 「移除会话」 was opened with, as it was then; null while the dialog is closed. */
+  const [removing, setRemoving] = useState<ChatBinding | null>(null);
   const wide = useWindowDimensions().width >= WIDE_MIN_WIDTH;
 
   const refreshStatus = useCallback(async () => {
@@ -289,6 +295,28 @@ function BotCenter() {
     if (Date.now() - chats.at > CHATS_STALE_MS) void refreshChats();
   };
 
+  /**
+   * Takes a chat away: its binding, and what the page kept for it — the
+   * member list and the ledger status it had read, which a chat added again
+   * starts without.
+   */
+  const removeBinding = async (chatId: string): Promise<Outcome> => {
+    const name = settings.current()?.chats.find((chat) => chat.chatId === chatId)?.chatName || chatId;
+    const outcome = await commit(
+      (latest) => withoutBinding(latest, chatId),
+      `已移除 ${name}，这个会话里的 @ 不再被处理`,
+    );
+    if (!outcome.ok) return outcome;
+    setRemoving(null);
+    // Its own page, if that is the one on show, gives way to the list.
+    setPage((now) => (now.kind === "binding" && now.chatId === chatId ? { kind: "list" } : now));
+    setMemberCatalogs((now) => withoutKey(now, chatId));
+    setLedgers((now) => withoutKey(now, chatId));
+    setLedgerBusy((now) => withoutKey(now, chatId));
+    setLedgerErrors((now) => withoutKey(now, chatId));
+    return outcome;
+  };
+
   if (settings.load === "loading") {
     return (
       <View testID="lark-bot-page" style={{ flex: 1, backgroundColor: c.bg }}>
@@ -408,6 +436,21 @@ function BotCenter() {
     />
   );
 
+  // The chat as the page has it now; the one the dialog was opened with while the page shows it as already taken away, so the
+  // dialog stays to hear how the save came out instead of coming back new, without the failure, once the page rereads.
+  const removeTarget = removing ? chatToAsk(values, removing) : null;
+  const removeDialog = removeTarget ? (
+    // Keyed on the chat: a failure shown for one chat is not shown for the next.
+    <RemoveChatDialog
+      key={removeTarget.chatId}
+      binding={removeTarget}
+      providers={providers}
+      status={status}
+      onClose={() => setRemoving(null)}
+      onRemove={removeBinding}
+    />
+  ) : null;
+
   let body: ReactNode;
   if (showing.kind === "binding" && selected) {
     const chatId = selected.chatId;
@@ -419,7 +462,7 @@ function BotCenter() {
         providers={providers}
         providersError={providersError}
         commit={commit}
-        onRemoved={toList}
+        onRemove={() => setRemoving(selected)}
         narrow={!wide}
         memberCatalog={memberCatalogs[chatId]}
         onLoadMembers={() => void loadMembers(chatId)}
@@ -474,6 +517,7 @@ function BotCenter() {
           onRetryChats={() => void refreshChats()}
           onRetryStatus={() => void refreshStatus()}
           onAdd={openAdd}
+          onRemove={setRemoving}
           onOpen={(chatId) => setPage({ kind: "binding", chatId })}
           onCredentials={() => setPage({ kind: "credentials" })}
           onGlobal={() => setPage({ kind: "global" })}
@@ -490,6 +534,7 @@ function BotCenter() {
         {body}
       </View>
       {addDialog}
+      {removeDialog}
     </View>
   );
 }
@@ -634,6 +679,7 @@ function OverviewPage({
   onRetryStatus,
   onAdd,
   onOpen,
+  onRemove,
   onCredentials,
   onGlobal,
 }: {
@@ -649,6 +695,8 @@ function OverviewPage({
   onRetryStatus(): void;
   onAdd(): void;
   onOpen(chatId: string): void;
+  /** Opens 「移除会话」 for a chat; nothing is taken away until it says so. */
+  onRemove(binding: ChatBinding): void;
   onCredentials(): void;
   onGlobal(): void;
 }) {
@@ -710,6 +758,7 @@ function OverviewPage({
                 providers={providers}
                 busy={Boolean(status?.sessions.some((session) => session.chatId === binding.chatId && session.busy))}
                 onPress={() => onOpen(binding.chatId)}
+                onRemove={() => onRemove(binding)}
               />
             </Fragment>
           ))}
@@ -801,61 +850,75 @@ function OverviewPage({
   );
 }
 
-/** One chat: its name, who answers it, and what else is true of it. Pressing the row opens its settings. */
+/**
+ * One chat: its name, who answers it, and what else is true of it. Pressing
+ * the row opens its settings; the bin at the end of it opens 「移除会话」.
+ */
 function BindingRow({
   binding,
   providers,
   busy,
   onPress,
+  onRemove,
 }: {
   binding: ChatBinding;
   providers: LarkBotProviderInfo[];
   /** Whether a turn is running in this chat right now. */
   busy: boolean;
   onPress(): void;
+  /** Opens 「移除会话」 for this chat. */
+  onRemove(): void;
 }) {
   const c = useKit();
   const facts = bindingFacts(binding, providers);
   const provider = findProvider(providers, binding.provider);
+  const name = binding.chatName || binding.chatId;
   // A permission of its own is worth seeing in the list: it is what keeps a chat from doing more than it may.
   const ownPermission =
     binding.permission && binding.permission !== provider?.defaultPermission
       ? permissionLabel(provider, binding.permission)
       : null;
   return (
-    <Hoverable
-      accessibilityRole="button"
-      accessibilityLabel={`打开 ${binding.chatName || binding.chatId} 的设置`}
-      onPress={onPress}
-      style={({ hovered, pressed }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 10,
-        paddingHorizontal: 12,
-        paddingVertical: 10,
-        borderRadius: radius.card,
-        ...transition,
-        backgroundColor: pressed ? c.press : hovered ? c.hover : "transparent",
-      })}
-    >
-      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          {facts.problem ? <StatusDot color={c.warning} label="需要处理" /> : null}
-          <Text numberOfLines={1} style={{ ...type.body, fontWeight: "500", color: c.text, flexShrink: 1 }}>
-            {binding.chatName || "未命名会话"}
+    // The way in and the way out sit side by side, neither inside the other, so each is pressed on its own.
+    <View style={{ flexDirection: "row", alignItems: "center", paddingRight: 4 }}>
+      <Hoverable
+        accessibilityRole="button"
+        accessibilityLabel={`打开 ${name} 的设置`}
+        onPress={onPress}
+        style={({ hovered, pressed }) => ({
+          flex: 1,
+          minWidth: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+          paddingLeft: 12,
+          paddingRight: 4,
+          paddingVertical: 10,
+          borderRadius: radius.card,
+          ...transition,
+          backgroundColor: pressed ? c.press : hovered ? c.hover : "transparent",
+        })}
+      >
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {facts.problem ? <StatusDot color={c.warning} label="需要处理" /> : null}
+            <Text numberOfLines={1} style={{ ...type.body, fontWeight: "500", color: c.text, flexShrink: 1 }}>
+              {binding.chatName || "未命名会话"}
+            </Text>
+            {facts.short ? <Tag label={facts.short} tone="warning" /> : null}
+            {ownPermission ? <Tag label={ownPermission} /> : null}
+            {binding.issueTracking === "auto" ? <Tag label="跟踪话题" /> : null}
+            {binding.allowedUsers.length ? <Tag label={`${binding.allowedUsers.length} 人可 @`} /> : null}
+          </View>
+          <Text numberOfLines={1} style={{ ...type.small, color: c.muted }}>
+            {binding.chatId} · {facts.provider}
+            {facts.model ? ` · ${facts.model}` : ""}
           </Text>
-          {facts.short ? <Tag label={facts.short} tone="warning" /> : null}
-          {ownPermission ? <Tag label={ownPermission} /> : null}
-          {binding.issueTracking === "auto" ? <Tag label="跟踪话题" /> : null}
-          {binding.allowedUsers.length ? <Tag label={`${binding.allowedUsers.length} 人可 @`} /> : null}
         </View>
-        <Text numberOfLines={1} style={{ ...type.small, color: c.muted }}>
-          {binding.chatId} · {facts.provider}
-          {facts.model ? ` · ${facts.model}` : ""}
-        </Text>
-      </View>
-      {busy ? <Tag label="处理中" tone="warning" /> : null}
-      <Icon name="ChevronRight" size={14} color={c.muted} />
-    </Hoverable>
+        {busy ? <Tag label="处理中" tone="warning" /> : null}
+        <Icon name="ChevronRight" size={14} color={c.muted} />
+      </Hoverable>
+      <IconButton icon="Trash2" label={`移除会话 ${name}`} danger onPress={onRemove} />
+    </View>
   );
 }

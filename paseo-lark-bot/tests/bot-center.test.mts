@@ -6,6 +6,7 @@ import {
   addableChats,
   appSource,
   bindingFacts,
+  chatToAsk,
   consumerLabel,
   createSaveQueue,
   defaultAcceptors,
@@ -23,12 +24,14 @@ import {
   permissionLabel,
   readOpenIds,
   readValues,
+  removalNotes,
   workload,
   withBinding,
   withBindingAdded,
   withUserAdded,
   withUserRemoved,
   withoutBinding,
+  withoutKey,
 } from "../client/store.ts";
 
 // What the bot center's pages show of the settings, and the changes they
@@ -116,6 +119,61 @@ test("a binding is added once and taken away for good", () => {
   assert.equal(withoutBinding(removed, "oc_a"), removed);
   assert.equal(findBinding(removed, "oc_a"), undefined);
   assert.equal(findBinding(removed, "oc_b")?.chatName, "乙");
+});
+
+test("what the page kept for a chat goes with it, and the record given is left as it was", () => {
+  const kept = { oc_a: 1, oc_b: 2 };
+  assert.deepEqual(withoutKey(kept, "oc_a"), { oc_b: 2 });
+  assert.deepEqual(kept, { oc_a: 1, oc_b: 2 });
+  // A chat the page kept nothing for leaves the record itself, not a copy.
+  assert.equal(withoutKey(kept, "oc_none"), kept);
+});
+
+test("the chat the dialog asks about is the page's, or the one it was opened with while the page shows it as gone", () => {
+  const opened = newBinding("oc_a", "甲", "claude");
+  const renamed = withBindingAdded(botValuesSchema.parse({}), { ...opened, chatName: "甲（新）" });
+  // Renamed elsewhere since: the dialog asks about the chat as it is now.
+  assert.equal(chatToAsk(renamed, opened)?.chatName, "甲（新）");
+  // The page shows it as already taken away while its removal is being saved: the dialog keeps the chat it was opened with.
+  const saving = withoutBinding(renamed, "oc_a");
+  assert.equal(chatToAsk(saving, opened), opened);
+});
+
+test("taking a chat away says what it still has going on, and nothing before the status was read", () => {
+  const session = (chatId: string, topicKey: string, busy: boolean) => ({ chatId, topicKey, agentId: null, busy, queued: 0 });
+  const job = (id: string, chatId: string) => ({
+    id,
+    chatId,
+    expression: "0 6 * * *",
+    prompt: "总结",
+    enabled: true,
+    nextRunAt: null,
+    lastRunAt: null,
+    lastError: null,
+  });
+  // Nothing to add for a chat with nothing going on, and nothing known before the status was read.
+  assert.deepEqual(removalNotes(status(), "oc_a"), []);
+  assert.deepEqual(removalNotes(null, "oc_a"), []);
+  assert.deepEqual(
+    removalNotes(
+      status({
+        sessions: [session("oc_a", "t1", true), session("oc_a", "t2", false), session("oc_b", "t3", true)],
+        cron: [job("j1", "oc_a"), job("j2", "oc_b")],
+      }),
+      "oc_a",
+    ),
+    [
+      "这个会话还有 1 个话题在处理中，移除不会打断它们，结果仍会回复到话题里。",
+      "它的 1 个定时任务会留着，但移除后到点不再执行；重新添加这个会话后恢复。",
+    ],
+  );
+  // An idle topic is not one in progress, and another chat's are not this chat's.
+  assert.deepEqual(removalNotes(status({ sessions: [session("oc_a", "t2", false), session("oc_b", "t3", true)] }), "oc_a"), []);
+  assert.deepEqual(removalNotes(status({ cron: [job("j2", "oc_b")] }), "oc_a"), []);
+  assert.deepEqual(
+    removalNotes(status({ sessions: [session("oc_a", "t1", true), session("oc_a", "t4", true)] }), "oc_a"),
+    ["这个会话还有 2 个话题在处理中，移除不会打断它们，结果仍会回复到话题里。"],
+  );
 });
 
 test("people go onto a list once, and a name already known there is kept", () => {

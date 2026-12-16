@@ -4622,6 +4622,7 @@ export function createDispatcher(options: DispatcherOptions) {
       botOpenId: cachedBotOpenId,
       cron: cron.list().map((job) => ({
         id: job.id,
+        chatId: job.chatId,
         expression: job.expression,
         prompt: job.prompt,
         enabled: job.enabled,

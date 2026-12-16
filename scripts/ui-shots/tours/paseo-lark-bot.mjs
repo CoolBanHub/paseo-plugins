@@ -10,6 +10,11 @@
 /** Opens a chat's own page from wherever its row is: the rail on a wide window, the chips on a narrow one. */
 const OPEN = "await press('打开 设计评审 的设置', 2000);";
 
+/** 「移除会话」 opened, until what it says about the chat is on the page. */
+const REMOVE_SAID = "await waitFor(() => saidInDialog().includes('不再被处理'), 4000);";
+// The two ways of opening 「移除会话」 are what one change added. Where they are not (on the baseline), the still
+// is of the list, or of the chat's page, as it was. Nothing is confirmed, so nothing is taken away.
+
 export default {
   id: "paseo-lark-bot",
   kind: "screen",
@@ -24,7 +29,17 @@ export default {
       title: "添加会话",
       run: "await press('添加会话', 2500); await waitFor(() => has('添加 前端周会'), 8000);",
     },
+    {
+      name: "remove",
+      title: "移除会话",
+      run: `if (find('移除会话 设计评审')) { await press('移除会话 设计评审', 2500); ${REMOVE_SAID} }`,
+    },
     { name: "binding-model", title: "会话设置：模型与权限", run: OPEN },
+    {
+      name: "binding-remove",
+      title: "会话设置：移除会话",
+      run: `${OPEN} if (find('移除会话')) { await press('移除会话', 2500); ${REMOVE_SAID} }`,
+    },
     { name: "binding-runtime", title: "会话设置：运行环境", run: `${OPEN} await press('运行环境', 1500);` },
     { name: "binding-reply", title: "会话设置：回复", run: `${OPEN} await press('回复', 1500);` },
     { name: "binding-mention", title: "会话设置：@ 名单", run: `${OPEN} await press('@ 名单', 1500);` },

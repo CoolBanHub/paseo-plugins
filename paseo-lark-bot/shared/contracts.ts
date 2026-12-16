@@ -181,6 +181,8 @@ export const larkBotStatusRpc = defineRpc({
     cron: z.array(
       z.object({
         id: z.string(),
+        /** The chat a job posts into; 「移除会话」 says what becomes of a chat's jobs. */
+        chatId: z.string(),
         expression: z.string(),
         prompt: z.string(),
         enabled: z.boolean(),

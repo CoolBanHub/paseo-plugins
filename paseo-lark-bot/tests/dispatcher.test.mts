@@ -385,6 +385,46 @@ describe("createDispatcher", () => {
     assert.ok(h.replies[0].text.includes("已经修复"));
   });
 
+  // 「移除会话」 tells a chat that still has a topic in progress that removing it stops nothing.
+  it("answers the turn that was running when its chat's binding was taken away", async () => {
+    const values = baseValues();
+    const h = makeHarness(values);
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    assert.equal(h.dispatch.status().sessions[0]?.busy, true);
+
+    values.chats = [];
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "已经修复，原因是空指针。"));
+    await flush();
+    assert.deepEqual(
+      h.replies.map((reply) => [reply.messageId, reply.text.includes("已经修复"), reply.format, reply.replyInThread]),
+      [["om_1", true, "markdown", true]],
+    );
+  });
+
+  it("goes on to answer what had queued behind that turn, each under its own message", async () => {
+    const values = baseValues();
+    const h = makeHarness(values);
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    await h.dispatch.handleMessageEvent(
+      groupEvent({ message_id: "om_2", root_id: "om_1", thread_id: "omt_1", content: "@_user_1 第二条" }),
+    );
+    await flush();
+    assert.equal(h.dispatch.status().sessions[0]?.queued, 1);
+
+    values.chats = [];
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "第一轮答复"));
+    await flush();
+    assert.equal(h.runCalls.length, 1);
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "第二轮答复"));
+    await flush();
+    assert.ok(h.replies.some((reply) => reply.messageId === "om_2" && reply.text.includes("第二轮答复")));
+    assert.deepEqual(h.dispatch.status().sessions, [
+      { chatId: "oc_group", topicKey: "om_1", agentId: "agent-1", busy: false, queued: 0 },
+    ]);
+  });
+
   it("sends the AI-rewritten answer when replyRewrite is always", async () => {
     const values = baseValues();
     values.chats[0] = {
@@ -4070,6 +4110,8 @@ describe("scheduled prompts", () => {
       );
       await flush();
       assert.match(h.replies[0]?.text ?? "", /已创建定时任务/);
+      // The status names the chat a job posts into: 「移除会话」 says what becomes of the chat's jobs.
+      assert.equal(h.dispatch.status().cron[0]?.chatId, "oc_group");
 
       now = new Date(2026, 0, 1, 6, 0, 0).getTime();
       await h.dispatch.runCronTick();
