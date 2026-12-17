@@ -149,10 +149,15 @@ async function knownRef(run: GitRun, cwd: string, ref: string): Promise<boolean>
   }
 }
 
+/**
+ * Why a failed command failed, for a toast: the first four lines of what git
+ * printed — a remote it could not reach in the panel's words instead
+ * (`unreachableRemote`) — else the error's own message.
+ */
 export function describeError(err: unknown): string {
   const stderr = (err as { stderr?: unknown }).stderr;
   if (typeof stderr === "string" && stderr.trim().length > 0) {
-    return stderr.trim().split("\n").slice(0, 4).join("\n");
+    return unreachableRemote(stderr) ?? stderr.trim().split("\n").slice(0, 4).join("\n");
   }
   const message = err instanceof Error ? err.message : String(err);
   return message.split("\n").slice(0, 4).join("\n");
@@ -185,6 +190,114 @@ export function verdictLines(stderr: string): string {
   return lines.slice(from, from + 4).join("\n");
 }
 
+/** An access refusal: the keys are the thing to look at after all, so git's words stay. */
+const ACCESS_REFUSED = /Permission denied \(/;
+
+/** What a connection that was never made came to, by the name the transport gives it. */
+const NOT_CONNECTED: Readonly<Record<string, string | undefined>> = {
+  "Connection refused": "被拒绝",
+  "Connection timed out": "超时",
+  "Operation timed out": "超时",
+  "Network is unreachable": "网络不通",
+  "No route to host": "网络不通",
+};
+
+/**
+ * curl's reasons, after `unable to access`, for a connection that broke off.
+ * What follows them otherwise is a server answering or a certificate not
+ * trusted, and stays git's.
+ */
+const DROPPED =
+  /Connection reset by peer|(?:Recv|Send) failure|SSL_ERROR_SYSCALL|HTTP2? framing|transfer closed|failed to receive handshake|GnuTLS recv error/;
+
+/**
+ * The lines a transport prints when the remote could not be reached, each with
+ * what it says in the panel's words. `stderr` is read from the top: the line
+ * that names the cause comes before the dropped connection it led to — `nc`
+ * refusing to dial a proxy, then the connection ssh reports closed.
+ */
+const UNREACHABLE: readonly (readonly [RegExp, (match: RegExpExecArray) => string | null])[] = [
+  // A name nothing resolves, whichever transport asked for it.
+  [/^ssh: Could not resolve hostname (\S+?): /, ([, host]) => `解析不了主机名 ${host}`],
+  [/^fatal: unable to (?:access '[^']*': Could not resolve (?:host|proxy): |look up )(\S+)/, ([, host]) => `解析不了主机名 ${host}`],
+  // Never connected: to the host, or to the proxy a ProxyCommand was to tunnel through.
+  [
+    /^ssh: connect to host (\S+) port (\d+): (.+)$/,
+    ([, host, port, reason]) => `连接 ${host}:${port} ${NOT_CONNECTED[reason] ?? `失败（${reason}）`}`,
+  ],
+  [
+    /^fatal: unable to access '[^']*': Failed to connect to (\S+) port (\d+)(?: after \d+ ms)?: (.+)$/,
+    ([, host, port, reason]) => `连接 ${host}:${port} ${NOT_CONNECTED[reason] ?? "失败"}`,
+  ],
+  [/^fatal: unable to connect to (\S+)/, ([, host]) => `连接 ${host} 失败`],
+  [/^fatal: unable to access '[^']*': (?:Connection|Operation) timed out after \d+ milliseconds/, () => "连接超时"],
+  [/^nc: connectx? (?:to address |to )?(\S+) port (\d+)(?: \([a-z]+\))? failed: /, ([, host, port]) => `代理 ${host}:${port} 连不上`],
+  [/^fatal: unable to access '[^']*': Received HTTP code (\d+) from proxy after CONNECT$/, ([, code]) => `代理拒绝建立连接，HTTP ${code}`],
+  // Connected, then dropped before the handshake. A peer ssh calls `UNKNOWN` is one reached through a ProxyCommand.
+  [/^(?:kex_exchange_identification|ssh_exchange_identification|banner exchange): /, () => "SSH 连接在握手前就断了"],
+  [/^Connection closed by UNKNOWN port 65535$/, () => "经代理命令转发的 SSH 连接在握手前就断了"],
+  [/^Connection closed by (\S+) port (\d+)$/, ([, host, port]) => `SSH 连接被 ${host}:${port} 关闭`],
+  [/^Connection reset by (\S+) port (\d+)$/, ([, host, port]) => `SSH 连接被 ${host}:${port} 重置`],
+  // Broken off midway through.
+  [/^(?:error: RPC failed; curl|fatal: early EOF$)/, () => "传输中断"],
+  [/^fatal: unable to access '[^']*': (.+)$/, ([, reason]) => (DROPPED.test(reason) ? "连接中断" : null)],
+];
+
+/** Why the remote could not be reached, by the first line that says so; null when none does. */
+function unreachableWhy(stderr: string): string | null {
+  if (ACCESS_REFUSED.test(stderr)) return null;
+  for (const line of stderr.split(/\r\n|\r|\n/)) {
+    for (const [pattern, why] of UNREACHABLE) {
+      const match = pattern.exec(line);
+      const said = match === null ? null : why(match);
+      if (said !== null) return said;
+    }
+  }
+  return null;
+}
+
+/** How a remote that could not be reached is named; the cause follows it. */
+const NO_REMOTE = "连不上远端仓库：";
+
+/**
+ * A remote git could not reach, in the panel's words; null for any other
+ * failure, an access refusal among them. Whatever keeps a remote away — a
+ * name that does not resolve, a connection refused, timed out or dropped
+ * before the handshake, a proxy that will not tunnel — a fetch or a pull
+ * reports with the same advice to check the access rights as a refused key.
+ */
+export function unreachableRemote(stderr: string): string | null {
+  const why = unreachableWhy(stderr);
+  return why === null ? null : `${NO_REMOTE}${why}；这是网络或代理的问题，不是密钥或权限问题，检查网络或代理后重试`;
+}
+
+/**
+ * Whether git was stopped by the timeout rather than ending itself: execFile's
+ * error then carries `killed`, and whatever git had printed is all there is
+ * to read. Output past maxBuffer is an error of its own, without `killed`.
+ */
+function stoppedByTimeout(err: unknown): boolean {
+  return (err as { killed?: unknown } | null)?.killed === true;
+}
+
+/** The commands that go to the remote; stopped by the timeout, the remote was still to answer. */
+const REMOTE_COMMANDS: ReadonlySet<string> = new Set(["fetch", "pull", "push", "ls-remote"]);
+
+/**
+ * A command to the remote that the timeout stopped before git printed
+ * anything: the remote had not answered by then — a proxy that takes the
+ * connection and never speaks. The cause alone; null for anything else: git
+ * ending itself, a hook whose output is there to read, a command that never
+ * leaves the machine.
+ */
+function timedOutRemote(err: unknown, waitedMs: number | undefined): string | null {
+  const stderr = (err as { stderr?: unknown }).stderr;
+  if (waitedMs === undefined || !stoppedByTimeout(err) || (typeof stderr === "string" && stderr.trim().length > 0)) {
+    return null;
+  }
+  return `等了 ${Math.ceil(waitedMs / 1000)} 秒没有回应，已中止`;
+}
+
 /**
  * Global options carried by every invocation. git quotes non-ASCII paths as
  * C-style octal escapes by default (`core.quotepath`), which turns Chinese
@@ -197,7 +310,15 @@ async function runChecked(run: GitRun, args: readonly string[], cwd: string, tim
     return await run([...GIT_GLOBAL_ARGS, ...args], cwd, timeoutMs);
   } catch (err) {
     //execFile rejects on non-zero exits; surface git's own words, keeping the whole output on `cause`.
-    throw new Error(describeError(err), { cause: err });
+    const timedOut = timedOutRemote(err, REMOTE_COMMANDS.has(args[0] ?? "") ? timeoutMs : undefined);
+    if (timedOut === null) throw new Error(describeError(err), { cause: err });
+    // execFile's own message is only "Command failed". Nor is it a refused key: that ends by itself, and quickly.
+    // 多半, not 是: a pre-push hook that printed nothing for as long looks the same.
+    // `remoteWhy` keeps the cause for a sentence that names the remote itself (`remoteFailure`).
+    throw Object.assign(
+      new Error(`${NO_REMOTE}${timedOut}；多半是网络或代理的问题，不是密钥或权限问题，检查网络或代理后重试`, { cause: err }),
+      { remoteWhy: timedOut },
+    );
   }
 }
 
@@ -1211,7 +1332,7 @@ async function deleteRemoteTags(run: GitRun, root: string, names: readonly strin
     found = names.filter((tag) => listed.has(tag));
   } catch (err) {
     // Not reached, so nothing changed there.
-    return { name, found: 0, deleted: 0, remaining: [], error: firstLine(err) };
+    return { name, found: 0, deleted: 0, remaining: [], error: remoteFailure(err) };
   }
   if (found.length === 0) return { name, found: 0, deleted: 0, remaining: [], error: null };
   let refused: string | null = null;
@@ -1221,7 +1342,7 @@ async function deleteRemoteTags(run: GitRun, root: string, names: readonly strin
       const refspecs = found.slice(start, start + TAG_DELETE_BATCH).map((tag) => `:refs/tags/${tag}`);
       await runChecked(run, ["push", name, ...refspecs], root, 120_000);
     } catch (err) {
-      refused = pushRefusal(err) ?? firstLine(err);
+      refused = pushRefusal(err) ?? remoteFailure(err);
     }
   }
   let after: Set<string>;
@@ -1229,7 +1350,7 @@ async function deleteRemoteTags(run: GitRun, root: string, names: readonly strin
     after = await remoteTags(run, root, name);
   } catch (err) {
     // It took the pushes but will not say what it kept; count everything as still there.
-    return { name, found: found.length, deleted: 0, remaining: found, error: firstLine(err) };
+    return { name, found: found.length, deleted: 0, remaining: found, error: remoteFailure(err) };
   }
   const remaining = found.filter((tag) => after.has(tag));
   return { name, found: found.length, deleted: found.length - remaining.length, remaining, error: remaining.length > 0 ? refused : null };
@@ -1257,6 +1378,12 @@ function pushRefusal(err: unknown): string | null {
 
 function firstLine(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).split("\n")[0] ?? "";
+}
+
+/** Why the remote could not be reached or did not answer — the sentence around it says so — else git's first line. */
+function remoteFailure(err: unknown): string {
+  const timedOut = (err as { remoteWhy?: unknown } | null)?.remoteWhy;
+  return unreachableWhy(fullStderr(err) ?? "") ?? (typeof timedOut === "string" ? timedOut : null) ?? firstLine(err);
 }
 
 /**
@@ -1448,6 +1575,8 @@ async function pullFastForward(run: GitRun, root: string): Promise<PullResult> {
     // A refusal with words of its own outranks divergence: an unfinished merge always comes with one, and cannot be acted on yet.
     const known = await knownPullFailure(run, root, stderr);
     if (known !== null) return failed(known);
+    // Stopped by the timeout: the pull never fetched, so the tracking refs say nothing about the remote now.
+    if (stoppedByTimeout((err as { cause?: unknown } | null)?.cause)) return failed(err instanceof Error ? err.message : String(err));
     const diverged = await divergedGap(run, root);
     if (diverged !== null) {
       return {
@@ -1500,9 +1629,13 @@ const UNRESOLVED_CONFLICTS = /^error: Pulling is not possible because you have u
 /**
  * A refusal git words always the same way, said in the panel's words instead;
  * null for anything else. `stderr` is read whole — a pull reports its fetch
- * first, and the four lines a toast keeps would all be that.
+ * first, and the four lines a toast keeps would all be that. A remote that
+ * could not be reached comes before the rest: what the tracking refs remember
+ * is an earlier fetch, and says nothing about the remote now.
  */
 async function knownPullFailure(run: GitRun, root: string, stderr: string): Promise<string | null> {
+  const unreachable = unreachableRemote(stderr);
+  if (unreachable !== null) return unreachable;
   if (NO_UPSTREAM.test(stderr)) {
     const branch = await branchOf(run, root);
     return `当前分支${branch ? ` ${branch}` : ""} 没有上游分支，无法拉取；推送一次并建立跟踪后即可拉取`;

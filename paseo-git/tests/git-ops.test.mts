@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { test } from "node:test";
@@ -12,6 +14,7 @@ import {
   gitBranchRename,
   gitBranches,
   gitCommit,
+  gitFetch,
   gitLog,
   gitMerge,
   gitPaths,
@@ -40,6 +43,7 @@ import {
   parseTagsBody,
   parseWorktreeList,
   resolveWorktreePath,
+  unreachableRemote,
   verdictLines,
 } from "../server/git-ops.ts";
 import type { GitRun } from "../server/git-ops.ts";
@@ -1897,6 +1901,234 @@ test("verdictLines 从 git 的判定行开始取，跳过前面的 fetch 输出�
     "hook: step 4",
   ].join("\n"));
   assert.equal(verdictLines(""), "");
+});
+
+/** git 的原话：origin 经 ~/.ssh/config 里的 ProxyCommand 走本机代理，线路断开时（GitHub，OpenSSH 10.3）。 */
+const VIA_PROXY = [
+  "Connection closed by UNKNOWN port 65535",
+  "fatal: Could not read from remote repository.",
+  "",
+  "Please make sure you have the correct access rights",
+  "and the repository exists.",
+].join("\n");
+const NETWORK = "；这是网络或代理的问题，不是密钥或权限问题，检查网络或代理后重试";
+
+test("unreachableRemote 把连不上远端的报错换成面板的说明，点出是哪里不通", () => {
+  const unreachable = (lines: string[], why: string) =>
+    assert.equal(unreachableRemote(lines.join("\n")), `连不上远端仓库：${why}${NETWORK}`, lines.join("\n"));
+  // 前四条是 git 2.54 在 macOS 上对着不通的端口和域名跑出来的原话；其余按 curl、OpenSSH 各自固定的写法
+  unreachable([VIA_PROXY], "经代理命令转发的 SSH 连接在握手前就断了");
+  unreachable(
+    ["ssh: connect to host 127.0.0.1 port 1: Connection refused", "fatal: Could not read from remote repository."],
+    "连接 127.0.0.1:1 被拒绝",
+  );
+  unreachable(
+    ["fatal: unable to access 'http://127.0.0.1:1/x.git/': Failed to connect to 127.0.0.1 port 1 after 2 ms: Couldn't connect to server"],
+    "连接 127.0.0.1:1 失败",
+  );
+  unreachable(
+    ["fatal: unable to access 'http://nonexistent.invalid/x.git/': Could not resolve host: nonexistent.invalid"],
+    "解析不了主机名 nonexistent.invalid",
+  );
+  unreachable(
+    ["kex_exchange_identification: Connection closed by remote host", "fatal: Could not read from remote repository."],
+    "SSH 连接在握手前就断了",
+  );
+  unreachable(
+    ["Connection closed by 140.82.121.4 port 22", "fatal: Could not read from remote repository."],
+    "SSH 连接被 140.82.121.4:22 关闭",
+  );
+  unreachable(
+    ["Connection reset by 140.82.121.4 port 22", "fatal: the remote end hung up unexpectedly"],
+    "SSH 连接被 140.82.121.4:22 重置",
+  );
+  unreachable(
+    ["ssh: connect to host github.com port 22: Operation timed out", "fatal: Could not read from remote repository."],
+    "连接 github.com:22 超时",
+  );
+  unreachable(
+    [
+      "ssh: Could not resolve hostname github.com: nodename nor servname provided, or not known",
+      "fatal: Could not read from remote repository.",
+    ],
+    "解析不了主机名 github.com",
+  );
+  unreachable(
+    ["fatal: unable to access 'https://github.com/x/y.git/': Operation timed out after 300000 milliseconds with 0 bytes received"],
+    "连接超时",
+  );
+  unreachable(
+    ["fatal: unable to access 'https://github.com/x/y.git/': Received HTTP code 502 from proxy after CONNECT"],
+    "代理拒绝建立连接，HTTP 502",
+  );
+  // 先读到的是原因：nc 拨不通代理，ssh 随后报连接被关闭
+  unreachable(
+    [
+      "nc: connect to 127.0.0.1 port 7897 (tcp) failed: Connection refused",
+      "ssh_exchange_identification: Connection closed by remote host",
+      "fatal: Could not read from remote repository.",
+    ],
+    "代理 127.0.0.1:7897 连不上",
+  );
+  unreachable(
+    [
+      "Writing objects: 100% (3/3), 500 bytes | 500.00 KiB/s, done.",
+      "error: RPC failed; curl 56 Recv failure: Connection reset by peer",
+      "fatal: the remote end hung up unexpectedly",
+    ],
+    "传输中断",
+  );
+  unreachable(
+    ["fatal: unable to access 'https://github.com/x/y.git/': Error in the HTTP2 framing layer"],
+    "连接中断",
+  );
+  // 拉取先把 fetch 的输出写在前面，原因在后面
+  unreachable(
+    [
+      "From origin",
+      " * [new branch]      feature/x -> origin/feature/x",
+      "ssh: connect to host github.com port 22: Connection refused",
+      "fatal: Could not read from remote repository.",
+    ],
+    "连接 github.com:22 被拒绝",
+  );
+  assert.equal(describeError({ stderr: VIA_PROXY }), unreachableRemote(VIA_PROXY), "toast 读的 describeError 也换成这句");
+});
+
+test("unreachableRemote：不是连不上的失败留给 git 的原话，权限不够尤其如此", () => {
+  const kept = (stderr: string) => assert.equal(unreachableRemote(stderr), null, stderr);
+  kept("git@github.com:xmsz-stu/baby-sit.git: Permission denied (publickey).\nfatal: Could not read from remote repository.");
+  kept("ERROR: Repository not found.\nfatal: Could not read from remote repository.");
+  kept("fatal: '/tmp/nowhere' does not appear to be a git repository\nfatal: Could not read from remote repository.");
+  kept("fatal: unable to access 'https://github.com/x/y.git/': The requested URL returned error: 403");
+  kept(
+    "fatal: unable to access 'https://github.com/x/y.git/': server certificate verification failed. CAfile: /etc/ssl/certs/ca-certificates.crt CRLfile: none",
+  );
+  kept("fatal: unable to access 'github.comfoo': URL using bad/illegal format or missing URL");
+  // 钩子输出里提到的不算：不在行首
+  kept("deploy: ssh: connect to host github.com port 22: Connection refused");
+  kept("");
+});
+
+test("获取、拉取、推送连不上远端时提示是网络或代理的问题；远端上的标签没删成时原因用短的一句", async () => {
+  await withFixtureRepo(async (repo) => {
+    // 只有联网的命令失败，其余照常跑（runChecked 先给参数带上 -c 全局选项）
+    const offline: GitRun = async (args, cwd, timeoutMs) => {
+      if (["fetch", "pull", "push", "ls-remote"].includes((args[0] === "-c" ? args[2] : args[0]) ?? "")) {
+        throw Object.assign(new Error("exit 128"), { stderr: `${VIA_PROXY}\n` });
+      }
+      return testRun(args, cwd, timeoutMs);
+    };
+    assert.equal((await gitFetch(offline, repo.root)).error, unreachableRemote(VIA_PROXY));
+    for (const strategy of [undefined, "rebase", "merge"] as const) {
+      const pulled = await gitPull(offline, repo.root, strategy);
+      assert.equal(pulled.ok, false);
+      assert.equal(pulled.diverged, null, "远端不通时不按分叉处理");
+      assert.equal(pulled.error, unreachableRemote(VIA_PROXY));
+    }
+    const pushed = await gitPush(offline, repo.root, false);
+    assert.equal(pushed.ok, false);
+    assert.equal(pushed.rejected, null);
+    assert.equal(pushed.error, unreachableRemote(VIA_PROXY));
+    assert.equal((await git(repo.root, "rev-parse", "HEAD")).trim(), repo.hashes.c6, "获取、拉取、推送都没动仓库");
+    // 前面已经说了访问不了，括号里只要原因
+    const tags = await gitTagDeleteMany(offline, repo.root, ["v1"], { remote: true });
+    assert.equal(tags.ok, true);
+    assert.equal(
+      tags.message,
+      "已删除标签 v1，无法访问 origin（经代理命令转发的 SSH 连接在握手前就断了），远端上的标签没有删除，下次获取远端更新时会被取回来",
+    );
+  });
+});
+
+/** execFile 在 timeout 到了时的错误：killed、code null，stderr 里是 git 到那时打印过的东西。 */
+const stopped = (stderr: string, command: string) =>
+  Object.assign(new Error(`Command failed: git ${command}`), { killed: true, signal: "SIGTERM", code: null, stdout: "", stderr });
+
+/** 一个字都没打印就被停下的推送，在面板嘴里是什么。 */
+const TIMED_OUT = "连不上远端仓库：等了 120 秒没有回应，已中止；多半是网络或代理的问题，不是密钥或权限问题，检查网络或代理后重试";
+
+/** 只有联网的命令失败（runChecked 先给参数带上 -c 全局选项），其余照常跑；失败成什么样由 `failed` 说。 */
+const failingRemotes = (failed: (command: string) => never): GitRun =>
+  async (args, cwd, timeoutMs) => {
+    const command = args[0] === "-c" ? args[2] : args[0];
+    if (["fetch", "pull", "push", "ls-remote"].includes(command ?? "")) failed(command ?? "");
+    return testRun(args, cwd, timeoutMs);
+  };
+
+test("远端收下连接却一直不回应、到超时被停下时报连不上远端；钩子说过话的显示钩子的话，不出本机的命令不怪远端", async () => {
+  await withFixtureRepo(async (repo) => {
+    const stalled = failingRemotes(() => {
+      throw stopped("", "push");
+    });
+    const pushed = await gitPush(stalled, repo.root, false);
+    assert.equal(pushed.ok, false);
+    assert.equal(pushed.rejected, null);
+    assert.equal(pushed.error, TIMED_OUT);
+    // 推送前的钩子跑到一半被停下：它说过的话比超时更说明情况
+    const hooking = failingRemotes(() => {
+      throw stopped("Running tests…\n.. 40 passed\n", "push");
+    });
+    assert.equal((await gitPush(hooking, repo.root, false)).error, "Running tests…\n.. 40 passed");
+    // 不出本机的命令被停下时没有远端可怪，还是 execFile 的那句话
+    const local: GitRun = async (args, cwd, timeoutMs) => {
+      if (args[2] === "tag") throw stopped("", "tag -d v1");
+      return testRun(args, cwd, timeoutMs);
+    };
+    const tags = await gitTagDeleteMany(local, repo.root, ["v1"]);
+    assert.equal(tags.ok, false);
+    assert.equal(tags.error, "Command failed: git tag -d v1");
+    // 读远端上的标签时等不到回应：前面已经说了访问不了，括号里只要原因
+    const listing = failingRemotes(() => {
+      throw stopped("", "ls-remote");
+    });
+    const remote = await gitTagDeleteMany(listing, repo.root, ["v1"], { remote: true });
+    assert.equal(
+      remote.message,
+      "已删除标签 v1，无法访问 origin（等了 30 秒没有回应，已中止），远端上的标签没有删除，下次获取远端更新时会被取回来",
+    );
+  });
+});
+
+test("真的等不到回应：获取、拉取、推送在超时后报连不上远端，本地记着的分叉不拿来解释这次失败", async () => {
+  const base = await mkdtemp(join(tmpdir(), "paseo-git-stalled-"));
+  // 收下连接、一个字节也不回：代理节点挂了就是这样
+  const sockets = new Set<Socket>();
+  const silence = createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  try {
+    silence.listen(0, "127.0.0.1");
+    await once(silence, "listening");
+    const { clone } = await divergedClones(base);
+    // 上次 fetch 之后两边各有新提交：本地记着的远端既领先又落后
+    await git(clone, "fetch", "-q", "origin");
+    await git(clone, "remote", "set-url", "origin", `http://127.0.0.1:${(silence.address() as AddressInfo).port}/x.git`);
+    // 超时从 120 秒缩到 1 秒，不然这项测试要等上两分钟；提示里说的是插件自己的上限，不随这里缩
+    const impatient: GitRun = async (args, cwd, timeoutMs) => testRun(args, cwd, timeoutMs === 120_000 ? 1000 : timeoutMs);
+    const said = TIMED_OUT;
+    assert.equal((await gitFetch(impatient, clone)).error, said);
+    for (const strategy of [undefined, "rebase", "merge"] as const) {
+      const pulled = await gitPull(impatient, clone, strategy);
+      assert.equal(pulled.ok, false);
+      assert.equal(pulled.diverged, null, "没 fetch 到，本地记着的差距说明不了这次失败");
+      assert.equal(pulled.error, said);
+    }
+    assert.equal((await gitPush(impatient, clone, false)).error, said);
+    // git 自己报了连不上的，同样不拿分叉解释
+    const offline = failingRemotes(() => {
+      throw Object.assign(new Error("exit 128"), { stderr: `${VIA_PROXY}\n` });
+    });
+    const unreachable = await gitPull(offline, clone);
+    assert.equal(unreachable.diverged, null);
+    assert.equal(unreachable.error, unreachableRemote(VIA_PROXY));
+  } finally {
+    // 被停下的 git 留下的 remote-https 子进程还连着：断了连接它才会退出
+    for (const socket of sockets) socket.destroy();
+    silence.close();
+    await rm(base, { recursive: true, force: true });
+  }
 });
 
 test("变基/合并策略在本地没有未推送提交时就是快进拉取：改动不在同一文件就不贮藏，暂存状态保留", async () => {

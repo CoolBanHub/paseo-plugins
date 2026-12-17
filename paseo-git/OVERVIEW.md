@@ -74,7 +74,8 @@ merge/rebase/cherry-pick banners.
   其余拒绝也不弹英文原文：当前分支没有上游、处于分离头指针、有未解决的
   冲突（合并/变基/挑拣停在中途）时各给一句说明，远端新增的文件与本地
   未跟踪文件同名时点名列出文件；其他失败取 git 的判定行（跳过前面的
-  fetch 输出）。
+  fetch 输出）。连不上远端时不按本地记着的分叉处理，直接说明是网络或
+  代理的问题（见「连不上远端」）。
 - **分叉时整合远端** — 领先/落后按上次 fetch 的结果计数，面板不联网；
   远端被别处（另一台机器、其他 worktree、同事）推了新提交后，推送会被
   拒绝（`fetch first`），只快进的拉取也无法完成。这两种情况不再弹 git
@@ -152,7 +153,17 @@ merge/rebase/cherry-pick banners.
   拉取/推送时注入 `HTTP(S)_PROXY`/`ALL_PROXY`；`git@` SSH 远端可选经
   `nc` 走代理。
 - 非 Git 工作区显示友好空态（子目录中也没发现仓库时会注明）；git 报错
-  以 toast 展示原文（推送被拒、拉取分叉及「拉取」所列的几种拒绝除外）。
+  以 toast 展示原文（推送被拒、拉取分叉、连不上远端及「拉取」所列的
+  几种拒绝除外）。
+- **连不上远端** — 获取、拉取、推送（包括删除远端上的标签）没连上远端
+  时，不弹 git 那句「请确认有正确的访问权限」：提示先说「连不上远端
+  仓库」和是哪里不通（解析不了主机名、连接被拒绝或超时、SSH 握手前就
+  断开、代理连不上、传输中断），再说明这是网络或代理的问题，与密钥权限
+  无关。远端收下了连接却一直不回应、到超时（获取/拉取/推送 120 秒，读
+  远端标签 30 秒）才被停下时也一样，只是说「多半是」：推送前的钩子
+  一个字不输出地跑过 120 秒也是这个样子。钩子有输出时显示钩子的输出。
+  密钥被拒（`Permission denied`）、仓库不存在、HTTP 状态码、证书
+  不受信任仍显示 git 原文。
 
 ## How it works
 
@@ -199,7 +210,21 @@ merge/rebase/cherry-pick banners.
   back in the panel's words, recognised in the whole stderr because a pull
   reports its fetch before anything else; anything else keeps git's verdict
   lines (`verdictLines`). A refusal with words outranks divergence: a merge
-  stopped on conflicts is diverged too, and cannot be acted on yet.
+  stopped on conflicts is diverged too, and cannot be acted on yet. A remote
+  that could not be reached — or had said nothing until the timeout — comes
+  before both, and without asking the tracking refs anything: what they
+  remember is an earlier fetch.
+- Every command's failure goes through `describeError`, which says a remote
+  that could not be reached in the panel's words (`unreachableRemote`) before
+  falling back to git's first lines: git ends a transport failure with the
+  same advice about access rights as a refused key, which sends the user to
+  the keys for a dropped connection. Only the transport's own lines count
+  (`ssh:`, curl's `unable to access`, `nc` refusing to dial a proxy); an
+  access refusal keeps git's words. A remote command (`fetch`, `pull`, `push`,
+  `ls-remote`) that the timeout stopped — execFile's error carries `killed`
+  — having printed nothing is said the same way in `runChecked` (`remoteWhy`
+  keeps the cause for a sentence that names the remote itself), with 多半
+  rather than 是: a silent pre-push hook looks no different.
 - Committing checked files stages them first, which would resolve a
   conflicted file whatever it holds and bypass git's own "unmerged files"
   refusal. So, like 继续, the commit refuses files that are unmerged and
@@ -318,8 +343,12 @@ merge/rebase/cherry-pick banners.
   （远端已有同名分支）或强推被拒时仍显示 git 原文。远端新增了与本地
   未跟踪文件同名的文件时，拉取与整合都会被 git 拒绝（拉取点名列出
   文件），需先移走、提交或删除该文件。
-- 除两种分叉和「拉取」所列的几种拒绝外，git 报错仍只取 stderr 的前
-  4 行：pre-push 等钩子往 stderr 输出较多时，toast 里可能只剩钩子输出。
+- 除两种分叉、连不上远端和「拉取」所列的几种拒绝外，git 报错仍只取
+  stderr 的前 4 行：pre-push 等钩子往 stderr 输出较多时，toast 里可能只剩
+  钩子输出。连不上远端只认传输层自己打印的行（`ssh:`、curl 的
+  `unable to access` 等），在 stderr 的任何位置都认：钩子输出恰好和这些行
+  一模一样时也会被当成原因。被超时停下又打印过东西的（多半是钩子）显示
+  打印的内容，不说超时。
 - 拉取后恢复自动贮藏时冲突，留下的 `autostash` 贮藏条目不会自动清除，
   解决冲突后需在「贮藏」子 Tab 手动删除。
 - 标签删除清理的远端是当前分支上游所在的那个，其次 `origin`，再次唯一的
@@ -370,7 +399,12 @@ reason), pull with rebase/merge (autostash, conflict pauses, a conflicting
 autostash restore), a fast-forward pull that parks uncommitted changes
 (clean and conflicting restore, a git without `--autostash`), the pull
 refusals put in the panel's words, a commit that refuses files still
-carrying conflict markers, and the integrate dialog's wording), and the
+carrying conflict markers, a remote that cannot be reached from fetch, pull
+either way, push and remote tag deletion, a remote that says nothing until
+the timeout (against a local port that takes the connection and never
+answers; a hook that printed, a local command stopped — both keep their own
+words), a pull that must not read a divergence into tracking refs left stale
+by a remote it could not reach, and the integrate dialog's wording), and the
 panel's own maths, loaded straight into Node: the sizes of the two
 densities and the hash column (`tests/metrics.test.mts`, with the folding
 of reference chips), the status letter's ink against every status colour
