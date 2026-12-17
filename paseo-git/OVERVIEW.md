@@ -2,7 +2,8 @@
 
 An IDEA-style Git panel for Paseo workspaces, modelled after JetBrains Git
 Control: a branch tree on the left, the commit graph in the middle, a
-commit-details pane below — plus a working-tree tab with the IDEA commit
+commit-details pane below (a sheet on a phone) — plus a working-tree tab
+with the IDEA commit
 flow (checked files as the commit scope, amend, stash) and inline
 merge/rebase/cherry-pick banners.
 
@@ -34,8 +35,8 @@ merge/rebase/cherry-pick banners.
   **主 worktree**（列表里标「主」的那个，通常是 `main`）领先 / 落后几个
   提交、几处改动还没提交（警示色）、最新一条提交的信息和时间；面板所在
   的那个 worktree 标「当前」，目录已经不在的标「失效」。点一行打开它的
-  详情：主 worktree 还没有的提交（最新在前，点一条在日志下方展开这个
-  提交）、未提交的改动文件（点一个看行内差异，已暂存的有标记），路径
+  详情：主 worktree 还没有的提交（最新在前，点一条打开这个提交的详情）、
+  未提交的改动文件（点一个看行内差异，已暂存的有标记），路径
   可以一键复制。
 - **提交历史** — IDEA 三段折线图谱（车道着色、merge 同心圆节点、HEAD
   光环、未加载历史的悬空箭头）、列宽拖拽与列显隐（时间/哈希/作者，列头
@@ -66,9 +67,11 @@ merge/rebase/cherry-pick banners.
   或设置里的「Git 面板」里选，点了就生效，打开着的面板随之变化；这是
   本机的偏好，按设备保存，不跟仓库走，换一台设备还是标准。手机宽度没有
   列头，只在设置里选；手机上两档的字号相同。
-- **提交详情** — 完整哈希（点击复制）、父提交、作者与邮箱、作者/提交
-  时间（提交者与作者身份不同时另起一行显示提交者）、正文；
-  改动文件按目录分组，点击任一文件弹出该提交中此文件的行内 diff。
+- **提交详情** — 点一条提交打开：完整哈希（点击复制）、父提交、作者与
+  邮箱、作者/提交时间（提交者与作者身份不同时另起一行显示提交者）、
+  正文；改动文件按目录分组，点击任一文件弹出该提交中此文件的行内
+  diff。宽面板里它是日志下方的面板，可拖动上沿调高度，标题是整条
+  提交信息（放不下就换行，最多三行）；手机上是抽屉（见「手机布局」）。
 - **状态头** — 仓库名、当前分支与上游领先/落后、改动计数（点击切到
   改动 Tab）；fetch（`--prune`）、pull（`--ff-only`）、push、手动刷新；
   每 45 秒静默刷新。拉取/推送只提示一行摘要。
@@ -139,10 +142,14 @@ merge/rebase/cherry-pick banners.
   带领先/落后计数的分支按钮和常驻的搜索框，四个筛选在第二行横向滚动；
   各行末尾的菜单按钮、勾选框、图标按钮、弹窗选项、输入框和对话框按钮都
   放大到手指可点（菜单行 44 高）；改动页的文件行改为两行（文件名 / 所在
-  目录）；提交详情的关闭、复制按钮加大。手机没有悬停，点提交行里的引用
-  徽章会弹出该提交的全部引用。窗口本身窄到 560 以下时，宿主把对话框画成
-  从底部升起的抽屉，分支栏、文件差异、各个筛选对话框都在其中，里面照常
-  是面板的尺寸和主题。
+  目录）。手机没有悬停，点提交行里的引用徽章会弹出该提交的全部引用。
+  点提交行打开的是从底部升起的详情抽屉，不在日志下方挤一块面板：信息卡
+  在最上面，标题和正文完整换行（列表的一行和抽屉的标题都只有一行，整条
+  提交信息在信息卡里读）；抽屉开在宿主给的高度（约五分之三屏，往上拖可
+  以占满），正文滚动，底部的「复制哈希」「关闭」始终在原处；文件行是两行
+  （文件名 / 所在目录），点一个，差异抽屉叠在详情上面。窗口本身窄到 560
+  以下时，宿主把对话框画成从底部升起的抽屉，分支栏、提交详情、文件差异、
+  各个筛选对话框都在其中，里面照常是面板的尺寸和主题。
 - **窄面板** — 以上按手机排的布局认的是面板宽度（不足 480），不是设备：
   把面板拖到侧边这么窄时也是这样。
 - **键盘与读屏** — 面板里的控件都有名称；提交行、文件行、菜单行按回车
@@ -275,6 +282,15 @@ merge/rebase/cherry-pick banners.
   `TouchContext` (`client/parts.tsx`); every view takes its type, row and
   icon sizes from `useMetrics()`, so nothing has a size of its own and the
   density switch reaches the whole panel.
+- The commit details are one `DetailBody` in two shells
+  (`client/CommitDetails.tsx`): the pane under the log where the panel is
+  not a phone, and where it is a sheet — with `fill`, so that the message
+  and the file list scroll and the row of actions stays. The sheet leads
+  its message card with the subject, since its title is one line as the
+  log's row was; the pane's title wraps, to three lines. Both show the
+  commit picked (`hash`): the details of the one before are not passed off
+  as these while these load, and when the read failed nothing opens — the
+  log's toast says why.
 - The parts come from the repository's `ui-kit/` (buttons, tags, notices,
   dialogs, fields), copied verbatim into `client/kit/`: change `ui-kit/`
   and run `node scripts/sync-ui-kit.mjs --write`, never the copy. Colours

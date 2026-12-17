@@ -40,7 +40,7 @@ export function WorktreeDetailsDialog({
   /** Bumped by the parent whenever the repository may have moved; the lists follow without blanking. */
   refreshKey: number;
   onOpenChange: (worktree: WorktreeEntry | null) => void;
-  /** Opens the commit in the panel, below the log. */
+  /** Opens the commit in the log's details. */
   onSelectCommit: (hash: string) => void;
 }) {
   const c = useKit();
@@ -193,7 +193,7 @@ export function WorktreeDetailsDialog({
                       author={commit.authorName}
                       date={commit.committerDate}
                       onSelect={() => {
-                        // The commit opens below the log, behind this dialog: the dialog gives way to it.
+                        // The commit opens in the log's details, behind this dialog: the dialog gives way to it.
                         onOpenChange(null);
                         onSelectCommit(commit.hash);
                       }}

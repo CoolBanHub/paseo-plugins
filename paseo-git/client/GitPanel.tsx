@@ -819,7 +819,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
       onRemoveWorktree={onRemoveWorktree}
       onPruneWorktrees={onPruneWorktrees}
       refreshKey={commitRefreshKey}
-      // A commit opened from a worktree's details shows below the log: the branch pane's modal gives way to it.
+      // A commit opened from a worktree's details opens in the log's details: the branch pane's modal gives way to it.
       onSelectCommit={(hash) => {
         setSelectedHash(hash);
         setMainTab("log");
@@ -1022,17 +1022,17 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
                     onDensityChange={setDensity}
                   />
                 </ScrollView>
-                {selectedHash ? (
-                  <CommitDetails
-                    detail={detail}
-                    loading={detailLoading}
-                    onClose={() => setSelectedHash(null)}
-                    repoPath={repoPath}
-                    heightPct={detailPct}
-                    panelHeight={panelHeight}
-                    onHeightPct={setDetailPct}
-                  />
-                ) : null}
+                {/* The commit picked, in full: under the log on a wider panel, a sheet over it on a phone. */}
+                <CommitDetails
+                  hash={selectedHash}
+                  detail={detail}
+                  loading={detailLoading}
+                  onClose={() => setSelectedHash(null)}
+                  repoPath={repoPath}
+                  heightPct={detailPct}
+                  panelHeight={panelHeight}
+                  onHeightPct={setDetailPct}
+                />
               </View>
             </>
           )}

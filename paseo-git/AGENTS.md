@@ -48,3 +48,9 @@
   which the kit has. They answer Space, as the kit's `Checkbox` does.
 - A phone has no hover: anything that is only reachable by hovering needs
   a tap equivalent (see `RefSheet`).
+- The commit details are one `DetailBody` in two shells
+  (`client/CommitDetails.tsx`): `CommitPane` under the log where the panel
+  is not a phone, `CommitSheet` where it is. A change to what they show goes
+  into the body and reaches both; `m.phone` in the body says which shell it
+  is drawn in. The sheet's title is one line, so there the body leads its
+  message card with the subject.
