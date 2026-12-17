@@ -28,6 +28,14 @@ export default {
     { name: "file-menu", title: "文件的菜单", run: `${CHANGES} await press('文件 client.ts 的操作', 1000);` },
     // The diff of a changed file, opened by pressing its row on the changes tab.
     { name: "diff", title: "差异", run: `${CHANGES} await press('文件 src/components/Header.tsx', 2000);` },
+    // The fetch button against demo-shop's origin, which nobody answers (the fixture points it at a
+    // closed loopback port): the toast that follows says so. Narrower than the branch pane's own
+    // column, that pane is behind 查看分支.
+    {
+      name: "fetch-unreachable",
+      title: "连不上远端",
+      run: "if (!find('获取远端更新')) await press('查看分支', 1500); await press('获取远端更新', 2000);",
+    },
     // The plugin's two pages in the host's Settings, each opened by its address: a view that names a `screen` starts there,
     // and says itself what that page says once drawn.
     { name: "settings-view", title: "设置：Git 面板", screen: "git-manager-view", ready: "密度", run: "" },

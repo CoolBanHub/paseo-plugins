@@ -18,7 +18,7 @@ import { dirname, join } from "node:path";
 //   <fakeHome>/Projects/demo-shop-wt  a worktree of it
 //   <fakeHome>/Projects/platform   a folder of two repositories, for the panel's repository picker
 //   <fakeHome>/Projects/notes      a folder that is no repository
-//   <dir>/remote.git                origin: a bare repository on disk
+//   <dir>/remote.git                origin: a bare repository on disk, until the last line of the build
 //   <dir>/other                     a second clone, standing for work pushed elsewhere
 
 export function demoShop(place, { conflict = false } = {}) {
@@ -287,6 +287,11 @@ for (const [name, first] of [
 }
 put(join(PROJECTS, "platform"), "README.md", "# platform\n\n`api/` 和 `web/` 是两个独立的仓库。\n");
 put(join(PROJECTS, "notes"), "README.md", "# notes\n\n不是仓库。\n");
+
+// From here on origin is a closed loopback port: the panel's fetch fails the way it does when the
+// remote cannot be reached, which the tour's `fetch-unreachable` view is for. No other view asks
+// the remote, and the bare repository stays where it is for `other`.
+run(SHOP, ["remote", "set-url", "origin", "http://127.0.0.1:1/demo-shop.git"]);
 
   return (
     `demo-shop ${run(SHOP, ["rev-list", "--count", "--all"])} 个提交，HEAD ${run(SHOP, ["rev-parse", "--short=8", "HEAD"])} 在 ${run(SHOP, ["branch", "--show-current"])} 上；` +
