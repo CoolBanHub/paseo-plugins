@@ -234,6 +234,29 @@ run(OTHER, ["push", "-q", "origin", "HEAD:main"]);
 run(OTHER, ["checkout", "-q", "-b", "feature/legacy-api"]);
 put(OTHER, "src/api/legacy.ts", 'import { request } from "./client";\n\nexport const legacyApi = {\n  export: () => request("/legacy/export"),\n};\n');
 commit(OTHER, "feat(legacy): 旧版导出接口的兼容层", { by: 2, hours: 20 });
+// A message that runs past a row of the log and past a details pane's title, and more files than a phone's
+// sheet shows at once: the commit the details are for. Same minute as the one before it, so that no later
+// commit moves and the hashes the tour names stay what they are.
+put(OTHER, "src/api/legacy.ts", 'import { request } from "./client";\nimport { exportParams } from "./legacy/params";\n\nexport const legacyApi = {\n  export: (query: { from?: string; to?: string; page?: number; pageSize?: number }) => request(`/legacy/export?${exportParams(query)}`),\n};\n');
+put(OTHER, "src/api/legacy/params.ts", 'const DAY = 24 * 3600_000;\n\n/** The query of an export: the last thirty days unless a range is given, and no page unless both of its numbers are. */\nexport function exportParams(query: { from?: string; to?: string; page?: number; pageSize?: number }): URLSearchParams {\n  const params = new URLSearchParams();\n  const to = query.to ? Date.parse(query.to) : Date.now();\n  const from = query.from ? Date.parse(query.from) : to - 30 * DAY;\n  params.set("from", new Date(from).toISOString().slice(0, 10));\n  params.set("to", new Date(to).toISOString().slice(0, 10));\n  if (query.page !== undefined && query.pageSize !== undefined) {\n    params.set("page", String(query.page));\n    params.set("pageSize", String(query.pageSize));\n  }\n  return params;\n}\n');
+put(OTHER, "src/api/legacy/export.ts", 'import { legacyApi } from "./legacy";\n\nexport const EXPORT_ROW_LIMIT = 10_000;\n\n/** Exports in pages until the server says there is no more, and gives up at the row limit. */\nexport async function exportAll(query: { from?: string; to?: string }) {\n  const rows: string[][] = [];\n  for (let page = 1; page < 1000; page += 1) {\n    const chunk = await legacyApi.export({ ...query, page, pageSize: 500 });\n    rows.push(...chunk.rows);\n    if (chunk.truncated || rows.length >= EXPORT_ROW_LIMIT) break;\n    if (chunk.rows.length < 500) break;\n  }\n  return rows;\n}\n');
+put(OTHER, "docs/legacy-export.md", "# 旧版导出接口\n\n`/legacy/export` 给还在用旧客户端的伙伴用，新接入请用 `/export`。\n\n## 参数\n\n- `from`、`to`：时间范围，`YYYY-MM-DD`，缺省最近 30 天\n- `page`、`pageSize`：两个都给才分页\n\n超过 1 万行的导出会截断，响应头里带 `X-Export-Truncated: 1`。\n");
+commit(
+  OTHER,
+  [
+    "feat(legacy): 导出接口支持按时间范围筛选，并兼容旧客户端不带分页参数的请求",
+    "",
+    "旧客户端调 `/legacy/export` 时不带任何参数，这次它们照旧拿到「最近 30 天、一次返回全部」的结果；",
+    "返回体里新增的字段它们不读，不受影响。",
+    "",
+    "- `from`、`to` 缺省为最近 30 天，格式 `YYYY-MM-DD`",
+    "- `page` 和 `pageSize` 都给了才分页，只给其一是 400",
+    "- 导出超过 1 万行时截断，并在响应头里带 `X-Export-Truncated: 1`",
+    "",
+    "旧的 `/export/all` 路径再保留一个版本，下个版本删掉。",
+  ].join("\n"),
+  { by: 2, hours: 0 },
+);
 run(OTHER, ["push", "-q", "-u", "origin", "feature/legacy-api"]);
 
 // The main clone heard of both: two commits ahead of origin/main, one behind, and a remote branch of its own.
