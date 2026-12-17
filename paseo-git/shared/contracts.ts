@@ -49,6 +49,11 @@ const tagEntry = z.object({
   annotated: z.boolean(),
 });
 
+// What each worktree is doing is read next to its entry (gitWorktrees). The
+// fields after isMain are optional rather than defaulted: a daemon still on
+// the previous bundle leaves them out, and the panel then lists the worktree
+// as it used to, saying nothing about them — where a default would have it
+// say they could not be read.
 const worktreeEntry = z.object({
   path: z.string(),
   head: z.string(),
@@ -56,6 +61,36 @@ const worktreeEntry = z.object({
   detached: z.boolean(),
   bare: z.boolean(),
   isMain: z.boolean(),
+  prunable: z.boolean().optional(),
+  isCurrent: z.boolean().optional(),
+  status: z
+    .object({
+      staged: z.number().int(),
+      unstaged: z.number().int(),
+      untracked: z.number().int(),
+      upstream: z.string().nullable(),
+      ahead: z.number().int().nullable(),
+      behind: z.number().int().nullable(),
+    })
+    .nullable()
+    .optional(),
+  base: z
+    .object({
+      branch: z.string().nullable(),
+      ahead: z.number().int(),
+      behind: z.number().int(),
+    })
+    .nullable()
+    .optional(),
+  latest: z
+    .object({
+      hash: z.string(),
+      shortHash: z.string(),
+      subject: z.string(),
+      date: isoDate,
+    })
+    .nullable()
+    .optional(),
 });
 
 // Ref names only: reject anything that could parse as a git option.
@@ -135,7 +170,7 @@ export const gitBranchesRpc = defineRpc({
 export const gitLogRpc = defineRpc({
   name: "git.log",
   input: repoInput.extend({
-    /** "ALL" walks every ref (--all); anything else is a ref name. */
+    /** "ALL" walks every ref (--all); anything else is a ref name or a range of two (`main..feature`). */
     ref: z.string().default("ALL"),
     limit: z.number().int().min(1).max(1000).default(300),
     skip: z.number().int().min(0).default(0),

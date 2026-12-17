@@ -13,6 +13,7 @@ import {
   gitBranchDelete,
   gitBranchRename,
   gitBranches,
+  gitChanges,
   gitCommit,
   gitFetch,
   gitLog,
@@ -35,6 +36,7 @@ import {
   gitWorktrees,
   listChildPaths,
   parseForEachRef,
+  parseLeftRightCount,
   parseLogBody,
   parseNameStatusTokens,
   parseNumstatTokens,
@@ -1184,9 +1186,15 @@ test("parseWorktreeList 解析 porcelain 块", () => {
     "worktree /repo/bare.git",
     "bare",
     "",
+    "worktree /repo/gone",
+    "HEAD cccc",
+    "branch refs/heads/gone",
+    "prunable gitdir file points to non-existent location",
+    "",
   ].join("\n");
   const worktrees = parseWorktreeList(body);
-  assert.equal(worktrees.length, 3);
+  assert.equal(worktrees.length, 4);
+  // 只读 porcelain：每个 worktree 在做什么（status / base / latest）由 gitWorktrees 随后补上。
   assert.deepEqual(worktrees[0], {
     path: "/repo/main",
     head: "aaaa",
@@ -1194,13 +1202,27 @@ test("parseWorktreeList 解析 porcelain 块", () => {
     detached: false,
     bare: false,
     isMain: true,
+    prunable: false,
+    isCurrent: false,
+    status: null,
+    base: null,
+    latest: null,
   });
   assert.equal(worktrees[1]?.detached, true);
   assert.equal(worktrees[1]?.branch, null);
   assert.equal(worktrees[1]?.isMain, false);
   assert.equal(worktrees[2]?.bare, true);
+  assert.equal(worktrees[3]?.prunable, true, "目录没了的 worktree 记着 prunable");
 
   assert.equal(parseWorktreeList("").length, 0);
+});
+
+test("parseLeftRightCount 读出两侧各自的提交数", () => {
+  assert.deepEqual(parseLeftRightCount("0\t2\n"), { left: 0, right: 2 });
+  assert.deepEqual(parseLeftRightCount(" 3  5 "), { left: 3, right: 5 });
+  assert.equal(parseLeftRightCount(""), null);
+  assert.equal(parseLeftRightCount("2"), null);
+  assert.equal(parseLeftRightCount("fatal: bad revision"), null);
 });
 
 test("resolveWorktreePath 相对目录落在仓库同级并拒绝穿越", () => {
@@ -1307,6 +1329,117 @@ test("gitWorktreePrune 清理失效记录", async () => {
       assert.equal(pruned.ok, true, pruned.error ?? "");
       const after = await gitWorktrees(testRun, repo.root);
       assert.equal(after.worktrees.length, 1);
+    } finally {
+      await rm(parent, { recursive: true, force: true });
+    }
+  });
+});
+
+test("gitWorktrees 说出每个 worktree 的改动、相对主 worktree 的领先落后和最新提交", async () => {
+  await withFixtureRepo(async (repo) => {
+    const parent = await mkdtemp(join(tmpdir(), "paseo-git-wt-"));
+    try {
+      // 新分支建在 side 上：side 有一个 main 没有的提交，main 也有一个 side 没有的（夹具里 c5 与 c6）。
+      const onSide = join(parent, "on-side");
+      const added = await gitWorktreeAdd(testRun, repo.root, onSide, "wt-side", "side");
+      assert.equal(added.ok, true, added.error ?? "");
+      const realSide = await realpath(onSide);
+      await writeFile(join(realSide, "notes.md"), "还没提交\n", "utf8");
+      await writeFile(join(realSide, "hello.txt"), "line1\nline2\n改过\n", "utf8");
+      await git(realSide, "add", "hello.txt");
+
+      // 停在 c1 上的分离头指针：main 上 c1 之后的四个提交（c2、c3、c4、c6）它都没有。
+      const atC1 = join(parent, "at-c1");
+      await git(repo.root, "worktree", "add", "--quiet", "--detach", atC1, repo.hashes.c1);
+      const realAtC1 = await realpath(atC1);
+
+      const listed = await gitWorktrees(testRun, repo.root);
+      assert.equal(listed.ok, true, listed.error ?? "");
+      assert.equal(listed.worktrees.length, 3);
+      const byPath = (path: string) => listed.worktrees.find((worktree) => worktree.path === path);
+      const main = byPath(await realpath(repo.root));
+      const side = byPath(realSide);
+      const old = byPath(realAtC1);
+      assert.ok(main && side && old);
+
+      // 主 worktree：夹具里的暂存、未暂存、未跟踪各一处；领先 origin/main 三个提交；最新提交是 c6。
+      assert.equal(main.isCurrent, true);
+      assert.deepEqual(main.status, { staged: 1, unstaged: 1, untracked: 1, upstream: "origin/main", ahead: 3, behind: 0 });
+      assert.deepEqual(main.base, { branch: "main", ahead: 0, behind: 0 });
+      assert.equal(main.latest?.hash, repo.hashes.c6);
+      assert.equal(main.latest?.subject, "重命名 src/main.ts");
+      assert.equal(main.latest?.date, "2026-01-05T09:30:00+08:00");
+      assert.ok(repo.hashes.c6.startsWith(main.latest?.shortHash ?? ""), "缩写哈希是完整哈希的前缀");
+
+      // wt-side：一个已暂存的修改和一个未跟踪文件；没有上游；领先 main 一个、落后一个；最新提交是 c5。
+      assert.equal(side.isCurrent, false);
+      assert.equal(side.branch, "refs/heads/wt-side");
+      assert.deepEqual(side.status, { staged: 1, unstaged: 0, untracked: 1, upstream: null, ahead: null, behind: null });
+      assert.deepEqual(side.base, { branch: "main", ahead: 1, behind: 1 });
+      assert.equal(side.latest?.hash, repo.hashes.c5);
+      assert.equal(side.latest?.subject, "side 分支提交");
+
+      // 分离头指针：干净的目录，没有提交是 main 没有的，落后四个。
+      assert.equal(old.detached, true);
+      assert.deepEqual(old.status, { staged: 0, unstaged: 0, untracked: 0, upstream: null, ahead: null, behind: null });
+      assert.deepEqual(old.base, { branch: "main", ahead: 0, behind: 4 });
+      assert.equal(old.latest?.subject, "初始提交");
+
+      // 面板开在哪个 worktree 里，哪个就是当前的那个。
+      const fromSide = await gitWorktrees(testRun, realSide);
+      assert.deepEqual(
+        fromSide.worktrees.filter((worktree) => worktree.isCurrent).map((worktree) => worktree.path),
+        [realSide],
+      );
+
+      // 目录被删了：记录还在，改动读不到，提交照样读得出来（按哈希读，不需要目录）。
+      await rm(realAtC1, { recursive: true, force: true });
+      const gone = (await gitWorktrees(testRun, repo.root)).worktrees.find((worktree) => worktree.path === realAtC1);
+      assert.equal(gone?.prunable, true);
+      assert.equal(gone?.status, null);
+      assert.deepEqual(gone?.base, { branch: "main", ahead: 0, behind: 4 });
+      assert.equal(gone?.latest?.subject, "初始提交");
+
+      // 还没有提交的 worktree：没有最新的提交，也没有可比的；目录在，改动照常读。
+      const fresh = join(parent, "fresh");
+      await git(repo.root, "worktree", "add", "--quiet", "-b", "fresh", fresh);
+      const realFresh = await realpath(fresh);
+      await git(realFresh, "checkout", "--quiet", "--orphan", "unborn");
+      const unborn = (await gitWorktrees(testRun, repo.root)).worktrees.find((worktree) => worktree.path === realFresh);
+      assert.equal(unborn?.head, "0".repeat(40));
+      assert.equal(unborn?.latest, null);
+      assert.equal(unborn?.base, null);
+      assert.ok(unborn?.status, "目录在，改动读得出来");
+    } finally {
+      await rm(parent, { recursive: true, force: true });
+    }
+  });
+});
+
+test("gitLog 按范围只列出 main 还没有的提交；gitChanges 读的是给它的那个 worktree", async () => {
+  await withFixtureRepo(async (repo) => {
+    const parent = await mkdtemp(join(tmpdir(), "paseo-git-wt-"));
+    try {
+      const onSide = join(parent, "on-side");
+      const added = await gitWorktreeAdd(testRun, repo.root, onSide, "wt-side", "side");
+      assert.equal(added.ok, true, added.error ?? "");
+      const realSide = await realpath(onSide);
+      await writeFile(join(realSide, "notes.md"), "还没提交\n", "utf8");
+
+      // 详情里的提交列表是「主 worktree 的 HEAD..这个 worktree 的 HEAD」：两边都是哈希，不会被同名的引用带偏。
+      const only = await gitLog(testRun, repo.root, `${repo.hashes.c6}..${repo.hashes.c5}`, 50, 0);
+      assert.equal(only.ok, true, only.error ?? "");
+      assert.deepEqual(
+        only.commits.map((commit) => commit.hash),
+        [repo.hashes.c5],
+      );
+      assert.equal(only.hasMore, false);
+
+      // 传哪个 worktree 的路径，读到的就是那个 worktree 的未提交改动。
+      const changes = await gitChanges(testRun, realSide);
+      assert.deepEqual(changes.ok ? changes.entries.map((entry) => entry.path) : changes.error, ["notes.md"]);
+      const inMain = await gitChanges(testRun, repo.root);
+      assert.ok(inMain.ok && !inMain.entries.some((entry) => entry.path === "notes.md"));
     } finally {
       await rm(parent, { recursive: true, force: true });
     }

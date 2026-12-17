@@ -38,7 +38,8 @@ const entryKey = (entry: ChangeEntry): string => `${entry.staged ? "s" : "w"}:${
 /** Width of the message column beside the files: the message, and the two commit buttons under it. */
 const MESSAGE_WIDTH = 288;
 
-function statusLetter(entry: ChangeEntry): string {
+/** The letter a changed file wears: the status code's own, but `U` for a file git lists as untracked and `C` for a conflict. */
+export function statusLetter(entry: ChangeEntry): string {
   if (entry.untracked) return "U";
   if (entry.conflict) return "C";
   if (entry.status.startsWith("R")) return "R";

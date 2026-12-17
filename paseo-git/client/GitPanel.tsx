@@ -818,6 +818,13 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
       onAddWorktree={onAddWorktree}
       onRemoveWorktree={onRemoveWorktree}
       onPruneWorktrees={onPruneWorktrees}
+      refreshKey={commitRefreshKey}
+      // A commit opened from a worktree's details shows below the log: the branch pane's modal gives way to it.
+      onSelectCommit={(hash) => {
+        setSelectedHash(hash);
+        setMainTab("log");
+        setShowBranchesModal(false);
+      }}
       actions={branchActions}
       onOpenChanges={() => setMainTab("changes")}
       repoPicker={pickerInTabBar ? null : repoPicker}

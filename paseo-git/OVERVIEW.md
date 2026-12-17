@@ -29,7 +29,14 @@ merge/rebase/cherry-pick banners.
   要删的标签（附注标签带标记）；删除后清空勾选，没删掉的标签保留勾选，
   整批被拒绝时勾选原样保留。
 - **Worktree 管理** — 添加（目录名解析到仓库同级，可选新分支/检出既有）、
-  移除（可勾选强制）、一键 `prune`；路径经 realpath 归一化。
+  移除（可勾选强制）、一键 `prune`；路径经 realpath 归一化。每个
+  worktree 一行，写着它在做什么：所在分支（分离头指针显示哈希）、相对
+  **主 worktree**（列表里标「主」的那个，通常是 `main`）领先 / 落后几个
+  提交、几处改动还没提交（警示色）、最新一条提交的信息和时间；面板所在
+  的那个 worktree 标「当前」，目录已经不在的标「失效」。点一行打开它的
+  详情：主 worktree 还没有的提交（最新在前，点一条在日志下方展开这个
+  提交）、未提交的改动文件（点一个看行内差异，已暂存的有标记），路径
+  可以一键复制。
 - **提交历史** — IDEA 三段折线图谱（车道着色、merge 同心圆节点、HEAD
   光环、未加载历史的悬空箭头）、列宽拖拽与列显隐（时间/哈希/作者，列头
   右端的「显示选项」里切换，密度也在这里选）；哈希列的宽度跟着已加载
@@ -202,6 +209,22 @@ merge/rebase/cherry-pick banners.
   because git still exits 0 when restoring the autostash conflicts, the
   unmerged paths decide whether the pull really finished. The integrate
   dialog's wording is `client/integrate.ts` (pure, tested).
+- What each worktree is doing is read next to its entry in `gitWorktrees`:
+  three git processes per worktree, eight worktrees at a time —
+  `status --porcelain=v2 --branch` in its folder for the changes it has not
+  committed and where its branch stands against its upstream,
+  `rev-list --left-right --count` between the main worktree's HEAD and its
+  own for the commits each holds that the other lacks, and `log -1` for its
+  newest commit. Each is read on its own: one that cannot be made is left
+  out (`null`) rather than taking the list down, so a worktree whose folder
+  is gone (`prunable`) still lists with its commits, which are read by hash
+  from the repository and need no folder. The fields are optional on the
+  wire: a daemon still on the previous bundle leaves them out, and the panel
+  lists the worktree as it used to. The details dialog reads its two lists
+  through the RPCs that take a folder: the commits by `git.log` on the range
+  of the two HEADs (by hash, so a name shared with a tag cannot send it
+  elsewhere), the changes by `git.changes` with the worktree's path as the
+  repository. The wording is `client/worktrees.ts` (pure, tested).
 - A fast-forward pull runs `git pull --ff-only` and, only when git refused
   it over uncommitted changes to files the remote also changed, once more
   with `--autostash`; changes elsewhere are never stashed, so their staged
@@ -369,6 +392,11 @@ merge/rebase/cherry-pick banners.
 - 多仓库目录一次只展示一个仓库：没有跨仓库的改动汇总，切换列表里也
   不显示各仓库的分支与改动数；只扫两层、最多列出 50 个；工作区目录
   自身是仓库时不扫描其中嵌套的仓库。
+- worktree 的改动数与领先 / 落后随面板一起刷新（每 45 秒静默刷新，操作
+  后立即刷新），在别处做的改动最多要等这么久才显示；「领先」的基准是主
+  worktree 的 HEAD，不是远端的默认分支。详情里最多列出 50 个提交；未跟踪
+  的文件没有差异可看（同「改动」页）；详情只读，暂存、提交仍在那个
+  worktree 里打开面板来做。
 
 ## Development
 

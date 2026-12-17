@@ -128,14 +128,59 @@ export interface TagsResult extends RawError {
   remote?: string | null;
 }
 
+/** What `git status` says in a worktree: the changes it has not committed, and where its branch stands against its upstream. */
+export interface WorktreeStatus {
+  staged: number;
+  unstaged: number;
+  untracked: number;
+  /** Upstream tracking ref short name (e.g. "origin/main"); null when unset. */
+  upstream: string | null;
+  /** Commits the branch has/lacks against its upstream (null without one). */
+  ahead: number | null;
+  behind: number | null;
+}
+
+/** Where a worktree's HEAD stands against the main worktree's: what it holds that the main one does not, and the reverse. */
+export interface WorktreeBase {
+  /** The main worktree's branch by its own name (e.g. "main"); null when it is detached or bare. */
+  branch: string | null;
+  /** Commits this worktree holds that the main one lacks. */
+  ahead: number;
+  /** Commits the main worktree holds that this one lacks. */
+  behind: number;
+}
+
+/** The newest commit of a worktree. */
+export interface WorktreeCommit {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  /** Committer date, ISO 8601. */
+  date: string;
+}
+
 export interface WorktreeEntry {
   path: string;
+  /** HEAD commit; forty zeros while the HEAD is unborn. */
   head: string;
   /** Full branch ref; null for detached or bare worktrees. */
   branch: string | null;
   detached: boolean;
   bare: boolean;
   isMain: boolean;
+  // What follows is read next to the entry by gitWorktrees, which always sets it. It is
+  // optional because a daemon still on the previous bundle leaves it out, and the panel
+  // then lists the worktree as it used to.
+  /** git cannot find the worktree's folder any more, and `git worktree prune` would drop its record. */
+  prunable?: boolean;
+  /** The worktree the panel's own folder sits in, which need not be the main one. */
+  isCurrent?: boolean;
+  /** Null when the folder cannot be read (a prunable worktree, a bare repository). */
+  status?: WorktreeStatus | null;
+  /** Null when either HEAD is unborn, so there is nothing to compare. */
+  base?: WorktreeBase | null;
+  /** Null while the HEAD is unborn. */
+  latest?: WorktreeCommit | null;
 }
 
 export interface WorktreesResult extends RawError {

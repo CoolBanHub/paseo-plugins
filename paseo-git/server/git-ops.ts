@@ -882,6 +882,11 @@ export async function gitTags(run: GitRun, cwd: string): Promise<TagsResult> {
 // worktrees
 // ---------------------------------------------------------------------------
 
+/** The commit a worktree's HEAD names; null while it is unborn (forty zeros) or missing, so git is never asked for it. */
+function headCommit(head: string): string | null {
+  return /^[0-9a-f]{40}$/.test(head) && !/^0+$/.test(head) ? head : null;
+}
+
 /** Parse `git worktree list --porcelain`: blank-line separated attribute blocks. */
 export function parseWorktreeList(body: string): WorktreeEntry[] {
   const worktrees: WorktreeEntry[] = [];
@@ -905,6 +910,11 @@ export function parseWorktreeList(body: string): WorktreeEntry[] {
         detached: false,
         bare: false,
         isMain: false,
+        prunable: false,
+        isCurrent: false,
+        status: null,
+        base: null,
+        latest: null,
       };
     } else if (!current) {
       continue;
@@ -916,12 +926,25 @@ export function parseWorktreeList(body: string): WorktreeEntry[] {
       current.bare = true;
     } else if (text === "detached") {
       current.detached = true;
+    } else if (text === "prunable" || text.startsWith("prunable ")) {
+      current.prunable = true;
     }
-    // "locked <reason>" / "prunable <reason>" carry no UI weight yet.
+    // "locked <reason>" carries no UI weight yet.
   }
   flush();
   if (worktrees.length > 0) worktrees[0]!.isMain = true;
   return worktrees;
+}
+
+/**
+ * `git rev-list --left-right --count A...B`: how many commits only A has,
+ * and only B. Null for anything else, so a refusal git prints instead is
+ * left out rather than read as a count.
+ */
+export function parseLeftRightCount(body: string): { left: number; right: number } | null {
+  const [left, right] = body.trim().split(/\s+/);
+  if (left === undefined || right === undefined || !/^\d+$/.test(left) || !/^\d+$/.test(right)) return null;
+  return { left: Number(left), right: Number(right) };
 }
 
 async function gitRoot(run: GitRun, cwd: string): Promise<{ root: string } | { error: string }> {
@@ -956,12 +979,85 @@ async function listWorktreeEntries(run: GitRun, root: string): Promise<WorktreeE
   return entries;
 }
 
+/** Worktrees read at once; each costs three git processes. */
+const WORKTREE_READ_BATCH = 8;
+
+/**
+ * What each worktree is doing, read next to its entry: the changes it has
+ * not committed, where its HEAD stands against the main worktree's, and its
+ * newest commit. Each is read on its own, and one that cannot be read is
+ * left out rather than taking the list down: a worktree whose folder is
+ * gone still lists, with its commits, which are read in `root` by hash and
+ * need no folder. `current` is the worktree the panel's own folder sits in.
+ */
+async function describeWorktrees(run: GitRun, worktrees: WorktreeEntry[], root: string, current: string): Promise<void> {
+  const main = worktrees[0];
+  const mainHead = main ? headCommit(main.head) : null;
+  const mainBranch = main?.branch?.replace(/^refs\/heads\//, "") ?? null;
+  const describe = async (entry: WorktreeEntry): Promise<void> => {
+    entry.isCurrent = entry.path === current;
+    const head = headCommit(entry.head);
+    await Promise.all([
+      (async () => {
+        if (entry.prunable) return;
+        try {
+          const status = parseStatusBody(await runChecked(run, ["status", "--porcelain=v2", "--branch"], entry.path));
+          entry.status = {
+            staged: status.staged,
+            unstaged: status.unstaged,
+            untracked: status.untracked,
+            upstream: status.upstream,
+            ahead: status.ahead,
+            behind: status.behind,
+          };
+        } catch {
+          // No folder to read (removed since git listed it), or a bare repository.
+        }
+      })(),
+      (async () => {
+        if (mainHead === null || head === null) return;
+        if (head === mainHead) {
+          // The main worktree itself, or one checked out at its commit.
+          entry.base = { branch: mainBranch, ahead: 0, behind: 0 };
+          return;
+        }
+        try {
+          const counts = parseLeftRightCount(
+            await runChecked(run, ["rev-list", "--left-right", "--count", `${mainHead}...${head}`], root),
+          );
+          if (counts) entry.base = { branch: mainBranch, ahead: counts.right, behind: counts.left };
+        } catch {
+          // Nothing git can compare here: a shallow clone missing the commits, say.
+        }
+      })(),
+      (async () => {
+        if (head === null) return;
+        try {
+          const [commit] = parseLogBody(
+            await runChecked(run, ["log", "--max-count=1", `--pretty=format:${LOG_FORMAT}`, head], root),
+          );
+          if (commit) {
+            entry.latest = { hash: commit.hash, shortHash: commit.shortHash, subject: commit.subject, date: commit.committerDate };
+          }
+        } catch {
+          // Left out: the row shows the rest it has.
+        }
+      })(),
+    ]);
+  };
+  for (let start = 0; start < worktrees.length; start += WORKTREE_READ_BATCH) {
+    await Promise.all(worktrees.slice(start, start + WORKTREE_READ_BATCH).map(describe));
+  }
+}
+
 export async function gitWorktrees(run: GitRun, cwd: string): Promise<WorktreesResult> {
   const failed = (error: string): WorktreesResult => ({ ok: false, error, worktrees: [] });
   const rootInfo = await gitRoot(run, cwd);
   if ("error" in rootInfo) return failed(rootInfo.error);
   try {
-    return { ok: true, error: null, worktrees: await listWorktreeEntries(run, rootInfo.root) };
+    const worktrees = await listWorktreeEntries(run, rootInfo.root);
+    await describeWorktrees(run, worktrees, rootInfo.root, await realpathSafe(rootInfo.root));
+    return { ok: true, error: null, worktrees };
   } catch (err) {
     return failed(err instanceof Error ? err.message : String(err));
   }

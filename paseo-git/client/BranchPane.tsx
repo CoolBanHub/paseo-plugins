@@ -6,6 +6,8 @@ import { MenuButton } from "./ContextMenu";
 import { BranchCreateDialog, ConfirmDialog, TagCreateDialog, TextInputDialog, WorktreeAddDialog } from "./dialogs";
 import { basename, dirname, formatRelativeTime } from "./format";
 import { buildDirTree, collectAllPaths, type FileTree } from "./filetree";
+import { WorktreeDetailsDialog } from "./WorktreeDetails";
+import { baseText, branchLabel, changesText, rowLabel } from "./worktrees";
 import { Button, Icon, IconButton, SearchField, Tag, mono, nums, radius, transition, type, useKit } from "./kit";
 import { Drift, HoverPressable, SectionHeader, Tip, TriCheckbox, rowFrame, rowWash, useMetrics } from "./parts";
 import type {
@@ -48,6 +50,8 @@ export function BranchPane({
   onAddWorktree,
   onRemoveWorktree,
   onPruneWorktrees,
+  refreshKey,
+  onSelectCommit,
   actions,
   onOpenChanges,
   repoPicker,
@@ -76,6 +80,10 @@ export function BranchPane({
   onAddWorktree: (path: string, newBranch: string, ref: string) => void;
   onRemoveWorktree: (path: string, force: boolean) => void;
   onPruneWorktrees: () => void;
+  /** Bumped by the parent whenever the repository may have moved; a worktree's details follow. */
+  refreshKey: number;
+  /** Opens a commit of a worktree's details below the log. */
+  onSelectCommit: (hash: string) => void;
   /** Log-side ⋯ menu actions (merge/rebase/rename/create-from). */
   actions: BranchActions;
   /** Open the working-tree tab from the change-count chip. */
@@ -99,6 +107,8 @@ export function BranchPane({
   const [renameTarget, setRenameTarget] = useState<LocalBranchEntry | null>(null);
   const [deleteTagTargets, setDeleteTagTargets] = useState<TagEntry[] | null>(null);
   const [removeWorktreeTarget, setRemoveWorktreeTarget] = useState<WorktreeEntry | null>(null);
+  /** The worktree whose commits and changes are open, by path; looked up in the list so it follows a refresh, and closes when it is gone. */
+  const [detailsPath, setDetailsPath] = useState<string | null>(null);
   /** Tags ticked for the batch delete, by full ref name. */
   const [checkedTagNames, setCheckedTagNames] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -158,6 +168,8 @@ export function BranchPane({
 
   const dirtyTotal = (status?.staged ?? 0) + (status?.unstaged ?? 0) + (status?.untracked ?? 0);
   const worktreeParent = dirname(status?.root ?? directory);
+  const mainWorktree = worktrees?.worktrees.find((worktree) => worktree.isMain) ?? null;
+  const details = detailsPath === null ? null : (worktrees?.worktrees.find((worktree) => worktree.path === detailsPath) ?? null);
 
   const toggleDir = (path: string) => {
     setCollapsedDirs((current) => {
@@ -386,6 +398,7 @@ export function BranchPane({
                 key={worktree.path}
                 worktree={worktree}
                 busy={busy !== null}
+                onOpen={() => setDetailsPath(worktree.path)}
                 onRemove={worktree.isMain ? undefined : () => setRemoveWorktreeTarget(worktree)}
               />
             ))
@@ -502,6 +515,14 @@ export function BranchPane({
         onConfirm={(force) => {
           if (removeWorktreeTarget) onRemoveWorktree(removeWorktreeTarget.path, force);
         }}
+      />
+      <WorktreeDetailsDialog
+        worktree={details}
+        mainHead={mainWorktree?.head ?? ""}
+        repoPath={directory}
+        refreshKey={refreshKey}
+        onOpenChange={(worktree) => setDetailsPath(worktree?.path ?? null)}
+        onSelectCommit={onSelectCommit}
       />
     </View>
   );
@@ -803,43 +824,88 @@ function TagRow({
   );
 }
 
+/**
+ * One worktree: where it is checked out, how it stands against the main
+ * worktree, what it has not committed, and its newest commit — at a glance.
+ * The row opens the two lists in full (WorktreeDetailsDialog); the removal
+ * button sits outside the row's press, so removing never opens it.
+ */
 function WorktreeRow({
   worktree,
   busy,
+  onOpen,
   onRemove,
 }: {
   worktree: WorktreeEntry;
   busy: boolean;
+  onOpen: () => void;
   onRemove?: () => void;
 }) {
   const c = useKit();
   const m = useMetrics();
-  const branchShort = worktree.branch ? worktree.branch.replace(/^refs\/heads\//, "") : null;
   const color = hashStringColor(worktree.branch ?? worktree.path);
+  // What there is to know beyond the name: commits the main worktree lacks, and changes not committed.
+  const base = baseText(worktree.base);
+  const changes = changesText(worktree);
+  const name = basename(worktree.path);
+  const fact = { ...type.label, fontWeight: "400" } as const;
   return (
-    <View
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 6,
-        paddingHorizontal: 8,
-        paddingVertical: Math.max(2, m.padY - 2),
-        marginLeft: 6,
-      }}
-    >
-      <Icon name="Folder" size={m.icon} color={color} />
-      <View style={{ flexDirection: "column", flexShrink: 1, minWidth: 0, gap: 1 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ ...mono, fontSize: m.mono, lineHeight: type.small.lineHeight, color: c.text, flexShrink: 1 }}>
-            {basename(worktree.path)}
-          </Text>
-          {worktree.isMain ? <Tag label="主" tone="accent" /> : null}
-          {worktree.bare ? <Tag label="bare" /> : null}
+    <View style={{ flexDirection: "row", alignItems: "center", marginLeft: 6 }}>
+      <HoverPressable
+        accessibilityRole="button"
+        accessibilityLabel={rowLabel(worktree)}
+        onPress={onOpen}
+        style={({ hovered, pressed }) => ({
+          flex: 1,
+          minWidth: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingHorizontal: 8,
+          paddingVertical: Math.max(2, m.padY - 2),
+          borderRadius: radius.control,
+          ...transition,
+          backgroundColor: rowWash(c, hovered, pressed),
+        })}
+      >
+        <Icon name="Folder" size={m.icon} color={color} />
+        <View style={{ flexDirection: "column", flexShrink: 1, minWidth: 0, gap: 1 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
+            <Text numberOfLines={1} style={{ ...mono, fontSize: m.mono, lineHeight: type.small.lineHeight, color: c.text, flexShrink: 1 }}>
+              {name}
+            </Text>
+            {worktree.isMain ? <Tag label="主" tone="accent" /> : null}
+            {worktree.isCurrent ? <Tag label="当前" /> : null}
+            {worktree.bare ? <Tag label="bare" /> : null}
+            {worktree.prunable ? <Tag label="失效" tone="warning" /> : null}
+          </View>
+          <SubLine>{branchLabel(worktree)}</SubLine>
+          {base || changes ? (
+            // Two facts side by side, each kept whole: in a pane too narrow for both (the 248-wide
+            // column) each takes a line of its own rather than one of them being cut short.
+            <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 8, rowGap: 1 }}>
+              {base ? (
+                <Text numberOfLines={1} style={{ ...fact, flexShrink: 1, minWidth: 0, color: c.muted }}>
+                  {base}
+                </Text>
+              ) : null}
+              {changes ? (
+                // Uncommitted changes are the one thing here that can be lost: they are the one in the warning colour.
+                <Text numberOfLines={1} style={{ ...fact, flexShrink: 1, minWidth: 0, color: c.warningText }}>
+                  {changes}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+          {worktree.latest ? (
+            <SubLine>
+              {worktree.latest.subject} · {formatRelativeTime(worktree.latest.date)}
+            </SubLine>
+          ) : null}
         </View>
-        <SubLine>{worktree.detached || !worktree.branch ? `分离 ${worktree.head.slice(0, 8)}` : branchShort}</SubLine>
-      </View>
+      </HoverPressable>
       {onRemove ? (
-        <IconButton icon="Trash2" label={`移除 worktree ${basename(worktree.path)}`} size={m.phone ? 32 : 24} iconSize={m.icon} disabled={busy} onPress={onRemove} />
+        <IconButton icon="Trash2" label={`移除 worktree ${name}`} size={m.phone ? 32 : 24} iconSize={m.icon} disabled={busy} onPress={onRemove} />
       ) : null}
     </View>
   );
