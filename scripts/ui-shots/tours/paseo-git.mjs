@@ -7,6 +7,14 @@
 
 const COMMIT = "提交 feat(nav): 工作树里的导航实验";
 const CHANGES = "await press('改动', 1800);";
+// The branch pane with its Worktrees section open and in view: a column at 1280, and at 400 a modal
+// the branch button opens. The section sits below the branches and the tags, so it is scrolled for.
+const WORKTREES =
+  "if (!(await has('Worktrees（2）'))) await press('查看分支', 1500); await press('Worktrees（2）', 1200); find('Worktrees（2）')?.scrollIntoView({ block: 'start' }); await sleep(700);";
+// A worktree's row opens its commits and changes. It is named by all it shows (rowLabel in
+// client/worktrees.ts), and the fixture fixes each part. The build before had no such control: there
+// the step is skipped.
+const WORKTREE = ["worktree demo-shop-wt", "feature/worktree-demo", "领先 main 1 个提交", "2 处改动未提交", "最新提交 feat(nav): 工作树里的导航实验"].join("，");
 
 export default {
   id: "paseo-git",
@@ -36,6 +44,13 @@ export default {
       title: "连不上远端",
       run: "if (!find('获取远端更新')) await press('查看分支', 1500); await press('获取远端更新', 2000);",
     },
+    // What each worktree is doing — changes not committed, commits the main worktree lacks, its newest commit — in the branch pane.
+    { name: "worktrees", title: "Worktrees", run: WORKTREES },
+    // A worktree's details, and the diff of one of its changed files opened from there. Each stacks one dialog
+    // on another — at 400 the branch pane's modal, then the details under the diff — and the scan reads what the
+    // lower layer says too: its "covered text" there is that layer showing through, not a defect of the one on top.
+    { name: "worktree-details", title: "一个 worktree 的提交与改动", run: `${WORKTREES} if (find(${JSON.stringify(WORKTREE)})) await press(${JSON.stringify(WORKTREE)}, 2500);` },
+    { name: "worktree-diff", title: "worktree 里改动的差异", run: `${WORKTREES} if (find(${JSON.stringify(WORKTREE)})) { await press(${JSON.stringify(WORKTREE)}, 2500); await press('文件 src/features/nav/NavExperiments.tsx', 2500); }` },
     // The plugin's two pages in the host's Settings, each opened by its address: a view that names a `screen` starts there,
     // and says itself what that page says once drawn.
     { name: "settings-view", title: "设置：Git 面板", screen: "git-manager-view", ready: "密度", run: "" },

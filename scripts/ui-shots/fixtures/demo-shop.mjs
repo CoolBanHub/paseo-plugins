@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 //
 //   <fakeHome>/.gitconfig           git's identity, and nothing else
 //   <fakeHome>/Projects/demo-shop   the main clone: the workspace the panel opens
-//   <fakeHome>/Projects/demo-shop-wt  a worktree of it
+//   <fakeHome>/Projects/demo-shop-wt  a worktree of it: one commit of its own, two changes not committed
 //   <fakeHome>/Projects/platform   a folder of two repositories, for the panel's repository picker
 //   <fakeHome>/Projects/notes      a folder that is no repository
 //   <dir>/remote.git                origin: a bare repository on disk, until the last line of the build
@@ -249,6 +249,9 @@ commit(SHOP, "feat: 订单列表支持按状态筛选", { by: 1, hours: 18 });
 run(SHOP, ["worktree", "add", "-q", "-b", "feature/worktree-demo", WORKTREE]);
 put(WORKTREE, "src/features/nav/NavExperiments.tsx", 'export const NAV_EXPERIMENTS = ["sidebar", "tabs", "command"];\n');
 commit(WORKTREE, "feat(nav): 工作树里的导航实验", { by: 1, hours: 3 });
+// Not committed there: an edit and a new file, for what the Git panel says of a worktree's changes.
+put(WORKTREE, "src/features/nav/NavExperiments.tsx", 'export const NAV_EXPERIMENTS = ["sidebar", "tabs", "command", "palette"];\n');
+put(WORKTREE, "notes/nav.md", "# 导航实验\n\n- 命令面板\n");
 
 // ---- what is not committed ----------------------------------------------------------------------
 put(SHOP, "scripts/deploy.sh", "#!/bin/sh\nset -eu\nnpm run build\nrsync -a dist/ deploy@example.com:/srv/shop/\n");
