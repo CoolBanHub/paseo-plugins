@@ -57,6 +57,15 @@ test("subagent runtime config requests fall back to ZCode's built-in profiles", 
   assert.deepEqual(replies, [{ id: 9, result: { kind: "built-in-fallback" } }]);
 });
 
+test("runtime preferences turn off ZCode's auto-resolution of unanswered questions", () => {
+  // ZCode defaults it on: a question nobody answered is closed with no
+  // answers five minutes after it was asked, and the model is told so.
+  const { client, replies } = clientWithReplies();
+  client.handleServerRequest({ id: 10, method: "session/requestRuntimePreferences", params: {} });
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].result.askUserQuestionAutoResolutionEnabled, false);
+});
+
 test("handleStdout decodes multi-byte UTF-8 characters split across chunks", () => {
   const { client } = clientWithReplies();
   const events = [];

@@ -87,7 +87,10 @@ export function resolveBuiltinProviderConfig(): string | undefined {
 const RUNTIME_PREFERENCES = {
   nativeSearchEnhancementsEnabled: true,
   memoryEnabled: false,
-  askUserQuestionAutoResolutionEnabled: true,
+  // On (ZCode's default), a question no one answers is closed with no
+  // answers five minutes after it was asked, and the countdown never reaches
+  // the protocol: it only looks skipped in Paseo. Off, it waits for the user.
+  askUserQuestionAutoResolutionEnabled: false,
   modelContextBudgetStrategy: "preflight-v1",
 };
 

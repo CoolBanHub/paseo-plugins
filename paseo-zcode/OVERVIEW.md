@@ -240,10 +240,16 @@ local ZCode sessions are listed in Paseo's session picker.
   opens.
 - ZCode's generic `AskUserQuestion` flow uses Paseo's native question form.
   The plugin answers `interaction/requestUserInput` as a `question`
-  permission, maps Paseo's form answers back to ZCode's
-  `{action:"accept", content:{answers}}` shape, and disables ZCode's
-  auto-resolution preference so questions wait for the user. Plan approval
-  keeps its dedicated plan card.
+  permission and maps Paseo's form answers back to ZCode's
+  `{action:"accept", content:{answers}}` shape. Plan approval keeps its
+  dedicated plan card.
+- A question stays open until the user answers it in Paseo, however long
+  that takes. ZCode's own auto-resolution (on by default there) closes a
+  question nobody answered five minutes after it was asked and tells the
+  model the user gave no answers; its countdown is not reported over the
+  protocol, so in Paseo the question would only look skipped. The plugin
+  turns the preference off in its reply to `session/requestRuntimePreferences`;
+  an app-server that never asks keeps its own default.
 - ZCode's slash-command catalog is published to Paseo. Commands this provider
   can execute are `/compact` (via `session/compact`), `/goal` (via
   `session/goal`), `/fork` (via `session/fork`), `/workflow` and `/dwf` (via
@@ -529,6 +535,12 @@ against the installed ZCode. It starts its own app-server, opens sessions that
 are never sent to and never persisted, and switches a skill off only through a
 config in a scratch repository: `~/.zcode/cli/config.json` is read, never
 written.
+
+`node tests/zcode-question-live.cjs [等待秒数]` checks against the installed
+ZCode that a question is still waiting (330 seconds by default, past ZCode's
+five-minute auto-resolution) and that an answer given after that reaches the
+model. It starts its own app-server and sends one prompt in a session that is
+never persisted.
 
 ## 崩溃恢复与错误呈现（2026-11 加固）
 
