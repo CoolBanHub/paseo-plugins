@@ -33,8 +33,8 @@ export function createDshProvider(log: DshLog, skills?: DshSkillsService): Provi
     label: "dsh",
     description: "DeepSeek coding agent (dsh) running locally through its ACP interface.",
     icon: "dsh.svg",
-    // npx resolution plus first-run acp profile initialization can exceed
-    // the 10s default.
+    // First-run acp profile initialization, plus npx resolution when only
+    // the cache copy exists, can exceed the 10s default.
     //
     // dsh lists reasoning efforts only for the model selected at the time,
     // and Paseo draws an agent's effort list from its catalog entry for the

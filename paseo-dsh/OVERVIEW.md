@@ -58,17 +58,26 @@ transcript. The underlying dsh session keeps its full context either way.
 The plugin resolves the dsh bin script in this order:
 
 1. `DSH_BIN` environment variable (absolute path);
-2. `dsh` on the daemon's `PATH`;
-3. the newest `@deepseek-ai/dsh` copy in the npx cache
+2. a global `@deepseek-ai/dsh` install, which is what `dsh` runs as in the
+   user's shell: under the prefix named by `npm_config_prefix`, then under
+   each nvm-managed node from the newest down
+   (`~/.nvm/versions/node/<version>`), then under `/opt/homebrew` and
+   `/usr/local`. The Paseo daemon is started by the app, so its `PATH`
+   usually lacks nvm's bin dir and a `PATH` lookup never sees a global
+   install;
+3. `dsh` on the daemon's `PATH`;
+4. the newest `@deepseek-ai/dsh` copy in the npx cache
    (`~/.npm/_npx/…`), which exists once you have run
    `npx @deepseek-ai/dsh web`.
 
-The script is spawned through a real node executable when one can be found
-(`DSH_NODE_PATH`, else the newest `node` on the daemon's `PATH`, in nvm, or
-in Homebrew) because the Paseo daemon itself runs on Electron and dsh's
-launcher refuses Electron runtime fingerprints; when none of those exist the
-daemon's own executable is the last resort, which dsh's launcher may still
-reject by its Electron fingerprint.
+The script is spawned through a real node executable when one can be found:
+`DSH_NODE_PATH`, else, for a global install, the `node` beside it in the
+same prefix (the two were installed together), else the newest `node` on
+the daemon's `PATH`, in nvm, or in Homebrew. This is because the Paseo
+daemon itself runs on Electron and dsh's launcher refuses Electron runtime
+fingerprints; when none of those exist the daemon's own executable is the
+last resort, which dsh's launcher may still reject by its Electron
+fingerprint.
 
 A launch failure is confined to the connection that caused it. A session
 whose working directory has disappeared (a review worktree removed after its
@@ -82,8 +91,8 @@ the plugin process down with every running dsh session.
 
 - Node >=22.15.0 available to the Paseo daemon (the current dsh session store uses
   Node's built-in Zstandard support).
-- dsh installed via npx cache (run `npx @deepseek-ai/dsh web` once) or
-  globally, or `DSH_BIN` pointing at its bin script.
+- dsh installed globally (preferred), or via npx cache (run
+  `npx @deepseek-ai/dsh web` once), or `DSH_BIN` pointing at its bin script.
 - A working LLM route for the `acp` profile. The auto-initialized profile
   defaults to `deepseek-official` with an API key; if your web profile
   uses a custom provider instead (for example a pi-ai route), configure the

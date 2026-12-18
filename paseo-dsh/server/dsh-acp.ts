@@ -65,12 +65,44 @@ import {
 } from "./probe-cleanup.ts";
 
 /**
+ * The bin script of a global `@deepseek-ai/dsh` inside an npm prefix, as npm
+ * lays it out: `<prefix>/lib/node_modules/@deepseek-ai/dsh/lib/bin.js`.
+ */
+const GLOBAL_DSH_SCRIPT = join("lib", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
+
+/**
+ * npm prefixes that can hold a global `@deepseek-ai/dsh`, most preferred
+ * first: the configured one, then every nvm-managed node from the newest down
+ * (each version is a prefix of its own), then the system-wide ones. The
+ * daemon's PATH usually lacks nvm's bin dir, so a PATH lookup misses a global
+ * install that the user's shell runs as `dsh`.
+ */
+function globalDshPrefixes(): string[] {
+  const prefixes: string[] = [];
+  const configured = process.env.npm_config_prefix ?? process.env.NPM_CONFIG_PREFIX;
+  if (configured) prefixes.push(configured);
+  const nvmRoot = join(homedir(), ".nvm", "versions", "node");
+  try {
+    const versions = readdirSync(nvmRoot)
+      .filter((entry) => /^v\d+(?:\.\d+)*$/.test(entry))
+      .map((entry) => ({ entry, version: entry.slice(1).split(".").map(Number) }))
+      .sort((left, right) => compareVersions(right.version, left.version));
+    for (const { entry } of versions) prefixes.push(join(nvmRoot, entry));
+  } catch {
+    // nvm not installed.
+  }
+  prefixes.push("/opt/homebrew", "/usr/local");
+  return prefixes;
+}
+
+/**
  * Locate the dsh bin script (a Node JS file). The daemon's PATH may not
  * include nvm's node, so the plugin always spawns the script through an
  * explicit node executable instead of relying on its shebang.
  *
- * Resolution order: DSH_BIN, `dsh` on PATH, then the newest copy in the
- * npx cache (left behind by `npx @deepseek-ai/dsh web`).
+ * Resolution order: DSH_BIN, a global `@deepseek-ai/dsh` install, `dsh` on
+ * PATH, then the newest copy in the npx cache (left behind by
+ * `npx @deepseek-ai/dsh web`).
  */
 export function resolveDshScript(): string | undefined {
   const fromEnv = process.env.DSH_BIN;
@@ -80,6 +112,10 @@ export function resolveDshScript(): string | undefined {
     } catch {
       return fromEnv;
     }
+  }
+  for (const prefix of globalDshPrefixes()) {
+    const script = join(prefix, GLOBAL_DSH_SCRIPT);
+    if (existsSync(script)) return script;
   }
   const pathDirs = (process.env.PATH ?? "").split(":").filter(Boolean);
   for (const dir of pathDirs) {
@@ -115,12 +151,22 @@ export function resolveDshScript(): string | undefined {
  * Electron, whose binary dsh's launcher rejects by runtime fingerprint, so
  * `process.execPath` is only a last resort.
  *
- * Resolution order: DSH_NODE_PATH, `node` on PATH, the newest nvm-managed
- * node, Homebrew nodes, then the daemon's own executable.
+ * `script` is the bin script `resolveDshScript` picked. One from a global
+ * install runs on the node of its own prefix: the two were installed
+ * together, and the native addons under dsh are built for that node.
+ *
+ * Resolution order: DSH_NODE_PATH, the node beside a global install,
+ * `node` on PATH, the newest nvm-managed node, Homebrew nodes, then the
+ * daemon's own executable.
  */
-export function resolveNodePath(): string {
+export function resolveNodePath(script?: string): string {
   const fromEnv = process.env.DSH_NODE_PATH;
   if (fromEnv && existsSync(fromEnv)) return fromEnv;
+
+  if (script?.endsWith(GLOBAL_DSH_SCRIPT)) {
+    const own = join(script.slice(0, -GLOBAL_DSH_SCRIPT.length), "bin", "node");
+    if (existsSync(own)) return own;
+  }
 
   const candidates: Array<{ path: string; version: number[] }> = [];
   const addCandidate = (path: string) => {
@@ -1426,6 +1472,13 @@ export function apply(ctx) {
   poll.unref?.();
 }`;
 
+// `@deepseek-ai/dsh-tool-cordis/host` registered the cordis inspect
+// providers beside the host runner until dsh folded them into the runner and
+// stopped exporting the subpath, so the row only loads where it still exists.
+const CORDIS_INSPECT_PROVIDERS_ROW = `    - id: paseo-cordis-inspect-providers
+      name: "@deepseek-ai/dsh-tool-cordis/host"
+`;
+
 const AGENT_PRESET_INTEGRATION_PATCH = `- insert:
     - id: paseo-agent-preset-registry
       name: "@deepseek-ai/dsh-agent-preset-registry"
@@ -1435,12 +1488,39 @@ const AGENT_PRESET_INTEGRATION_PATCH = `- insert:
       name: "@deepseek-ai/dsh-tool-subagent/model-selection-settings"
     - id: paseo-cordis-host-runner
       name: "@deepseek-ai/dsh-cordis-host-runner"
-    - id: paseo-cordis-inspect-providers
-      name: "@deepseek-ai/dsh-tool-cordis/host"
-    - id: paseo-agent-preset-selection
+${CORDIS_INSPECT_PROVIDERS_ROW}    - id: paseo-agent-preset-selection
       name: ./agent-preset-bridge.js
       inject: [agentPresets, sessionProjections, permissionPresets, sessions]
 `;
+
+/** The host rows the acp profile lacks, for the dsh the script came from. */
+export function agentPresetIntegrationPatch(script: string): string {
+  if (shipsCordisHost(script)) return AGENT_PRESET_INTEGRATION_PATCH;
+  return AGENT_PRESET_INTEGRATION_PATCH.replace(CORDIS_INSPECT_PROVIDERS_ROW, "");
+}
+
+/**
+ * Whether the dsh the script came from still ships the `host` subpath of
+ * `@deepseek-ai/dsh-tool-cordis`, read where dsh itself resolves the
+ * package: nested under a global install first, then flat beside an npx
+ * cache copy.
+ */
+function shipsCordisHost(script: string): boolean {
+  const dshPackageRoot = dirname(dirname(script));
+  const manifests = [
+    join(dshPackageRoot, "node_modules", "@deepseek-ai", "dsh-tool-cordis", "package.json"),
+    join(dirname(dshPackageRoot), "dsh-tool-cordis", "package.json"),
+  ];
+  for (const manifest of manifests) {
+    try {
+      const pkg = JSON.parse(readFileSync(manifest, "utf8")) as { exports?: Record<string, unknown> };
+      return "./host" in (pkg.exports ?? {});
+    } catch {
+      // Not laid out here; try the next place.
+    }
+  }
+  return false;
+}
 
 function normalizeModeId(mode: string | undefined): DshModeId {
   if (mode === "ptc" || mode === "minimal" || mode === "cordis") return mode;
@@ -1451,17 +1531,30 @@ function modeById(modeId: string) {
   return DSH_MODES.find((mode) => mode.id === modeId);
 }
 
-function presetPatchPaths(script: string, preset: DshModeId, dataDir: string): string[] {
+/**
+ * The `${preset}.patch.yml` of `@deepseek-ai/dsh-web-app` shipped with the
+ * dsh the script came from. An npx cache flattens every package next to
+ * `dsh`; a global install keeps dsh's dependencies nested under
+ * `dsh/node_modules`. `DSH_WEB_PRESET_ROOT` replaces the lookup with one
+ * directory.
+ */
+export function webPresetPatchPath(script: string, preset: DshModeId): string {
+  const override = process.env.DSH_WEB_PRESET_ROOT;
+  if (override !== undefined) return join(override, `${preset}.patch.yml`);
   const dshPackageRoot = dirname(dirname(script));
-  const webPresetRoot = process.env.DSH_WEB_PRESET_ROOT ?? join(dirname(dshPackageRoot), "dsh-web-app", "presets");
+  const candidates = [
+    join(dirname(dshPackageRoot), "dsh-web-app", "presets", `${preset}.patch.yml`),
+    join(dshPackageRoot, "node_modules", "@deepseek-ai", "dsh-web-app", "presets", `${preset}.patch.yml`),
+  ];
+  return candidates.find((path) => existsSync(path)) ?? candidates[0];
+}
+
+function presetPatchPaths(script: string, preset: DshModeId, dataDir: string): string[] {
   const localPresetRoot = join(dataDir, "agent-presets");
   mkdirSync(localPresetRoot, { recursive: true });
   writeFileAtomic(join(localPresetRoot, "agent-preset-bridge.js"), AGENT_PRESET_BRIDGE_SOURCE);
-  writeFileAtomic(join(localPresetRoot, "cordis.patch.yml"), AGENT_PRESET_INTEGRATION_PATCH);
-  const paths = [
-    join(localPresetRoot, "cordis.patch.yml"),
-    join(webPresetRoot, `${preset}.patch.yml`),
-  ];
+  writeFileAtomic(join(localPresetRoot, "cordis.patch.yml"), agentPresetIntegrationPatch(script));
+  const paths = [join(localPresetRoot, "cordis.patch.yml"), webPresetPatchPath(script, preset)];
   for (const path of paths) {
     if (!existsSync(path)) throw new Error(`dsh preset patch was not found: ${path}`);
   }
@@ -2093,11 +2186,12 @@ export function createDshConnector(
     const script = resolveDshScript();
     if (!script) {
       throw new Error(
-        "dsh was not found. Run `npx @deepseek-ai/dsh web` once so the npx cache exists, " +
-          "install @deepseek-ai/dsh globally, or set DSH_BIN to the dsh bin script.",
+        "dsh was not found. Install @deepseek-ai/dsh globally (npm i -g @deepseek-ai/dsh), " +
+          "run `npx @deepseek-ai/dsh web` once so the npx cache exists, " +
+          "or set DSH_BIN to the dsh bin script.",
       );
     }
-    const node = resolveNodePath();
+    const node = resolveNodePath(script);
     const launchContext = getLaunchContext?.();
     // spawn reports a removed working directory as `spawn <node> ENOENT`,
     // which reads as a missing runtime. Name what actually went away.
