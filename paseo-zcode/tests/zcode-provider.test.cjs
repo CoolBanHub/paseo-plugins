@@ -194,7 +194,9 @@ async function fixture(t, options = {}) {
         revision: 0,
         eventSeq: 0,
         subscribed: false,
-        model: structuredClone(method === "session/resume" ? options.resumeSelection ?? defaultSelection : defaultSelection),
+        model: structuredClone(method === "session/resume"
+          ? options.resumeSelection ?? defaultSelection
+          : options.creationSelection ?? defaultSelection),
         ...(options.initialTodos ? { todos: structuredClone(options.initialTodos) } : {}),
         ...(options.initialBackgroundJobs ? { backgroundJobs: structuredClone(options.initialBackgroundJobs) } : {}),
         ...(options.slashCommands ? { slashCommands: structuredClone(options.slashCommands) } : {}),
@@ -3510,7 +3512,7 @@ async function failoverFixture(t, options = {}) {
     reads: [],
   };
   const f = await fixture(t, {
-    available: [...available.filter((model) => model.ref.providerId !== PLAN_BINGLM), ...POOL_MODELS],
+    available: options.available ?? [...available.filter((model) => model.ref.providerId !== PLAN_BINGLM), ...POOL_MODELS],
     providerOptions: {
       failoverEnabled: () => failover.enabled,
       readFailoverAccounts: () => POOL,
@@ -3519,6 +3521,9 @@ async function failoverFixture(t, options = {}) {
         return new Map(accounts.map((account) => [account.providerId, failover.quotas[account.providerId]]));
       },
     },
+    // The model ZCode creates, or resumes, a session on; the default when a test says nothing.
+    ...(options.creationSelection ? { creationSelection: options.creationSelection } : {}),
+    ...(options.resumeSelection ? { resumeSelection: options.resumeSelection } : {}),
   });
   const noticesOf = (sessionId) => f.events
     .filter((event) => event.type === "timeline.item" && event.item.type === "notification" && event.sessionId === sessionId)
@@ -3901,6 +3906,257 @@ test("a replayed session shows the resume as a notice, not as a prompt of the us
   assert.equal(resume.id, "msg_resume");
   assert.match(resume.message, /切换/);
   assert.equal(prompt.type, "user_message");
+});
+
+// ---- Automatic models ----
+
+/** The automatic entry of GLM-5.3, which the three plans of the pool offer. */
+const AUTO = "auto::GLM-5.3";
+/** A plan's own GLM-5.3 as ZCode reports a selection: at the default effort. */
+const onPlan = (providerId) => ({ providerId, modelId: "GLM-5.3", options: { reasoningLevel: "max" } });
+/** A model one plan of the pool lists, as the app-server's catalog does. */
+const planModel = (providerId, providerName, modelId) => ({
+  ref: { providerId, modelId }, label: modelId, providerLabel: providerName, contextWindow: 1_000_000,
+  reasoning: { levels: ["low", "high", "max"].map((value) => ({ value })), defaultLevel: "max" },
+});
+/** Reopen a session, which ZCode resumes on the model it last ran. */
+const reopenOn = (f, config, zcodeSessionId = "sess_before") =>
+  f.open(config, { version: 1, data: { zcodeSessionId } }, "skip");
+
+test("the catalog lists an automatic model ahead of the plans' own, and defaults to it when ZCode starts sessions on that model", async (t) => {
+  const f = await failoverFixture(t, { creationSelection: onPlan(PLAN_BINGLM) });
+  await f.refreshCatalog();
+  const catalog = f.events.find((event) => event.type === "catalog").catalog;
+
+  assert.deepEqual(catalog.models[0], {
+    id: AUTO,
+    label: "自动/GLM-5.3",
+    description: "自动选择账号：新会话用剩余额度最多的账号，之后沿用",
+    contextWindowMaxTokens: 1_000_000,
+    thinkingOptions: [{ id: "low", label: "low" }, { id: "high", label: "high" }, { id: "max", label: "max" }],
+    defaultThinkingOptionId: "max",
+  });
+  assert.equal(catalog.models.filter((model) => model.id.startsWith("auto::")).length, 1, "one plan lists GLM-5.3-Flash: nothing to choose between");
+  assert.deepEqual(
+    catalog.models.slice(1).map((model) => model.id).filter((id) => id.endsWith("::GLM-5.3")),
+    [`${ACCOUNT}::GLM-5.3`, `${PLAN_BINGLM}::GLM-5.3`, `${PLAN_LGXGLM}::GLM-5.3`, `${PLAN_LDLGLM}::GLM-5.3`],
+    "every account's own entry stays, behind the automatic one",
+  );
+  assert.equal(catalog.defaultModel, AUTO, "what ZCode starts a session on, as an automatic model when it has one");
+});
+
+test("the default stays an account's own model when ZCode starts sessions on a model no pool offers", async (t) => {
+  const f = await failoverFixture(t);
+  await f.refreshCatalog();
+  assert.equal(f.events.find((event) => event.type === "catalog").catalog.defaultModel, `${ACCOUNT}::GLM-5.3`);
+});
+
+test("a session that names no model stays on the model ZCode starts it on when an account outside the pool offers it", async (t) => {
+  // ZCode creates the session on the BigModel account's GLM-5.3: the model the pool offers, billed elsewhere.
+  const f = await failoverFixture(t);
+  await f.open();
+
+  assert.equal(f.config().model, `${ACCOUNT}::GLM-5.3`, "left where ZCode put it");
+  assert.deepEqual(f.failover.reads, [], "nothing to choose");
+  assert.deepEqual(f.noticesOf("paseo-session"), []);
+});
+
+test("a new session on the automatic model runs on the plan with the most left, and Paseo is told the automatic model", async (t) => {
+  const f = await failoverFixture(t);
+  await f.open({ model: AUTO });
+
+  assert.deepEqual(f.setModels(), [onPlan(PLAN_LGXGLM)], "lgxglm has the most left");
+  assert.equal(f.config().model, AUTO, "the picker keeps showing the automatic model");
+  assert.deepEqual(f.config().thinkingOptions.map((option) => option.id), ["low", "high", "max"]);
+  assert.equal(f.config().models[0].id, AUTO);
+  assert.deepEqual(f.noticesOf("paseo-session"), ["已自动选择 lgxglm/GLM-5.3"]);
+  assert.deepEqual(f.failover.reads, [[PLAN_BINGLM, PLAN_LGXGLM, PLAN_LDLGLM]], "each plan's allowance is read once to choose");
+
+  await f.prompt();
+  assert.equal(f.sends().at(-1).modelSelection.providerId, PLAN_LGXGLM, "the prompt goes out on the plan chosen");
+});
+
+test("a session that names no model starts on the automatic one when what ZCode starts it on has one", async (t) => {
+  const f = await failoverFixture(t, { creationSelection: onPlan(PLAN_LDLGLM) });
+  await f.open();
+
+  assert.equal(f.config().model, AUTO);
+  assert.deepEqual(f.setModels(), [onPlan(PLAN_LGXGLM)], "chosen by allowance, not left where ZCode put it");
+  assert.deepEqual(f.noticesOf("paseo-session"), ["已自动选择 lgxglm/GLM-5.3"]);
+});
+
+test("plans with equal room leave a new session where ZCode put it", async (t) => {
+  // No plan's allowance can be read: they rank equal.
+  const f = await failoverFixture(t, { quotas: {}, creationSelection: onPlan(PLAN_LDLGLM) });
+  await f.open({ model: AUTO });
+
+  assert.deepEqual(f.setModels(), [onPlan(PLAN_LDLGLM)], "nothing moves without a reason");
+  assert.deepEqual(f.noticesOf("paseo-session"), ["已自动选择 ldlglm/GLM-5.3"]);
+});
+
+test("a session reopened on the automatic model stays on the plan it ran on", async (t) => {
+  const f = await failoverFixture(t, { resumeSelection: onPlan(PLAN_LGXGLM) });
+  // Far fuller plans elsewhere: staying is not choosing again.
+  f.failover.quotas = { [PLAN_BINGLM]: quotaOf(0), [PLAN_LDLGLM]: quotaOf(0) };
+  await reopenOn(f, { model: AUTO });
+
+  assert.deepEqual(f.setModelsOn("sess_before"), [onPlan(PLAN_LGXGLM)], "applied again at open, on the same plan");
+  assert.equal(f.config().model, AUTO);
+  assert.deepEqual(f.noticesOf("paseo-session"), [], "nothing moved, nothing said");
+  assert.deepEqual(f.failover.reads, [], "no allowance is read to stay");
+});
+
+test("a session reopened on the automatic model leaves its plan once that plan ran out", async (t) => {
+  const f = await failoverFixture(t, { resumeSelection: onPlan(PLAN_LGXGLM) });
+  // Another session's failure on lgxglm put it in cooldown.
+  await f.openOn(PLAN_LGXGLM, "paseo-other");
+  await f.promptOn("paseo-other");
+  f.sessionEvent({ type: "turn.started", sessionId: f.zcode(0), turnId: "turn_o", payload: { input: "second", messageId: "m2" } });
+  f.fail(f.zcode(0), "turn_o");
+  await flush();
+
+  await reopenOn(f, { model: AUTO });
+
+  assert.deepEqual(f.setModelsOn("sess_before"), [onPlan(PLAN_BINGLM)], "off lgxglm, onto the plan with the most room of the rest");
+  assert.equal(f.config().model, AUTO);
+  assert.deepEqual(f.noticesOf("paseo-session"), ["已自动选择 binglm/GLM-5.3"]);
+});
+
+test("choosing the automatic model chooses a plan; a new reasoning effort alone keeps it", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn(PLAN_LDLGLM);
+  await f.configure({ model: AUTO });
+
+  assert.deepEqual(f.setModels().map((model) => model.providerId), [PLAN_LDLGLM, PLAN_LGXGLM]);
+  assert.equal(f.config().model, AUTO);
+  assert.deepEqual(f.noticesOf("paseo-session"), ["已自动选择 lgxglm/GLM-5.3"]);
+
+  // ldlglm now has the most left; only the effort changes.
+  f.failover.quotas = { [PLAN_LGXGLM]: quotaOf(90), [PLAN_LDLGLM]: quotaOf(0) };
+  await f.configure({ thinkingOption: "low" });
+
+  assert.deepEqual(f.setModels().at(-1), { providerId: PLAN_LGXGLM, modelId: "GLM-5.3", options: { reasoningLevel: "low" } }, "the same plan at the new effort");
+  assert.equal(f.config().model, AUTO, "still the automatic model");
+  assert.equal(f.config().thinkingOption, "low");
+  assert.equal(f.noticesOf("paseo-session").length, 1, "nothing moved, nothing said");
+  assert.equal(f.failover.reads.length, 1, "no allowance is read for an effort change");
+});
+
+test("choosing the automatic model again chooses its plan again", async (t) => {
+  const f = await failoverFixture(t);
+  await f.open({ model: AUTO });
+  assert.equal(f.setModels().at(-1).providerId, PLAN_LGXGLM);
+
+  // Two minutes on, the allowances last read no longer stand, and lgxglm has little left.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  t.mock.timers.tick(2 * 60_000 + 1);
+  f.failover.quotas = { [PLAN_LGXGLM]: quotaOf(95), [PLAN_LDLGLM]: quotaOf(5) };
+  await f.configure({ model: AUTO });
+
+  assert.equal(f.setModels().at(-1).providerId, PLAN_LDLGLM);
+  assert.deepEqual(f.noticesOf("paseo-session").at(-1), "已自动选择 ldlglm/GLM-5.3");
+  assert.deepEqual(f.failover.reads, [
+    [PLAN_BINGLM, PLAN_LGXGLM, PLAN_LDLGLM],
+    [PLAN_LGXGLM, PLAN_BINGLM, PLAN_LDLGLM],
+  ], "read again, the last read being stale; the plan the session is on asked first, as it wins a tie");
+});
+
+test("a reasoning effort the automatic model does not have is refused before any plan is chosen", async (t) => {
+  const f = await failoverFixture(t);
+  await f.openOn(PLAN_LDLGLM);
+  await f.configure({ model: AUTO, thinkingOption: "medium" });
+
+  const failure = f.events.find((event) => event.type === "request.failed" && event.requestId === "configure");
+  assert.match(failure.error.message, /not supported by auto::GLM-5\.3/);
+  assert.equal(f.config().model, `${PLAN_LDLGLM}::GLM-5.3`, "the account's own model it was on");
+  assert.equal(f.setModels().length, 1, "nothing was selected");
+  assert.deepEqual(f.failover.reads, [], "no allowance was read");
+});
+
+test("a session on the automatic model that runs out carries on like any other, and stays on the automatic model", async (t) => {
+  const f = await failoverFixture(t);
+  await f.open({ model: AUTO });
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.fail(sessionId, "turn_1");
+  await flush();
+
+  assert.deepEqual(f.setModels().map((model) => model.providerId), [PLAN_LGXGLM, PLAN_BINGLM], "off lgxglm, onto the plan with the most room of the rest");
+  assert.equal(f.config().model, AUTO, "Paseo's picker is still told the automatic model");
+  assert.deepEqual(f.noticesOf("paseo-session"), [
+    "已自动选择 lgxglm/GLM-5.3",
+    `lgxglm 额度已用完（${describeResetTime(RESET_AT)}重置），已切换到 binglm/GLM-5.3 继续`,
+  ]);
+  assert.deepEqual(f.errors(), []);
+  assert.equal(f.sends().at(-1).content, FAILOVER_RESUME_TEXT);
+  assert.equal(f.sends().at(-1).modelSelection.providerId, PLAN_BINGLM, "carried on there");
+});
+
+test("when a plan runs out, a session on the automatic model moves off it with the others, and stays automatic", async (t) => {
+  const f = await failoverFixture(t);
+  await f.open({ model: AUTO }, undefined, "skip", "paseo-auto");
+  await f.openOn(PLAN_LGXGLM, "paseo-plan");
+  const [autoSession, planSession] = f.zcodes();
+  await f.promptOn("paseo-plan");
+  f.sessionEvent({ type: "turn.started", sessionId: planSession, turnId: "turn_p", payload: { input: "second", messageId: "m2" } });
+  f.fail(planSession, "turn_p");
+  await flush();
+
+  assert.deepEqual(f.setModelsOn(autoSession).map((model) => model.providerId), [PLAN_LGXGLM, PLAN_LDLGLM], "moved with the others, spread over what is left");
+  assert.equal(f.configsOn("paseo-auto").at(-1).model, AUTO, "and still told as the automatic model");
+  assert.deepEqual(f.noticesOf("paseo-auto"), [
+    "已自动选择 lgxglm/GLM-5.3",
+    `lgxglm 额度已用完（${describeResetTime(RESET_AT)}重置），后续请求改用 ldlglm/GLM-5.3`,
+  ]);
+});
+
+test("with the failover switch off the automatic model still picks a plan when chosen, and moves on nothing else", async (t) => {
+  const f = await failoverFixture(t, { enabled: false });
+  await f.open({ model: AUTO });
+  assert.deepEqual(f.setModels(), [onPlan(PLAN_LGXGLM)], "chosen when the model is");
+
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.fail(sessionId, "turn_1");
+  await flush();
+
+  assert.deepEqual(f.turnStates("turn_1"), ["started", "failed"], "the switch is off: a failure moves nothing");
+  assert.equal(f.setModels().length, 1);
+  assert.equal(f.config().model, AUTO);
+});
+
+test("an automatic model that lost its second plan is a plan's own model again", async (t) => {
+  const f = await failoverFixture(t, { available: [planModel(PLAN_BINGLM, "binglm", "GLM-5.3-Flash"), planModel(PLAN_LGXGLM, "lgxglm", "GLM-5.3")] });
+  await f.open({ model: AUTO });
+
+  assert.deepEqual(f.setModels(), [onPlan(PLAN_LGXGLM)], "the one plan that still offers it");
+  assert.equal(f.config().model, `${PLAN_LGXGLM}::GLM-5.3`, "told as what it is");
+  assert.ok(!f.config().models.some((model) => model.id === AUTO), "and no longer listed");
+  assert.deepEqual(f.noticesOf("paseo-session"), []);
+  assert.deepEqual(f.failover.reads, [], "nothing to choose between");
+});
+
+test("an automatic model no plan offers any more is unavailable, like any other", async (t) => {
+  const f = await failoverFixture(t, { available: [planModel(PLAN_BINGLM, "binglm", "GLM-5.3-Flash")] });
+  await f.open({ model: AUTO });
+
+  const failure = f.events.find((event) => event.type === "request.failed" && event.requestId === "open");
+  assert.match(failure.error.message, /ZCode model is unavailable: auto::GLM-5\.3/);
+  assert.ok(!f.events.some((event) => event.type === "session.ready"));
+});
+
+test("the automatic model follows its model, not its account", async (t) => {
+  const f = await failoverFixture(t);
+  await f.open({ model: AUTO });
+  // The same model on another plan, as the desktop app switching accounts reports it.
+  f.externalState({ model: { current: onPlan(PLAN_LDLGLM) } }, 7);
+  assert.equal(f.config().model, AUTO, "the account is the plugin's to choose");
+  assert.equal(f.noticesOf("paseo-session").length, 1, "and nothing is said of it");
+
+  f.externalState({ model: { current: { providerId: PLAN_LDLGLM, modelId: "GLM-5.3-Flash" } } }, 8);
+  assert.equal(f.config().model, `${PLAN_LDLGLM}::GLM-5.3-Flash`, "the model is not: it is a plan's own again");
 });
 
 /** What the session store holds for one tool call: an image per artifact URI. */

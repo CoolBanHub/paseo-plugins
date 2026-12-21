@@ -16,6 +16,7 @@ const {
   FAILOVER_RESUME_TEXT,
   FailoverCooldowns,
   UNKNOWN_RESET_COOLDOWN_MS,
+  automaticAccounts,
   describeResetTime,
   exhaustedWindow,
   fetchAccountQuotas,
@@ -131,6 +132,83 @@ test("no config, or one that cannot be read, leaves nothing to fail over", (t) =
   assert.deepEqual(readFailoverAccounts(directory), [], "a corrupt file");
   fs.writeFileSync(path.join(directory, "provider_config.json"), JSON.stringify({ config: { providerConfigRules: {} } }));
   assert.deepEqual(readFailoverAccounts(directory), [], "no rules");
+});
+
+// ---- Automatic models ----
+
+test("a model that two accounts of one pool offer is automatic, backed by those accounts as the catalog lists them", () => {
+  const gateway = "http://127.0.0.1:8787";
+  const pools = [
+    ACCOUNTS.slice(0, 3),
+    [{ ...ACCOUNTS[3], origin: gateway }, { ...ACCOUNTS[3], providerId: "gateway-2", origin: gateway }],
+  ];
+  const listed = [
+    { providerId: "zai-api", modelId: "GLM-5.4" },
+    { providerId: "zai-api-3", modelId: "GLM-5.4" },
+    { providerId: "zai-api-2", modelId: "GLM-5.4" },
+    { providerId: "zai-api", modelId: "GLM-5.3" },
+    { providerId: "zai-api-2", modelId: "GLM-5.3" },
+    { providerId: "zai-api-3", modelId: "GLM-5-Turbo" },
+    { providerId: "gateway", modelId: "GLM-5.4" },
+    { providerId: "gateway-2", modelId: "GLM-5.3" },
+    { providerId: "anthropic", modelId: "claude" },
+  ];
+
+  const backing = automaticAccounts(pools, listed);
+
+  assert.deepEqual([...backing.keys()], ["GLM-5.4", "GLM-5.3"], "in the order the catalog first lists each");
+  assert.deepEqual(
+    backing.get("GLM-5.4").map((account) => account.providerId),
+    ["zai-api", "zai-api-3", "zai-api-2"],
+    "the catalog's order, not the pool's",
+  );
+});
+
+test("a model one account offers alone has no automatic entry, in its pool or across pools", () => {
+  const alone = [
+    { providerId: "zai-api", modelId: "GLM-5.4" },
+    { providerId: "zai-api", modelId: "GLM-5.3" },
+  ];
+  const onePerPool = [
+    { providerId: "zai-api", modelId: "GLM-5.4" },
+    { providerId: "zai-api-3", modelId: "GLM-5.4" },
+  ];
+
+  assert.deepEqual([...automaticAccounts([ACCOUNTS], alone).keys()], [], "in one pool");
+  assert.deepEqual(
+    [...automaticAccounts([ACCOUNTS.slice(0, 2), ACCOUNTS.slice(2)], onePerPool).keys()],
+    [],
+    "one account of each pool: nothing to choose within a pool",
+  );
+  assert.deepEqual(
+    [...automaticAccounts([ACCOUNTS.slice(0, 1), ACCOUNTS.slice(2)], onePerPool).keys()],
+    [],
+    "a lone account is no pool, so its model has a single account behind it",
+  );
+  assert.deepEqual([...automaticAccounts([], alone).keys()], [], "no pool at all");
+});
+
+test("when two pools offer a model, the fuller one backs its automatic entry", () => {
+  const gateway = "http://127.0.0.1:8787";
+  const local = ["gateway", "gateway-2", "gateway-3"].map((providerId) => ({ ...ACCOUNTS[3], providerId, origin: gateway }));
+  const listed = [
+    { providerId: "zai-api", modelId: "GLM-5.4" },
+    { providerId: "gateway-3", modelId: "GLM-5.4" },
+    { providerId: "zai-api-2", modelId: "GLM-5.4" },
+    { providerId: "gateway", modelId: "GLM-5.4" },
+    { providerId: "gateway-2", modelId: "GLM-5.4" },
+  ];
+
+  assert.deepEqual(
+    automaticAccounts([ACCOUNTS.slice(0, 2), local], listed).get("GLM-5.4").map((account) => account.providerId),
+    ["gateway-3", "gateway", "gateway-2"],
+    "the pool with three accounts offering it, its accounts as the catalog lists them",
+  );
+  assert.deepEqual(
+    automaticAccounts([local.slice(0, 2), ACCOUNTS.slice(0, 2)], listed).get("GLM-5.4").map((account) => account.providerId),
+    ["gateway", "gateway-2"],
+    "between pools of one size, the first",
+  );
 });
 
 // ---- Reading a failure ----
@@ -377,6 +455,16 @@ test("a plan is passed over when it is spent, cooling, already tried, without th
     ids(rankFailoverCandidates({ ...anywhere, offers: () => true, cooldown: () => undefined, quotas: new Map() })),
     ["zai-api-2", "zai-api-3", "zai-api-4", "gateway"],
     "without an upstream every plan is a candidate, unread ones ranking equal",
+  );
+});
+
+test("with no account being left, every account is a candidate, as when an automatic model picks its first", () => {
+  const quotas = new Map([["zai-api", used(30)], ["zai-api-2", used(5)], ["zai-api-3", used(100)]]);
+
+  assert.deepEqual(
+    ids(rankFailoverCandidates({ accounts: ACCOUNTS, offers: () => true, cooldown: () => undefined, quotas })),
+    ["zai-api-2", "zai-api", "zai-api-4"],
+    "the fullest first, a spent one left out, an unread one after the readable ones with room",
   );
 });
 

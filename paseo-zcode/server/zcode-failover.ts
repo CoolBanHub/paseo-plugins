@@ -10,7 +10,8 @@ import { join } from "node:path";
  * allowance. When one plan runs out, a session can continue on another by
  * selecting the same model under that provider. This module holds the
  * decisions — which providers form a pool, when an error means a spent
- * allowance, which account to move to — without touching a session; the
+ * allowance, which account to move to, which models get an automatic entry
+ * that leaves the account to the plugin — without touching a session; the
  * provider applies them.
  */
 
@@ -319,8 +320,8 @@ export class FailoverCooldowns {
 
 export interface RankCandidatesInput {
   accounts: readonly FailoverAccount[];
-  /** The provider being left. */
-  from: string;
+  /** The provider being left, if any: it is left out of the ranking. */
+  from?: string;
   /** Upstream of that provider; when given, accounts of another upstream are skipped. */
   origin?: string;
   /** Whether the session's model can be selected under a provider. */
@@ -348,7 +349,7 @@ export interface FailoverCandidate {
  */
 export function rankFailoverCandidates(input: RankCandidatesInput): FailoverCandidate[] {
   const now = input.now ?? new Date();
-  const excluded = new Set([input.from, ...(input.exclude ?? [])]);
+  const excluded = new Set([...(input.from !== undefined ? [input.from] : []), ...(input.exclude ?? [])]);
   const assigned = input.assigned ?? new Map();
   const candidates: Array<FailoverCandidate & { score: number }> = [];
   for (const account of input.accounts) {
@@ -375,6 +376,45 @@ export function groupFailoverPools(accounts: readonly FailoverAccount[]): Failov
     groups.set(account.origin, group);
   }
   return [...groups.values()].filter((group) => group.length > 1);
+}
+
+/**
+ * The provider the automatic models are listed under. `auto::GLM-5.4` is
+ * GLM-5.4 on whichever account has the most allowance left: the model to
+ * pick when it does not matter which account runs the session.
+ */
+export const AUTO_PROVIDER_ID = "auto";
+
+/**
+ * The accounts behind each automatic model: for every model that two or
+ * more accounts of one pool offer, those accounts in the order the catalog
+ * lists them — of the fullest pool offering it, when more than one does.
+ * A model one account offers alone has none, and so has one that accounts
+ * of separate pools offer one at a time: accounts stand in for each other
+ * within an upstream only, so there is nothing to choose between.
+ */
+export function automaticAccounts(
+  pools: readonly (readonly FailoverAccount[])[],
+  listed: readonly { providerId: string; modelId: string }[],
+): Map<string, FailoverAccount[]> {
+  const backing = new Map<string, { size: number; accounts: FailoverAccount[] }>();
+  for (const pool of pools) {
+    if (pool.length < 2) continue;
+    const offered = new Map<string, FailoverAccount[]>();
+    for (const { providerId, modelId } of listed) {
+      const account = pool.find((candidate) => candidate.providerId === providerId);
+      if (!account) continue;
+      const accounts = offered.get(modelId) ?? [];
+      if (!accounts.includes(account)) accounts.push(account);
+      offered.set(modelId, accounts);
+    }
+    for (const [modelName, accounts] of offered) {
+      if (accounts.length < 2) continue;
+      // The fullest pool offering the model backs its automatic entry: the most to choose from.
+      if ((backing.get(modelName)?.size ?? 0) < pool.length) backing.set(modelName, { size: pool.length, accounts });
+    }
+  }
+  return new Map([...backing].map(([modelName, { accounts }]) => [modelName, accounts]));
 }
 
 /** When an allowance returns, in local time: `13:50`, `明天 10:56`, or `12-14 10:56`. */

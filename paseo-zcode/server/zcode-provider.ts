@@ -2,12 +2,15 @@ import { mkdirSync } from "node:fs";
 import { zcodeFailurePresentation } from "./zcode-error-present";
 import { readFailoverEnabled } from "./failover-settings-store";
 import {
+  AUTO_PROVIDER_ID,
   FAILOVER_RESUME_TEXT,
   FailoverCooldowns,
   UNKNOWN_RESET_COOLDOWN_MS,
+  automaticAccounts,
   describeResetTime,
   exhaustedWindow,
   fetchAccountQuotas,
+  groupFailoverPools,
   parseQuotaExhaustion,
   readFailoverAccounts,
   rankFailoverCandidates,
@@ -268,6 +271,15 @@ interface ZcodeModelSelection {
   options?: { reasoningLevel: string };
 }
 
+/** One entry of the model list a snapshot's settings carry. */
+interface ZcodeAvailableModel {
+  ref: { providerId: string; modelId: string };
+  label: string;
+  providerLabel?: string;
+  contextWindow?: number;
+  reasoning?: { levels?: Array<{ value: string; label?: string }>; defaultLevel?: string };
+}
+
 interface ZcodeTarget {
   targetID?: string;
   objective?: string;
@@ -300,13 +312,7 @@ interface CreateOrResumeResult {
     mode?: { current?: string };
     model?: {
       current?: ZcodeModelSelection | null;
-      available?: Array<{
-        ref: { providerId: string; modelId: string };
-        label: string;
-        providerLabel?: string;
-        contextWindow?: number;
-        reasoning?: { levels?: Array<{ value: string; label?: string }>; defaultLevel?: string };
-      }>;
+      available?: ZcodeAvailableModel[];
     };
     thoughtLevel?: { current?: string };
   };
@@ -546,6 +552,12 @@ interface SessionState {
     providerId?: string;
   };
   modelSelection?: ZcodeModelSelection;
+  /**
+   * The automatic model the session is on (`auto::GLM-5.4`), while it is on
+   * one: its account is the plugin's to choose, and Paseo is told the
+   * automatic model rather than the account `modelSelection` names.
+   */
+  autoModel?: string;
   mode?: string;
   /** Plan is an overlay on ZCode's permission mode, reported only by session.updated. */
   planEnabled?: boolean;
@@ -685,6 +697,86 @@ function parseModelId(id: string): { providerId: string; modelId: string } | und
   return undefined;
 }
 
+/** The automatic entry of a model: the model as Paseo lists it under the automatic provider. */
+function autoModelId(modelName: string): string {
+  return modelId({ providerId: AUTO_PROVIDER_ID, modelId: modelName });
+}
+
+/** The model an id is an automatic entry of, when it is one. */
+function automaticModelOf(id: string | undefined): string | undefined {
+  const ref = id ? parseModelId(id) : undefined;
+  return ref?.providerId === AUTO_PROVIDER_ID ? ref.modelId : undefined;
+}
+
+/** What the automatic models are called, where the others are named after their account. */
+const AUTO_MODEL_LABEL = "自动";
+
+/** How Paseo is told what an automatic model is. */
+const AUTO_MODEL_DESCRIPTION = "自动选择账号：新会话用剩余额度最多的账号，之后沿用";
+
+/**
+ * The automatic model that runs what `id` names where it names it, when the
+ * catalog has one: only on an account the automatic model may run on, since
+ * the same model under an account outside the pool is billed elsewhere.
+ */
+function automaticTwin(
+  automatic: readonly ProviderModel[],
+  backing: ReadonlyMap<string, readonly FailoverAccount[]>,
+  id: string | undefined,
+): string | undefined {
+  const ref = id ? parseModelId(id) : undefined;
+  if (!ref || !backing.get(ref.modelId)?.some((account) => account.providerId === ref.providerId)) return undefined;
+  return automatic.find((model) => model.id === autoModelId(ref.modelId))?.id;
+}
+
+/**
+ * The automatic entry of each model that two or more accounts of one pool
+ * offer. It is the model's first listing under the automatic provider's
+ * name, so it has the same efforts and context window; an account whose own
+ * id is that name keeps its entry.
+ */
+function automaticModels(
+  available: readonly ZcodeAvailableModel[],
+  models: readonly ProviderModel[],
+  backing: ReadonlyMap<string, readonly FailoverAccount[]>,
+): ProviderModel[] {
+  const automatic: ProviderModel[] = [];
+  for (const [modelName, accounts] of backing) {
+    const entry = available.find((candidate) =>
+      candidate.ref.modelId === modelName && candidate.ref.providerId === accounts[0].providerId);
+    const first = models.find((model) => model.id === modelId({ providerId: accounts[0].providerId, modelId: modelName }));
+    const id = autoModelId(modelName);
+    if (!entry || !first || models.some((model) => model.id === id)) continue;
+    automatic.push({
+      ...first,
+      id,
+      label: `${AUTO_MODEL_LABEL}/${entry.label}`,
+      description: AUTO_MODEL_DESCRIPTION,
+    });
+  }
+  return automatic;
+}
+
+/** The reasoning effort a selection asks for: the one named, else the one before, else the model's own default. */
+function reasoningLevelFor(
+  model: ProviderModel,
+  thinkingOption?: string | null,
+  previousThinkingOption?: string,
+): string | undefined {
+  const levels = model.thinkingOptions ?? [];
+  if (thinkingOption && !levels.some((level) => level.id === thinkingOption)) {
+    throw new Error(`Reasoning effort "${thinkingOption}" is not supported by ${model.id}`);
+  }
+  const preferred = thinkingOption === null ? undefined : thinkingOption ?? previousThinkingOption;
+  return levels.find((level) => level.id === preferred)?.id
+    ?? levels.find((level) => level.id === model.defaultThinkingOptionId)?.id
+    ?? levels.at(-1)?.id;
+}
+
+/**
+ * The model an account offers, as ZCode is asked for it. An automatic model
+ * is not one: its account is chosen first (`applyRequestedModel`).
+ */
 function resolveModelSelection(
   catalog: ProviderCatalog,
   id: string | undefined,
@@ -693,19 +785,16 @@ function resolveModelSelection(
 ): ZcodeModelSelection {
   const ref = id ? parseModelId(id) : undefined;
   const model = catalog.models.find((entry) => entry.id === id);
-  if (!ref || !model) throw new Error(`ZCode model is unavailable: ${id ?? "none"}`);
-  const levels = model.thinkingOptions ?? [];
-  if (thinkingOption && !levels.some((level) => level.id === thinkingOption)) {
-    throw new Error(`Reasoning effort "${thinkingOption}" is not supported by ${id}`);
+  if (ref?.providerId === AUTO_PROVIDER_ID) {
+    throw new Error(`The automatic model ${id} runs on an account of its own; it is not ZCode's to select`);
   }
-  const preferred = thinkingOption === null ? undefined : thinkingOption ?? previousThinkingOption;
-  const reasoningLevel = levels.find((level) => level.id === preferred)?.id
-    ?? levels.find((level) => level.id === model.defaultThinkingOptionId)?.id
-    ?? levels.at(-1)?.id;
+  if (!ref || !model) throw new Error(`ZCode model is unavailable: ${id ?? "none"}`);
+  const reasoningLevel = reasoningLevelFor(model, thinkingOption, previousThinkingOption);
   return reasoningLevel ? { ...ref, options: { reasoningLevel } } : ref;
 }
 
-function buildCatalog(result: CreateOrResumeResult): ProviderCatalog {
+/** The models Paseo can pick from: every account's own, each automatic one ahead of them. */
+function buildCatalog(result: CreateOrResumeResult, pools: readonly FailoverAccount[][] = []): ProviderCatalog {
   const available = result.settings?.model?.available ?? [];
   const models: ProviderModel[] = available.map((entry) => {
     const thinkingOptions: ProviderThinkingOption[] | undefined = entry.reasoning?.levels?.map((level) => ({
@@ -724,12 +813,18 @@ function buildCatalog(result: CreateOrResumeResult): ProviderCatalog {
     }
     return model;
   });
+  const backing = automaticAccounts(pools, available.map((entry) => entry.ref));
+  const automatic = automaticModels(available, models, backing);
   const selection = result.settings?.model?.current ?? result.session.model;
   const current = selection ? modelId(selection) : undefined;
   const catalog: ProviderCatalog = {
-    models,
+    models: [...automatic, ...models],
     modes: ZCODE_MODES,
-    defaultModel: models.find((m) => m.id === current)?.id ?? models[0]?.id,
+    // A session that names no model starts on what ZCode starts it on, as an automatic model when it has one.
+    defaultModel: automaticTwin(automatic, backing, current)
+      ?? models.find((m) => m.id === current)?.id
+      ?? automatic[0]?.id
+      ?? models[0]?.id,
     defaultMode: result.settings?.mode?.current ?? result.projection?.mode ?? result.session.mode ?? "build",
   };
   return catalog;
@@ -1960,6 +2055,11 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             modelId: selection.modelId,
             ...(reasoningLevel ? { options: { reasoningLevel } } : {}),
           };
+          // An automatic model is free to change account, not model: one
+          // ZCode now reports under another model is an account's own.
+          if (state.autoModel !== undefined && automaticModelOf(state.autoModel) !== selection.modelId) {
+            state.autoModel = undefined;
+          }
         } else if (settings?.thoughtLevel && state.modelSelection) {
           const reasoningLevel = settings.thoughtLevel.current;
           state.modelSelection = {
@@ -2942,7 +3042,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
         if (created.session?.sessionId) {
           await client.request("session/close", { sessionId: created.session.sessionId }).catch(() => undefined);
         }
-        const catalog = buildCatalog(created);
+        const catalog = buildCatalog(created, groupFailoverPools(readPool()));
         catalogCache = { at: Date.now(), catalog };
         return catalog;
       };
@@ -2951,7 +3051,8 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
         emit({ type: "request.failed", requestId, error: { message } });
 
       const emitSessionConfig = (state: SessionState, catalog: ProviderCatalog) => {
-        const current = state.modelSelection ? modelId(state.modelSelection) : undefined;
+        // An automatic model is what Paseo is told, whatever account runs it.
+        const current = state.autoModel ?? (state.modelSelection ? modelId(state.modelSelection) : undefined);
         emit({
           type: "session.config",
           sessionId: state.paseoSessionId,
@@ -3395,6 +3496,129 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
           giveUp("切换账号后未能继续，请重新发送");
         }
         return { handled: true };
+      };
+
+      // ---- Automatic models ----
+
+      /** The accounts behind each automatic model a catalog lists, in the catalog's order. */
+      const automaticBacking = (catalog: ProviderCatalog): Map<string, FailoverAccount[]> => {
+        const listed: Array<{ providerId: string; modelId: string }> = [];
+        for (const model of catalog.models) {
+          const ref = parseModelId(model.id);
+          if (ref && ref.providerId !== AUTO_PROVIDER_ID) listed.push(ref);
+        }
+        return automaticAccounts(groupFailoverPools(readPool()), listed);
+      };
+
+      /** The accounts an automatic model may run on, in the catalog's order. */
+      const autoAccountsFor = (catalog: ProviderCatalog, modelName: string): FailoverAccount[] =>
+        automaticBacking(catalog).get(modelName) ?? [];
+
+      /**
+       * The account an automatic model is put on when the session is not
+       * kept on one: that with the most allowance left, spent and cooling
+       * accounts left out, `prefer` winning a tie so a session moves for a
+       * reason. When every account is out, the one that returns soonest, so
+       * the session is on it when its allowance does.
+       */
+      const chooseAutoAccount = async (
+        accounts: readonly FailoverAccount[],
+        modelName: string,
+        prefer?: string,
+      ): Promise<FailoverAccount | undefined> => {
+        // The sort is stable: only the preferred account moves, to the front.
+        const ordered = [...accounts]
+          .sort((a, b) => Number(b.providerId === prefer) - Number(a.providerId === prefer));
+        const quotas = new Map<string, AccountQuota | undefined>();
+        for (const [providerId, quota] of await readAllowances(ordered)) quotas.set(providerId, quota);
+        for (const account of ordered) {
+          const spent = exhaustedWindow(quotas.get(account.providerId));
+          if (spent?.resetsAt) failoverCooldowns.mark(account.providerId, spent.resetsAt, "额度已用尽");
+        }
+        const ranked = rankFailoverCandidates({
+          accounts: ordered,
+          offers: () => true,
+          cooldown: (providerId) => failoverCooldowns.active(providerId),
+          quotas,
+        });
+        if (ranked.length) return ranked[0].account;
+        const returns = (account: FailoverAccount): number | undefined =>
+          (failoverCooldowns.active(account.providerId)?.until ?? exhaustedWindow(quotas.get(account.providerId))?.resetsAt)?.getTime();
+        return ordered.sort((a, b) => (returns(a) ?? Infinity) - (returns(b) ?? Infinity))[0];
+      };
+
+      interface ModelChoice {
+        thinkingOption?: string | null;
+        previousThinkingOption?: string;
+        /**
+         * Of an automatic model: the session stays on the account it runs
+         * this model on, until that account is cooling.
+         */
+        stay?: boolean;
+      }
+
+      /**
+       * Run an automatic model on one of its accounts. Returns the model on
+       * the account chosen, as `lgxglm/GLM-5.4`, or nothing when the session
+       * stayed on the account it was on.
+       */
+      const runAutoModel = async (
+        state: SessionState,
+        catalog: ProviderCatalog,
+        model: ProviderModel,
+        choice: ModelChoice,
+      ): Promise<string | undefined> => {
+        const modelName = automaticModelOf(model.id)!;
+        // The effort is settled first: a choice that cannot be made reads no allowance.
+        const reasoningLevel = reasoningLevelFor(model, choice.thinkingOption, choice.previousThinkingOption);
+        const accounts = autoAccountsFor(catalog, modelName);
+        const running = state.modelSelection;
+        const held = choice.stay && running?.modelId === modelName && !failoverCooldowns.active(running.providerId)
+          ? accounts.find((account) => account.providerId === running.providerId)
+          : undefined;
+        const account = held ?? await chooseAutoAccount(accounts, modelName, running?.providerId);
+        if (!account) throw new Error(`ZCode model is unavailable: ${model.id}`);
+        await applyModel(state, resolveModelSelection(
+          catalog,
+          `${account.providerId}::${modelName}`,
+          reasoningLevel,
+          choice.previousThinkingOption,
+        ));
+        state.autoModel = model.id;
+        // An automatic model is nobody's account choice: a cooldown moves the session like any other's.
+        state.manualModelAt = undefined;
+        if (held) return undefined;
+        log("auto model: account chosen", { sessionId: state.paseoSessionId, model: model.id, to: account.providerId });
+        return `${account.providerName}/${modelName}`;
+      };
+
+      /**
+       * Put the session on the model Paseo asked for. An automatic model is
+       * given an account first, so ZCode only ever hears an account's own
+       * model; one that no longer has two accounts behind it is an account's
+       * own model again. Returns what `runAutoModel` does when the model was
+       * an automatic one.
+       */
+      const applyRequestedModel = async (
+        state: SessionState,
+        catalog: ProviderCatalog,
+        requested: string | undefined,
+        choice: ModelChoice,
+      ): Promise<string | undefined> => {
+        const modelName = automaticModelOf(requested);
+        const model = modelName === undefined ? undefined : catalog.models.find((entry) => entry.id === requested);
+        if (model) return runAutoModel(state, catalog, model, choice);
+        if (modelName !== undefined) {
+          // No two accounts offer the model any more: it runs where it still can.
+          const current = state.modelSelection ? modelId(state.modelSelection) : undefined;
+          const still = catalog.models.filter((entry) => parseModelId(entry.id)?.modelId === modelName);
+          requested = (still.find((entry) => entry.id === current) ?? still[0])?.id;
+          if (requested === undefined) throw new Error(`ZCode model is unavailable: ${autoModelId(modelName)}`);
+        }
+        const selection = resolveModelSelection(catalog, requested, choice.thinkingOption, choice.previousThinkingOption);
+        await applyModel(state, selection);
+        state.autoModel = undefined;
+        return undefined;
       };
 
       /** Coalesce goal/compaction refreshes into one snapshot read. */
@@ -4473,13 +4697,17 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
               }
             }
             const current = result.settings?.model?.current ?? result.session.model;
-            const selection = resolveModelSelection(
-              catalog,
-              input.config.model ?? (current ? modelId(current) : catalog.defaultModel),
-              input.config.thinkingOption,
-              current?.options?.reasoningLevel ?? result.settings?.thoughtLevel?.current,
-            );
-            await applyModel(state, selection);
+            // A session that names no model starts on what ZCode starts it on, as an automatic model when it has one.
+            const requested = input.config.model
+              ?? automaticTwin(catalog.models, automaticBacking(catalog), current ? modelId(current) : undefined)
+              ?? (current ? modelId(current) : undefined)
+              ?? catalog.defaultModel;
+            const chosen = await applyRequestedModel(state, catalog, requested, {
+              thinkingOption: input.config.thinkingOption,
+              previousThinkingOption: current?.options?.reasoningLevel ?? result.settings?.thoughtLevel?.current,
+              // A session that ran before stays on the account it ran this model on, while the account can be asked.
+              stay: resuming,
+            });
             if (input.config.mode && input.config.mode !== state.mode) {
               await applyMode(state, input.config.mode);
             }
@@ -4555,6 +4783,8 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             // showing as running, whatever an earlier stop or failure left.
             state.backgroundTurnSuspended = false;
             scheduleBackgroundReconcile(state);
+            // The account an automatic model was put on is the plugin's choice: say which.
+            if (chosen) emitCommandNotice(emit, state, `已自动选择 ${chosen}`);
             // Opened on an account that ran out: off it before the first request.
             void leaveSpentAccount(state).catch((error) => log("failover: moving a reopened session failed", String(error)));
             return;
@@ -4691,15 +4921,22 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             const catalog = state.catalog ?? await ensureCatalog();
             try {
               if (changes.model !== undefined || changes.thinkingOption !== undefined) {
-                const selection = resolveModelSelection(
+                const chosen = await applyRequestedModel(
+                  state,
                   catalog,
-                  changes.model === null ? catalog.defaultModel : changes.model ?? modelId(state.modelSelection),
-                  changes.thinkingOption,
-                  state.modelSelection.options?.reasoningLevel,
+                  changes.model === null
+                    ? catalog.defaultModel
+                    : changes.model ?? (state.autoModel ?? (state.modelSelection ? modelId(state.modelSelection) : undefined)),
+                  {
+                    thinkingOption: changes.thinkingOption,
+                    previousThinkingOption: state.modelSelection.options?.reasoningLevel,
+                    // Of an automatic model: its account is chosen with it, while a new effort alone leaves the account.
+                    stay: changes.model === undefined,
+                  },
                 );
-                await applyModel(state, selection);
-                // The user's own choice: a cooldown that began earlier does not move the session again.
-                if (changes.model !== undefined) state.manualModelAt = Date.now();
+                // The user's own account choice: a cooldown that began earlier does not move the session again.
+                if (changes.model !== undefined && state.autoModel === undefined) state.manualModelAt = Date.now();
+                if (chosen) emitCommandNotice(emit, state, `${changes.model !== undefined ? "已自动选择" : "本会话改用"} ${chosen}`);
               }
               if (changes.mode !== undefined) {
                 const mode = changes.mode ?? catalog.defaultMode;
