@@ -247,15 +247,23 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
     sends one is accepted. Unlike Agent Teams the setting is Paseo's own: dsh
     has no switch for one session's Skill tool, so the bridge plugin takes
     the tool away with `ctx.tools.restrict`, the service dsh's own preset
-    composition uses, and dsh publishes an empty catalog in place of the old
-    one before the model's next step. dsh's session log records exactly that:
-    a `tool-removal` for `skill`, the next model request going without the
+    composition uses, and shadows every skill the session's dsh resolves the
+    way it shadows a switched-off skill (below). Taking the tool away alone
+    stopped being enough in dsh 0.3.0-rc.4: the catalog is published to every
+    agent under the Skill tool's registration scope, one whose scope
+    restricts the tool included, so only a registry layer with nothing
+    invocable leaves it out. dsh's session log records the result: a
+    `tool-removal` for `skill`, the next model request going without the
     tool, and a `skill` call from then on failing with `unknown tool
     "skill"`. A catalog already published stays in the model's conversation
     history, as it does when skills change in dsh itself; dsh's replacement
     message says it supersedes every earlier list. A session opened with the
     setting off never gets a catalog. Switching it back on restores the tool
-    and dsh publishes the catalog again. Paseo remembers the setting per
+    and dsh publishes the catalog again. Before each model step the bridge
+    shadows again, so a skill the agent resolves only since — a project skill
+    of a directory it moved to — stays out as well. The Skills list still
+    reads each skill's own switch while the session injects none; whether it
+    injects at all is the setting. Paseo remembers the setting per
     agent and replays it when the session is reopened, in time for the first
     prompt; the dsh process is started with that saved setting, so the
     setting opens showing it and the replay finds nothing to switch. A
@@ -264,6 +272,21 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
     change and leaves the setting where it was; each change renders as a
     timeline notice. The setting is not written to dsh's session log, and
     dsh Web loads no bridge: a session continued there has its usual tools.
+  - A model can be set to start its sessions with **Skills 关**.
+    `skillsOffModels` in `<PASEO_HOME>/plugin-data/dsh/skills.json` names
+    them, by model id, by the name of their provider, or by the name Paseo
+    gives the model: `qwen4` matches `["qwen4","qwen4"]`. A local model asked
+    only for short replies — the workspace titles and branch names Paseo's
+    metadata generation asks of it, for one — then takes neither a catalog
+    nor the Skill tool along. The file is read each time a dsh process
+    starts, so an edit applies to the next session opened, and the plugin's
+    own writes to the file keep the list. What Paseo saved for the agent
+    still wins: a session saved with **Skills 开** opens on, on a listed
+    model too, and the switch works on one as on any other. A session that
+    names no model, a catalog probe for one, starts as the unlisted ones do,
+    so the **dsh Skills** settings screen is filled as before. A session
+    that switches to a listed model while it runs keeps injecting as it
+    started; its switch is the composer's.
   - The **Skills** button in a dsh agent's composer (in its Features sheet,
     under the settings) and the **dsh Skills**
     settings screen are one list: the skills the session's dsh resolves,
@@ -526,6 +549,15 @@ a scratch `PASEO_HOME` and working directory, so the switched-off list it
 writes is not the one your Paseo reads, and it removes the dsh sessions it
 created. It also closes a session's process and reads the list right after,
 and opens one only to close it, the way Paseo does with an idle agent.
+
+`tests/dsh-skills-off-model-live.mts` is the live acceptance for the models
+list, run the same way: a session on a listed model (the local `qwen4`,
+unless `DSH_LIVE_SKILLS_OFF_MODEL` and `DSH_LIVE_SKILLS_OFF_ENTRY` name
+another) opens with Skills off and its log shows no Skill tool and no
+catalog, also after the working directory gains a skill; the same model
+saved with Skills on gets both; and the switch takes both away and gives
+them back while the session runs. It too uses a scratch `PASEO_HOME` and
+working directory and removes the dsh sessions it created.
 
 `tests/dsh-subagents-live.mts` is the live acceptance for subagents, run the
 same way: one real session starts one subagent, and the script checks that

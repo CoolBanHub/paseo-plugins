@@ -977,6 +977,14 @@ test("the bridge shadows switched-off skills, takes a session's Skill tool away,
   ask({ kind: "skills-state", requestId: "off-1", sessionId: session, inject: false });
   assert.deepEqual(await until(() => responseOf("off-1"), "the switched-off answer"), answer(false, listed({ "lark-doc": false })));
   assert.deepEqual([restrictCalls, denied.has(session)], [[[session, { deny: ["skill"] }]], true]);
+  // The tool gone is not the catalog gone: dsh's catalog listener reaches an
+  // agent whose scope restricts the tool, so every skill the agent resolves
+  // is shadowed as withheld with it. The list still reads each skill's own
+  // switch, and says with `injected` that the session offers none.
+  assert.deepEqual(registrations.slice(-2).map(({ entry, disposed }) => [entry.name, entry.content, disposed]), [
+    ["lark-mail", "This session injects no skills in Paseo.", false],
+    ["project-tool", "This session injects no skills in Paseo.", false],
+  ]);
   ask({ kind: "skills-state", requestId: "off-2", sessionId: session, inject: false });
   await until(() => responseOf("off-2"), "the second switched-off answer");
   assert.equal(restrictCalls.length, 1, "switching off what is off restricts nothing again");
@@ -984,13 +992,16 @@ test("the bridge shadows switched-off skills, takes a session's Skill tool away,
   assert.deepEqual(await until(() => responseOf("on-1"), "the switched-on answer"), answer(true, listed({ "lark-doc": false })));
   assert.equal(denied.size, 0);
   assert.equal(restrictCalls.length, 1);
+  assert.deepEqual(registrations.slice(-2).map(({ entry, disposed }) => [entry.name, disposed]), [["lark-mail", true], ["project-tool", true]],
+    "and the withheld shadows go with the tool's return");
 
   // A request naming the list applies it before it answers: lark-doc's shadow
   // goes, lark-mail's is added. The connector writes the list before it asks,
   // so the asking session is told here, and the poll has nothing left to say.
   ask({ kind: "skills-state", requestId: "list-1", sessionId: session, disabled: ["lark-mail"] });
   assert.deepEqual(await until(() => responseOf("list-1"), "the list's answer"), answer(true, listed({ "lark-mail": false })));
-  assert.deepEqual(registrations.map(({ entry, disposed }) => [entry.name, disposed]), [["lark-doc", true], ["lark-mail", false]]);
+  const shadowsOf = (id: string) => registrations.filter(({ sessionId, disposed }) => sessionId === id && !disposed).map(({ entry }) => entry.name);
+  assert.deepEqual(shadowsOf(session), ["lark-mail"], "lark-doc's shadow goes, lark-mail's is added");
   const requested = skillsChanges()[1];
   assert.deepEqual([requested.kind, requested.sessionId, requested.data], ["skills-change", session, { seq: 2, disabled: ["lark-mail"] }]);
 
@@ -1006,6 +1017,12 @@ test("the bridge shadows switched-off skills, takes a session's Skill tool away,
   await create(child);
   assert.equal(denied.has("child-skills"), true, "the child's Skill tool is taken away with the parent's");
   assert.ok(registrations.some(({ sessionId: id, entry }) => id === "child-skills" && entry.name === "lark-mail"));
+  // It resolves what its parent does: each is withheld there, lark-mail as switched off.
+  assert.deepEqual(
+    registrations.filter(({ sessionId: id, disposed }) => id === "child-skills" && !disposed)
+      .map(({ entry }) => [entry.name, entry.content === "This skill is switched off in Paseo."]),
+    [["lark-doc", false], ["lark-mail", true], ["project-tool", false]],
+  );
   await create(agentOf("grandchild-skills", { origin: "subagent", parentSession: "child-skills" }));
   assert.equal(denied.has("grandchild-skills"), true, "and its child's in turn");
   // Each root agent's skills were published as it was created, with the state
@@ -1075,6 +1092,12 @@ test("the bridge shadows switched-off skills, takes a session's Skill tool away,
   assert.equal(denied.has("child-saved-off"), true, "and its child starts there too");
   assert.deepEqual(Object.keys(published()), [session, "session-other", "session-race", "session-saved-off"], "root agents only");
   assert.deepEqual(published()["session-saved-off"], { available: true, injected: false, skills: listed({ "lark-mail": false }) });
+  assert.deepEqual(
+    registrations.filter(({ sessionId: id, disposed }) => id === "session-saved-off" && !disposed)
+      .map(({ entry }) => [entry.name, entry.content === "This skill is switched off in Paseo."]),
+    [["lark-doc", false], ["lark-mail", true], ["project-tool", false]],
+    "every skill it resolves is shadowed, while the published list keeps each skill's own switch",
+  );
   await create(agentOf("session-saved-on"));
   assert.equal(denied.has("session-saved-on"), false);
   assert.deepEqual(published()["session-saved-on"], { available: true, injected: true, skills: listed({ "lark-mail": false }) });
@@ -1092,6 +1115,124 @@ test("the bridge shadows switched-off skills, takes a session's Skill tool away,
   await until(() => warnedFor().includes("session-other") ? true : undefined, "the poll's warning");
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.equal(skillsChanges().length, announced, "a change that could not be applied is announced nowhere");
+});
+
+test("a session that injects no skills shadows every skill it resolves: as it is created, before each step, and again when the list takes one over", async (t) => {
+  // Directories and a list file of its own: the bridges above still poll theirs.
+  const withheldRequestDir = join(home, "bridge-requests-withheld");
+  const withheldResponseDir = join(home, "bridge-responses-withheld");
+  const withheldFile = join(home, "skills-withheld.json");
+  mkdirSync(withheldRequestDir, { recursive: true });
+  mkdirSync(withheldResponseDir, { recursive: true });
+  const setList = (disabled: string[]) =>
+    writeFileSync(withheldFile, JSON.stringify({ version: 1, disabled, known: {} }));
+  setList([]);
+  const previous = {
+    requests: process.env.DSH_BRIDGE_REQUEST_DIR,
+    responses: process.env.DSH_BRIDGE_RESPONSE_DIR,
+    list: process.env.DSH_SKILLS_FILE,
+  };
+  process.env.DSH_BRIDGE_REQUEST_DIR = withheldRequestDir;
+  process.env.DSH_BRIDGE_RESPONSE_DIR = withheldResponseDir;
+  process.env.DSH_SKILLS_FILE = withheldFile;
+  t.after(() => {
+    process.env.DSH_BRIDGE_REQUEST_DIR = previous.requests;
+    process.env.DSH_BRIDGE_RESPONSE_DIR = previous.responses;
+    process.env.DSH_SKILLS_FILE = previous.list;
+  });
+  const skillsChanges = (sessionId: string) => readEvents().filter((event) => event.kind === "skills-change" && event.sessionId === sessionId);
+
+  // A stand-in for dsh's registries: one layer of skills, the layer of each
+  // agent the bridge's shadows land in, and a tool registry dsh restricts.
+  const layer = [
+    { name: "lark-doc", description: "Docs.", source: "user-agents", path: "/home/u/.agents/skills/lark-doc/SKILL.md" },
+    { name: "lark-mail", description: "Mail.", source: "user-agents", path: "/home/u/.agents/skills/lark-mail/SKILL.md" },
+  ];
+  const skill = (name: string) => ({ name, description: `${name}.`, source: "project-agents", path: `/tmp/.agents/skills/${name}/SKILL.md` });
+  const shadows = new Map<string, Map<string, Record<string, unknown>>>();
+  const registrations: Array<{ sessionId: string; name: string; switchedOff: boolean; disposed: boolean }> = [];
+  const agentOf = (id: string) => ({
+    session: { id, header: { id } },
+    ctx: {
+      get: (name: string) => name === "skills" ? {
+        list: async () => layer.map((entry) => ({ ...entry })),
+        snapshot: async () => ({
+          complete: true,
+          skills: layer.map((entry) => ({
+            ...entry,
+            invocation: shadows.get(id)?.has(entry.name) ? { modelInvocable: false, userInvocable: false } : { modelInvocable: true, userInvocable: true },
+          })),
+        }),
+        register: (entry: Record<string, unknown>) => {
+          const mine = shadows.get(id) ?? new Map();
+          shadows.set(id, mine);
+          mine.set(String(entry.name), entry);
+          const record = {
+            sessionId: id,
+            name: String(entry.name),
+            switchedOff: entry.content === "This skill is switched off in Paseo.",
+            disposed: false,
+          };
+          registrations.push(record);
+          return () => {
+            record.disposed = true;
+            mine.delete(String(entry.name));
+          };
+        },
+      } : name === "tools" ? {
+        get: (tool: string) => tool === "skill" ? { name: tool } : undefined,
+        restrict: () => () => undefined,
+      } : undefined,
+    },
+  });
+  const bridgePath = await generatedBridgePath();
+  const bridge = await import(`${pathToFileURL(bridgePath).href}?v=${Date.now()}-withheld`) as { apply(ctx: unknown): void };
+  const fake = fakeContext();
+  bridge.apply(fake.ctx);
+  const create = (agent: unknown) =>
+    (fake.handlers("agent/created")[0] as (arg: unknown) => Promise<void>)({ agent });
+  const step = (agent: unknown) =>
+    (fake.handlers("agent/pre-step")[0] as (arg: unknown, next: () => Promise<unknown>) => Promise<unknown>)({ agent }, async () => ({ kind: "proceed" }));
+  /** Every registration of a session's shadows so far, in order. */
+  const shadowLog = (id: string) => registrations.filter(({ sessionId }) => sessionId === id)
+    .map(({ name, switchedOff, disposed }) => [name, switchedOff ? "switched off" : "withheld", disposed]);
+
+  // A process started for a session Paseo saved with Skills switched off
+  // shadows every skill as withheld, without a request.
+  const off = "session-withheld";
+  process.env.DSH_SKILLS_INJECT = "false";
+  await create(agentOf(off));
+  delete process.env.DSH_SKILLS_INJECT;
+  assert.deepEqual(shadowLog(off), [["lark-doc", "withheld", false], ["lark-mail", "withheld", false]]);
+
+  // A skill its agent resolves only since, after a change of directory or an
+  // install, is shadowed before the step's catalog is drawn from the registry.
+  layer.push(skill("late-tool"));
+  await step(agentOf(off));
+  assert.deepEqual(shadowLog(off).slice(-1), [["late-tool", "withheld", false]]);
+
+  // A session that injects skills lists nothing at a step.
+  const on = "session-injecting";
+  await create(agentOf(on));
+  layer.push(skill("later-tool"));
+  await step(agentOf(on));
+  assert.deepEqual(registrations.filter(({ sessionId }) => sessionId === on), [], "nothing is shadowed for it");
+
+  // The list takes a withheld skill over: it is registered again as switched
+  // off, and the change is announced in both sessions as any other.
+  setList(["late-tool"]);
+  await until(() => skillsChanges(off)[0] && skillsChanges(on)[0] ? true : undefined, "both sessions' announcements");
+  assert.deepEqual([skillsChanges(off)[0], skillsChanges(on)[0]].map((event) => (event.data as { disabled: unknown }).disabled), [["late-tool"], ["late-tool"]]);
+  // The session that injects none shadowed the later skill as well, with the list.
+  assert.deepEqual(shadowLog(off).slice(-2), [["late-tool", "switched off", false], ["later-tool", "withheld", false]]);
+  assert.deepEqual(shadowLog(on), [["late-tool", "switched off", false]]);
+
+  // The list lets go of it: withheld again where the session injects none,
+  // and gone from the session that injects.
+  setList([]);
+  await until(() => skillsChanges(off)[1] && skillsChanges(on)[1] ? true : undefined, "both sessions' announcements");
+  assert.deepEqual(shadowLog(off).filter(([name]) => name === "late-tool").at(-1), ["late-tool", "withheld", false]);
+  assert.deepEqual(shadows.get(on)?.size ?? 0, 0, "the injecting session's shadow is gone");
 });
 
 // dsh 0.2.2 answers `subagent` with "started subagent <name>", a model-facing

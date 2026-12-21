@@ -6,11 +6,11 @@ import type { DshSkillView } from "../shared/dsh-skills";
 import { writeFileAtomic } from "./atomic-file.ts";
 
 /**
- * Which skills are switched off for dsh, and what each one is. dsh's ACP
- * interface has no per-session skill selection, so the list is this plugin's
- * own and every dsh session applies it: each bridge reads the file, and a
- * session's Skills list is only what that list says against what the session's
- * dsh resolves now.
+ * Which skills are switched off for dsh, what each one is, and which models
+ * start their sessions without any. dsh's ACP interface has no per-session
+ * skill selection, so the list is this plugin's own and every dsh session
+ * applies it: each bridge reads the file, and a session's Skills list is only
+ * what that list says against what the session's dsh resolves now.
  */
 
 /** One skill as the bridge inside dsh reports it. */
@@ -47,11 +47,18 @@ export interface DshSkillsListResult extends Omit<DshSkillsState, "injected"> {
   injected: boolean | null;
 }
 
-type SkillsFile = { version: 1; disabled: string[]; known: Record<string, DshKnownSkill> };
+type SkillsFile = {
+  version: 1;
+  disabled: string[];
+  known: Record<string, DshKnownSkill>;
+  /** The models whose sessions start with skills switched off; see `modelStartsWithoutSkills`. */
+  skillsOffModels: string[];
+};
 
 /** dsh's own skill-name grammar, so a name the list stores is one dsh can resolve. */
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const NAME_MAX = 128;
+const MODEL_MAX = 200;
 const LIST_MAX = 2000;
 const DESCRIPTION_MAX = 1000;
 const SOURCE_MAX = 64;
@@ -59,6 +66,31 @@ const LOCATION_MAX = 4096;
 
 export function isSkillName(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= NAME_MAX && SKILL_NAME.test(value);
+}
+
+/** One entry of the models list: a model or provider name, as Paseo or dsh spells it. */
+function isModelName(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= MODEL_MAX;
+}
+
+/**
+ * Whether a model is on the list of those whose sessions start with skills
+ * switched off. Paseo names a dsh model by its provider and its model id
+ * together, as a JSON pair (`["qwen4","qwen4"]`), so an entry matches the
+ * whole name or either part: `qwen4` is enough for that model, and a
+ * provider's name takes in every model of its own.
+ */
+export function modelStartsWithoutSkills(skillsOffModels: readonly string[], model: string | undefined): boolean {
+  if (!model?.trim()) return false;
+  let names = [model];
+  try {
+    const pair: unknown = JSON.parse(model);
+    if (Array.isArray(pair)) names = names.concat(pair.filter((part): part is string => typeof part === "string"));
+  } catch {
+    // A name that is not a pair is matched as it is.
+  }
+  const listed = new Set(skillsOffModels.map((entry) => entry.trim().toLowerCase()));
+  return names.some((name) => listed.has(name.trim().toLowerCase()));
 }
 
 /** The list file, beside the plugin's other dsh data. */
@@ -74,6 +106,7 @@ function clip(value: unknown, max: number): string {
 function parseFile(value: unknown): SkillsFile {
   const file = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const disabled = Array.isArray(file.disabled) ? file.disabled.filter(isSkillName) : [];
+  const skillsOffModels = Array.isArray(file.skillsOffModels) ? file.skillsOffModels.filter(isModelName).map((name) => name.trim()) : [];
   const known: Record<string, DshKnownSkill> = {};
   const reported = file.known && typeof file.known === "object" && !Array.isArray(file.known) ? file.known as Record<string, unknown> : {};
   for (const [name, entry] of Object.entries(reported)) {
@@ -85,7 +118,12 @@ function parseFile(value: unknown): SkillsFile {
       location: clip(skill.location, LOCATION_MAX),
     };
   }
-  return { version: 1, disabled: [...new Set(disabled)].slice(0, LIST_MAX), known };
+  return {
+    version: 1,
+    disabled: [...new Set(disabled)].slice(0, LIST_MAX),
+    known,
+    skillsOffModels: [...new Set(skillsOffModels)].slice(0, LIST_MAX),
+  };
 }
 
 function homeDirectory(): string {
@@ -208,7 +246,7 @@ export class DshSkillsStore {
       return parseFile(JSON.parse(readFileSync(this.file, "utf8")));
     } catch {
       // Absent or unreadable: nothing is switched off yet.
-      return { version: 1, disabled: [], known: {} };
+      return { version: 1, disabled: [], known: {}, skillsOffModels: [] };
     }
   }
 
@@ -235,6 +273,7 @@ export class DshSkillsStore {
       version: 1,
       disabled: current.disabled.filter((name) => !gone.has(name)),
       known,
+      skillsOffModels: current.skillsOffModels,
     });
     return [...gone];
   }
@@ -317,6 +356,15 @@ export class DshSkillsService {
   /** The switched-off skills, as each bridge is told to apply them. */
   disabled(): string[] {
     return this.store.read().disabled;
+  }
+
+  /**
+   * Whether a new session on `model` starts by injecting skills, as the list
+   * file says: a model it names starts switched off, and every other starts
+   * switched on.
+   */
+  injectsByDefault(model: string | undefined): boolean {
+    return !modelStartsWithoutSkills(this.store.read().skillsOffModels, model);
   }
 
   /** Records what a session listed; true when the file changed. */

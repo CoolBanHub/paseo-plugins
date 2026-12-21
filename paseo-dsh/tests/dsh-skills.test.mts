@@ -9,6 +9,7 @@ import {
   abbreviateHome,
   isSkillName,
   knownSkillViews,
+  modelStartsWithoutSkills,
   sessionSkillViews,
   type DshSkillInfo,
 } from "../server/dsh-skills.ts";
@@ -65,18 +66,18 @@ test("nothing is switched off until a list is saved, and a save replaces the lis
 
   await service.save({ disabled: ["lark-doc", "lark-mail", "lark-doc"] });
   assert.deepEqual(service.disabled(), ["lark-doc", "lark-mail"]);
-  assert.deepEqual(read(file), { version: 1, disabled: ["lark-doc", "lark-mail"], known: {} });
+  assert.deepEqual(read(file), { version: 1, disabled: ["lark-doc", "lark-mail"], known: {}, skillsOffModels: [] });
   assert.equal(statSync(file).mode & 0o777, 0o600);
 
   await service.save({ disabled: ["lark-mail"] });
   assert.deepEqual(service.disabled(), ["lark-mail"]);
   await service.save({ disabled: [] });
-  assert.deepEqual(read(file), { version: 1, disabled: [], known: {} });
+  assert.deepEqual(read(file), { version: 1, disabled: [], known: {}, skillsOffModels: [] });
 
   // A name dsh could not resolve is refused, and the list stays as it was.
   await assert.rejects(service.save({ disabled: ["Lark Doc"] }), /不是合法的 skill 名称：Lark Doc/);
   await assert.rejects(service.save({ disabled: Array.from({ length: 2001 }, (_, index) => `skill-${index}`) }), /不能超过 2000 个/);
-  assert.deepEqual(read(file), { version: 1, disabled: [], known: {} });
+  assert.deepEqual(read(file), { version: 1, disabled: [], known: {}, skillsOffModels: [] });
 });
 
 test("a list with no session shows what sessions reported, each switched off or not", async () => {
@@ -339,7 +340,7 @@ test("what is remembered gives way past its cap, oldest first", async () => {
 
 test("a list file that is absent, unreadable or malformed reads as nothing switched off", () => {
   const absent = join(home, "absent", "skills.json");
-  assert.deepEqual(new DshSkillsStore(absent).read(), { version: 1, disabled: [], known: {} });
+  assert.deepEqual(new DshSkillsStore(absent).read(), { version: 1, disabled: [], known: {}, skillsOffModels: [] });
 
   const file = join(home, "skills-file", "skills.json");
   const store = new DshSkillsStore(file);
@@ -349,9 +350,9 @@ test("a list file that is absent, unreadable or malformed reads as nothing switc
     // The directory does not exist yet: a save creates it.
   }
   store.save(["ok-one"]);
-  assert.deepEqual(read(file), { version: 1, disabled: ["ok-one"], known: {} });
+  assert.deepEqual(read(file), { version: 1, disabled: ["ok-one"], known: {}, skillsOffModels: [] });
   writeFileSync(file, "{not json");
-  assert.deepEqual(store.read(), { version: 1, disabled: [], known: {} });
+  assert.deepEqual(store.read(), { version: 1, disabled: [], known: {}, skillsOffModels: [] });
 
   writeFileSync(file, JSON.stringify({
     version: 1,
@@ -362,6 +363,7 @@ test("a list file that is absent, unreadable or malformed reads as nothing switc
       broken: "nope",
       "empty": { description: 7, source: {}, location: null },
     },
+    skillsOffModels: [" qwen4 ", "Qwen4", "", 7, "deepseek-official", "qwen4"],
   }));
   const parsed = store.read();
   assert.deepEqual(parsed, {
@@ -371,6 +373,7 @@ test("a list file that is absent, unreadable or malformed reads as nothing switc
       "ok-one": { description: "One.", source: "user-agents", location: "~/one/SKILL.md" },
       empty: { description: "", source: "", location: "" },
     },
+    skillsOffModels: ["qwen4", "Qwen4", "deepseek-official"],
   });
   // A save keeps what was reported, and drops what the file could not use.
   store.save(["ok-one", "ok-two"]);
@@ -379,6 +382,47 @@ test("a list file that is absent, unreadable or malformed reads as nothing switc
     ["empty", true, true],
     ["ok-one", false, false],
   ]);
+});
+
+test("a model on the list starts its sessions without skills, matched by the whole name or either part of it", () => {
+  const listed = ["qwen4", "deepseek-official"];
+  // Paseo names a dsh model by its provider and its model id together.
+  assert.equal(modelStartsWithoutSkills(listed, '["qwen4","qwen4"]'), true, "the model id");
+  assert.equal(modelStartsWithoutSkills(listed, '["bai","Qwen4"]'), true, "either part, whatever its case");
+  assert.equal(modelStartsWithoutSkills(listed, '["deepseek-official","deepseek-flash"]'), true, "a provider takes in every model of its own");
+  assert.equal(modelStartsWithoutSkills(listed, "qwen4"), true, "a name that is no pair");
+  assert.equal(modelStartsWithoutSkills(['["qwen4","qwen4"]'], '["qwen4","qwen4"]'), true, "the whole name as Paseo spells it");
+  assert.equal(modelStartsWithoutSkills(listed, '["token88","deepseek-v4.1-flash-1214"]'), false);
+  assert.equal(modelStartsWithoutSkills(listed, '["qwen4-lite","qwen4-lite"]'), false, "a longer name is another model");
+  assert.equal(modelStartsWithoutSkills(listed, '["qwen4'), false, "a name that does not parse is matched as it is");
+  assert.equal(modelStartsWithoutSkills(listed, undefined), false, "a session that names no model");
+  assert.equal(modelStartsWithoutSkills([], '["qwen4","qwen4"]'), false, "nothing listed");
+});
+
+test("what the list file says about a model is read with it and kept through the plugin's own writes", async () => {
+  const service = new DshSkillsService(join(home, "models", "skills.json"));
+  assert.equal(service.injectsByDefault('["qwen4","qwen4"]'), true, "no file: every model starts with skills on");
+
+  const file = service.file;
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ version: 1, disabled: [], known: {}, skillsOffModels: ["qwen4"] }));
+  assert.equal(service.injectsByDefault('["qwen4","qwen4"]'), false);
+  assert.equal(service.injectsByDefault('["deepseek-official","deepseek-flash"]'), true);
+  assert.equal(service.injectsByDefault(undefined), true, "a session that names no model starts as before");
+  // The file is edited while the plugin runs: every new session reads it again.
+  writeFileSync(file, JSON.stringify({ version: 1, disabled: [], known: {}, skillsOffModels: [] }));
+  assert.equal(service.injectsByDefault('["qwen4","qwen4"]'), true);
+
+  writeFileSync(file, JSON.stringify({ version: 1, disabled: [], known: {}, skillsOffModels: ["qwen4"] }));
+  await service.save({ disabled: ["lark-doc"] });
+  assert.deepEqual([read(file).disabled, read(file).skillsOffModels], [["lark-doc"], ["qwen4"]], "a save keeps the models");
+  service.note([docs]);
+  assert.deepEqual(read(file).skillsOffModels, ["qwen4"], "recording what a session listed keeps them");
+  // A refresh drops a skill whose file is gone, and keeps the models.
+  service.note([{ ...docs, name: "gone-skill", path: join(home, "gone", "SKILL.md") }]);
+  await service.list(undefined, { refresh: true });
+  const kept = read(file);
+  assert.deepEqual([Object.keys(kept.known as object), kept.skillsOffModels], [["lark-doc"], ["qwen4"]]);
 });
 
 function exists(file: string): boolean {

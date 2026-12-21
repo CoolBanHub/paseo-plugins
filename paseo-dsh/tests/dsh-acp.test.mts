@@ -1226,6 +1226,63 @@ test("a session's skills come with what the bridge published as it opened, so th
   }
 });
 
+test("a session on a model the Skills list names opens with Skills off, unless Paseo saved the switch for it", async (t) => {
+  process.env.DSH_MOCK_AGENT_SKILLS = "1";
+  t.after(() => { delete process.env.DSH_MOCK_AGENT_SKILLS; });
+  // A local model asked only for short replies, workspace titles among them:
+  // its sessions are set to start without a skills catalog.
+  const file = join(home, "plugin-data", "dsh", "skills-off-models.json");
+  writeFileSync(file, JSON.stringify({ version: 1, disabled: [], known: {}, skillsOffModels: ["qwen4"] }));
+  const skills = new DshSkillsService(file);
+  const provider = createDshProvider(noLog, skills);
+  const connection = await provider.connect({
+    versions: [PROVIDER_PROTOCOL_VERSION],
+    capabilities: PROVIDER_CAPABILITIES,
+    clientInfo: { name: "test", version: "1" },
+  });
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => { events.push(event); });
+  const open = (sessionId: string, config: Record<string, unknown>) => connection.send({
+    type: "session.open",
+    requestId: `open-${sessionId}`,
+    sessionId,
+    history: "skip",
+    config: { cwd: "/tmp", env: {}, mcpServers: {}, settings: {}, providerOptions: {}, persist: false, mode: "standard", ...config },
+  });
+  // The setting opens with what the bridge published as the process started:
+  // whether that process began the session by injecting skills.
+  const shown = async (sessionId: string, config: Record<string, unknown>) => {
+    await open(sessionId, config);
+    await until(() => events.find((event) => event.type === "session.ready" && event.sessionId === sessionId), `${sessionId} to open`);
+    const latest = events.filter((event) => event.type === "session.config" && event.sessionId === sessionId).at(-1);
+    const setting = latest?.type === "session.config"
+      ? latest.config.settings?.find((entry) => entry.id === "paseo_dsh_skills_inject")
+      : undefined;
+    return setting?.type === "select" ? setting.value : undefined;
+  };
+  const saved = (injected: boolean) => ({ paseo_dsh_skills_inject: String(injected) });
+  const qwen4 = '["qwen4","qwen4"]';
+  const deepseek = '["deepseek-official","deepseek-flash"]';
+  try {
+    assert.equal(await shown("agent-qwen4", { model: qwen4 }), "false", "a session on a listed model starts without skills");
+    assert.equal(await shown("agent-deepseek", { model: deepseek }), "true", "another model starts as before");
+    assert.equal(await shown("agent-unnamed", {}), "true", "a session that names no model, a catalog probe for one, starts as before");
+    // What Paseo saved for the agent wins over the model.
+    assert.equal(
+      await shown("agent-saved-on", { model: qwen4, providerOptions: saved(true), settings: saved(true) }),
+      "true",
+      "a session Paseo saved with Skills on opens on",
+    );
+    assert.equal(
+      await shown("agent-saved-off", { model: deepseek, providerOptions: saved(false), settings: saved(false) }),
+      "false",
+      "one it saved off opens off, on any model",
+    );
+  } finally {
+    await connection.close();
+  }
+});
+
 test("a live prompt becomes rewindable through the provider the plugin registers", async () => {
   const provider = createDshProvider(noLog);
   const connection = await provider.connect({
@@ -1447,7 +1504,7 @@ test("workspace-selected PTC preset reaches the dsh process", async () => {
   }
 });
 
-test("session-open mode context survives async provider dispatch", async () => {
+test("session-open mode and model context survives async provider dispatch", async () => {
   let observed: unknown;
   const provider = withDshSessionLaunchContext({
     id: "dsh",
@@ -1476,12 +1533,14 @@ test("session-open mode context survives async provider dispatch", async () => {
       settings: {},
       persist: true,
       mode: "full-access",
+      model: '["qwen4","qwen4"]',
     },
   } as never);
 
   assert.deepEqual(observed, {
     cwd: "/workspace/project-a",
     mode: "full-access",
+    model: '["qwen4","qwen4"]',
     settings: {},
     paseoSessionId: "session",
   });
@@ -1521,6 +1580,7 @@ test("session-open context reads providerOptions ahead of the deprecated setting
   assert.deepEqual(observed, {
     cwd: "/workspace/project-b",
     mode: undefined,
+    model: undefined,
     settings: { paseo_dsh_permission_preset: "read-only", legacy_only: "kept" },
     paseoSessionId: "session",
   });

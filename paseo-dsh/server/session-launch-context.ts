@@ -4,6 +4,8 @@ import type { ProviderConnection, ProviderConnectRequest, ProviderInput, Provide
 export interface DshSessionLaunchContext {
   cwd: string;
   mode?: string;
+  /** The model the session starts with, as Paseo names it. */
+  model?: string;
   settings?: Readonly<Record<string, unknown>>;
   /** The Paseo session being opened, for what the provider keeps per session. */
   paseoSessionId?: string;
@@ -37,6 +39,7 @@ export function withDshSessionLaunchContext(provider: ProviderRegistration): Pro
             {
               cwd: input.config.cwd,
               mode: input.config.mode,
+              model: input.config.model,
               settings: { ...settings, ...providerOptions },
               paseoSessionId: input.sessionId,
             },

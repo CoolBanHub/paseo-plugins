@@ -247,6 +247,11 @@ const startedChildren = new Map();
 const startedRuns = new Set();
 const pendingWrites = new Map();
 const skillShadows = new Map();
+// The shadows there only because their session injects no skills, not
+// because the list switches the skill off.
+const skillWithheld = new Map();
+// The switched-off list each agent's session was last given.
+const skillLists = new Map();
 const skillDenials = new Map();
 const skillsInject = new Map();
 const controlFile = process.env.DSH_PERMISSION_CONTROL_FILE;
@@ -1174,13 +1179,26 @@ function disposeQuietly(dispose) {
   }
 }
 
+// The switched-off list an agent's session runs with: the one a request
+// applied, which the file may not carry yet, or else the file's.
+function listOf(agent) {
+  return skillLists.get(agent.session.id) ?? disabledSkills();
+}
+
+// What an agent's session keeps from the model: the switched-off list, and
+// every skill at all while the session injects none.
+function applySkills(ctx, agent, disabled) {
+  return applyDisabledSkills(ctx, agent, disabled, skillsInject.get(agent.session.id) === false);
+}
+
 // One application at a time per agent. Two that overlapped, the one an agent
 // gets at creation and a request's with a newer list, would settle in the
 // order their skill listings came back: an older list could land after the
 // newer one and leave a shadow on a skill that was just switched back on.
-function applyDisabledSkills(ctx, agent, disabled) {
+function applyDisabledSkills(ctx, agent, disabled, withholdAll = false) {
   const sessionId = agent.session.id;
-  const run = (skillApplies.get(sessionId) || Promise.resolve()).catch(() => {}).then(() => shadowSkills(ctx, agent, disabled));
+  skillLists.set(sessionId, disabled);
+  const run = (skillApplies.get(sessionId) || Promise.resolve()).catch(() => {}).then(() => shadowSkills(ctx, agent, disabled, withholdAll));
   skillApplies.set(sessionId, run);
   const forget = () => {
     if (skillApplies.get(sessionId) === run) skillApplies.delete(sessionId);
@@ -1192,21 +1210,51 @@ function applyDisabledSkills(ctx, agent, disabled) {
 // A skill switched off keeps its place in dsh's registry and only stops
 // being invokable: the agent's own scope layer gets a same-name entry that
 // is neither model- nor user-invocable, and dsh's registry lets the nearest
-// layer's entry win outright. True when a shadow was added or removed.
-async function shadowSkills(ctx, agent, disabled) {
+// layer's entry win outright. A session that injects no skills gets the same
+// for every skill it resolves: since dsh 0.3.0-rc.4 the catalog listener
+// shares the Skill tool's registration scope and reaches an agent whose scope
+// restricts the tool, so only a registry layer with nothing invocable keeps
+// the catalog away. A shadow is filed under one reason and registered again
+// when the other takes over. True when a shadow was added, removed or
+// registered again.
+async function shadowSkills(ctx, agent, disabled, withholdAll = false) {
   const skills = skillRegistry(agent);
   if (!skills || typeof skills.register !== "function" || typeof skills.list !== "function") return false;
   const sessionId = agent.session.id;
   const mine = skillShadows.get(sessionId) || new Map();
   skillShadows.set(sessionId, mine);
+  const withheld = skillWithheld.get(sessionId) || new Set();
+  skillWithheld.set(sessionId, withheld);
+  const shadow = (entry, off) => {
+    mine.set(entry.name, agent.ctx.get("skills").register({
+      name: entry.name,
+      description: typeof entry.description === "string" ? entry.description : "",
+      ...(typeof entry.source === "string" ? { source: entry.source } : {}),
+      ...(typeof entry.path === "string" ? { path: entry.path } : {}),
+      content: off ? "This skill is switched off in Paseo." : "This session injects no skills in Paseo.",
+      invocation: { modelInvocable: false, userInvocable: false },
+    }));
+    if (off) withheld.delete(entry.name);
+    else withheld.add(entry.name);
+  };
   let changed = false;
   for (const [name, dispose] of mine) {
-    if (disabled.has(name)) continue;
-    mine.delete(name);
-    disposeQuietly(dispose);
-    changed = true;
+    const off = disabled.has(name);
+    if (!withholdAll && !off) {
+      mine.delete(name);
+      withheld.delete(name);
+      disposeQuietly(dispose);
+      changed = true;
+    } else if (off === withheld.has(name)) {
+      // Filed under the other reason, which no longer holds: registered again below.
+      mine.delete(name);
+      disposeQuietly(dispose);
+      changed = true;
+    }
   }
-  if (Array.from(disabled).every((name) => mine.has(name))) return changed;
+  // A session that injects no skills lists again every time: a skill it
+  // resolves only since has to be shadowed before dsh draws a catalog from it.
+  if (!withholdAll && Array.from(disabled).every((name) => mine.has(name))) return changed;
   let listed;
   try {
     const cwd = await ctx.get("workingDirectory").ensure(agent);
@@ -1216,15 +1264,10 @@ async function shadowSkills(ctx, agent, disabled) {
     return changed;
   }
   for (const entry of Array.isArray(listed) ? listed : []) {
-    if (!entry || typeof entry.name !== "string" || !disabled.has(entry.name) || mine.has(entry.name)) continue;
-    mine.set(entry.name, agent.ctx.get("skills").register({
-      name: entry.name,
-      description: typeof entry.description === "string" ? entry.description : "",
-      ...(typeof entry.source === "string" ? { source: entry.source } : {}),
-      ...(typeof entry.path === "string" ? { path: entry.path } : {}),
-      content: "This skill is switched off in Paseo.",
-      invocation: { modelInvocable: false, userInvocable: false },
-    }));
+    if (!entry || typeof entry.name !== "string") continue;
+    const off = disabled.has(entry.name);
+    if ((!withholdAll && !off) || mine.has(entry.name)) continue;
+    shadow(entry, off);
     changed = true;
   }
   return changed;
@@ -1238,8 +1281,10 @@ function announceSkillsChange(sessionId, disabled) {
 
 // The session's Skill tool, off or on. dsh has no switch for one session's
 // tool; ctx.tools.restrict is the service its own preset composition uses,
-// filed in the agent's scope layer. Without the tool dsh publishes no skills
-// catalog and loads none, before the model's next step.
+// filed in the agent's scope layer. The tool gone is not the catalog gone
+// (see shadowSkills): a session switched off here is shadowed right after,
+// and dsh publishes an empty catalog in place of the old one, or none at all
+// for a session that started this way.
 function setSkillInjection(ctx, agent, injected) {
   const sessionId = agent.session.id;
   const previous = skillDenials.get(sessionId);
@@ -1264,6 +1309,10 @@ function setSkillInjection(ctx, agent, injected) {
 // it resolves.
 async function skillsSnapshotOf(ctx, agent) {
   const sessionId = agent.session.id;
+  // A skill withheld only because the session injects none reads as dsh
+  // itself offers it: the list shows each skill's own switch, and whether the
+  // session injects at all is the injected field below.
+  const withheld = skillWithheld.get(sessionId);
   let toolVisible = skillDenials.has(sessionId);
   let entries = [];
   let failure;
@@ -1285,8 +1334,8 @@ async function skillsSnapshotOf(ctx, agent) {
       description: typeof entry.description === "string" ? entry.description : "",
       source: typeof entry.source === "string" ? entry.source : "",
       ...(typeof entry.path === "string" ? { path: entry.path } : {}),
-      modelInvocable: Boolean(entry.invocation && entry.invocation.modelInvocable),
-      userInvocable: Boolean(entry.invocation && entry.invocation.userInvocable),
+      modelInvocable: Boolean(entry.invocation && entry.invocation.modelInvocable) || Boolean(withheld && withheld.has(entry.name)),
+      userInvocable: Boolean(entry.invocation && entry.invocation.userInvocable) || Boolean(withheld && withheld.has(entry.name)),
     })),
     ...(failure ? { failure } : {}),
   };
@@ -1307,14 +1356,16 @@ async function publishSkills(ctx, agent) {
 async function skillsState(ctx, request) {
   const agent = await liveAgent(request.sessionId);
   if (!agent) throw new Error("会话尚未就绪，暂时读不到 skills");
-  if (Array.isArray(request.disabled)) {
-    const disabled = new Set(request.disabled.filter((name) => typeof name === "string"));
-    // The connector writes the list before it asks, so a change reaches the
-    // asking session's agent here first and the poll finds nothing left to
-    // announce for it.
-    if (await applyDisabledSkills(ctx, agent, disabled)) announceSkillsChange(agent.session.id, disabled);
-  }
+  const listed = Array.isArray(request.disabled);
+  // A switch alone leaves the session's list as it runs with it.
+  const disabled = listed ? new Set(request.disabled.filter((name) => typeof name === "string")) : listOf(agent);
   if (typeof request.inject === "boolean") setSkillInjection(ctx, agent, request.inject);
+  // The shadows follow the switch, and the connector's list: it writes the
+  // list before it asks, so a change reaches the asking session's agent here
+  // first and the poll finds nothing left to announce for it.
+  if (listed || typeof request.inject === "boolean") {
+    if (await applySkills(ctx, agent, disabled) && listed) announceSkillsChange(agent.session.id, disabled);
+  }
   return skillsSnapshotOf(ctx, agent);
 }
 
@@ -1411,6 +1462,25 @@ export function apply(ctx) {
   streamMirror(ctx);
   fileCheckpoints(ctx);
   questionBridge(ctx);
+  // A session that injects no skills keeps its whole catalog away, step by
+  // step: a skill its agent resolves only since, after a change of directory
+  // or an install, is shadowed before the step's catalog is drawn. dsh draws
+  // that after next() returns, so shadowing first is in time whatever order
+  // dsh files this listener in.
+  try {
+    ctx.on("agent/pre-step", async ({ agent }, next) => {
+      if (agent && skillsInject.get(agent.session?.id) === false) {
+        try {
+          await applySkills(ctx, agent, listOf(agent));
+        } catch (error) {
+          ctx.logger.warn("paseo-dsh: skills could not be applied", { sessionId: agent.session.id, error });
+        }
+      }
+      return next();
+    });
+  } catch (error) {
+    ctx.logger.warn("paseo-dsh: skills step hook unavailable", { error });
+  }
   ctx.on("agent/created", async ({ agent }) => {
     const recorded = ctx.sessionProjections.stateOf(agent.session, "agentPreset");
     const preset = typeof recorded === "string" ? recorded : fallback;
@@ -1434,7 +1504,7 @@ export function apply(ctx) {
       // A session's process starts as Paseo saved the session, so the first
       // model step already runs that way.
       if (!subagent && !skillsInject.has(agent.session.id)) skillsInject.set(agent.session.id, injectsAtStart());
-      await applyDisabledSkills(ctx, agent, disabledSkills());
+      await applySkills(ctx, agent, disabledSkills());
     } catch (error) {
       ctx.logger.warn("paseo-dsh: skills could not be applied", { sessionId: agent.session.id, error });
     }
@@ -1459,7 +1529,7 @@ export function apply(ctx) {
     if (disabled !== appliedSkills) {
       appliedSkills = disabled;
       for (const entry of permissionAgents) {
-        applyDisabledSkills(ctx, entry[1], disabled).then((changed) => {
+        applySkills(ctx, entry[1], disabled).then((changed) => {
           if (changed) announceSkillsChange(entry[0], disabled);
         }).catch((error) => {
           ctx.logger.warn("paseo-dsh: skills could not be applied", { sessionId: entry[0], error });
@@ -2130,6 +2200,11 @@ export function createDshConnector(
   const probes = new ProbeRegistry(join(dataDir, "probe-sessions.json"));
   const projectPermissions = new ProjectPermissionStore(join(dataDir, "project-permissions.json"));
 
+  // Whether a new session starts by injecting skills: what Paseo saved for
+  // it, else what the Skills list file says about its model, else on.
+  const startsInjecting = (context?: DshSessionLaunchContext): boolean =>
+    onOffValue(context?.settings?.[SKILLS_SETTING_ID]) ?? (skills?.injectsByDefault(context?.model) ?? true);
+
   // Recover probes left behind by a crash or plugin reload. A minute is
   // enough for an in-flight catalog probe to finish; archived Sessions and
   // Workspace members are protected by the cleanup helper. A registered id
@@ -2241,10 +2316,11 @@ export function createDshConnector(
     // The switched-off skills, read by the bridge inside dsh whenever it changes.
     env.DSH_SKILLS_FILE = skills?.file ?? dshSkillsFile();
     // The bridge publishes each session's skills there as it creates the
-    // session's agent, and starts the session as Paseo saved it.
+    // session's agent, and starts the session as Paseo saved it or as its
+    // model is set to start.
     const skillsCatalogFile = join(dataDir, `skills-catalog-${randomUUID()}.json`);
     env.DSH_SKILLS_CATALOG_FILE = skillsCatalogFile;
-    env.DSH_SKILLS_INJECT = (onOffValue(launchContext?.settings?.[SKILLS_SETTING_ID]) ?? true) ? "true" : "false";
+    env.DSH_SKILLS_INJECT = startsInjecting(launchContext) ? "true" : "false";
     log("starting dsh acp", {
       node,
       script,
@@ -2889,12 +2965,12 @@ export function createDshConnector(
                   // The Skills setting opens with what the bridge published as
                   // it created the session's agent: whether this dsh has the
                   // tool, and whether the session injects skills, which the
-                  // process already started doing as Paseo saved it. What it
-                  // published is kept for the list shown while the process is
-                  // closed. Without a published state the saved value is shown,
-                  // and the bridge's own answer settles it.
+                  // process already started doing. What it published is kept
+                  // for the list shown while the process is closed. Without a
+                  // published state the value the process started with is
+                  // shown, and the bridge's own answer settles it.
                   const published = sessionId ? readSkillsCatalog(skillsCatalogFile)[sessionId] : undefined;
-                  const injected = published ? published.injected : (onOffValue(launchContext?.settings?.[SKILLS_SETTING_ID]) ?? true);
+                  const injected = published ? published.injected : startsInjecting(launchContext);
                   if (!request.probe) skillsInject.set(sessionId, injected);
                   const decorated = decorateConfigOptions(
                     result.configOptions,
