@@ -3,7 +3,7 @@
 // kit has no exact counterpart for (a toolbar trigger, a tri-state box, a
 // checkbox row). Buttons, tags, inputs, notices and dialogs come from the kit.
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
-import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { Pressable, Text, View, type StyleProp, type View as ViewType, type ViewStyle } from "react-native";
 import { copyText, useToast } from "@getpaseo/plugin/client/ui";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Dialog as KitDialog, Hoverable, Icon, type Palette, useKit } from "./kit";
@@ -229,10 +229,38 @@ export function Drift({ icon, count, color }: { icon: string; count: number; col
 const TIP_DELAY_MS = 350;
 
 /**
+ * What `keyboardFocusWithin` reads of the wrapper and of what holds the focus.
+ * The host draws both as DOM elements; the plugin is typed without the DOM
+ * library.
+ */
+interface DomElement {
+  contains(other: DomElement | null): boolean;
+  matches(selector: string): boolean;
+}
+declare const document: { activeElement: DomElement | null };
+
+/**
+ * Whether the keyboard, and not a mouse press, brought the focus to the
+ * control inside `node`; false when nothing there has it. A press gives a
+ * control the focus too, and that focus outstays the pointer: a tip held up by
+ * it would never come down. The host draws a control with
+ * `accessibilityRole="button"` as a real `<button>`, which the browser marks
+ * `:focus-visible` for the keyboard alone (measured on Paseo 0.22.1).
+ */
+function keyboardFocusWithin(node: DomElement | null): boolean {
+  const active = document.activeElement;
+  return node !== null && active !== null && node.contains(active) && active.matches(":focus-visible");
+}
+
+/**
  * The name of an icon-only control, shown under it after a moment of hover
- * and while it holds the keyboard focus: what a screen reader reads is what
+ * and while the keyboard focus is on it: what a screen reader reads is what
  * the eye gets too. A phone has no hover and no focus ring, so there it shows
  * nothing.
+ *
+ * The focus a mouse press gives does not count (see `keyboardFocusWithin`):
+ * the tip goes when the pointer does, whether or not the control still holds
+ * the focus.
  */
 export function Tip({ label, children }: { label: string; children: ReactNode }) {
   const c = useKit();
@@ -240,12 +268,23 @@ export function Tip({ label, children }: { label: string; children: ReactNode })
   const [shown, setShown] = useState(false);
   const [focused, setFocused] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wrap = useRef<ViewType | null>(null);
+  // The document is asked, not the event trusted: by the time a focus event is handed on, the focus is already where it went.
+  const readFocus = () => setFocused(keyboardFocusWithin(wrap.current as unknown as DomElement | null));
   useEffect(() => () => {
     if (timer.current) clearTimeout(timer.current);
   }, []);
+  // A blur can go missing: a control that disables itself when pressed — each action button of the branch pane does —
+  // loses the focus while React writes `disabled`, in the middle of its own commit, and React does not hand that
+  // `focusout` on (measured on Paseo 0.22.1). So the document is asked again after every commit; the one that takes
+  // the focus has re-rendered this wrapper, since the control's `disabled` came through it.
+  useEffect(() => {
+    if (focused) readFocus();
+  });
   if (m.phone) return <>{children}</>;
   return (
     <View
+      ref={wrap}
       style={{ position: "relative" }}
       onPointerEnter={() => {
         timer.current = setTimeout(() => setShown(true), TIP_DELAY_MS);
@@ -255,8 +294,8 @@ export function Tip({ label, children }: { label: string; children: ReactNode })
         setShown(false);
       }}
       // The focus events bubble from the control inside.
-      onFocus={() => setFocused(true)}
-      onBlur={() => setFocused(false)}
+      onFocus={readFocus}
+      onBlur={readFocus}
     >
       {children}
       {shown || focused ? (
