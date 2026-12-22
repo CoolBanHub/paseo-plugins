@@ -272,6 +272,13 @@ local ZCode sessions are listed in Paseo's session picker.
   timeline, while replaying notifications on every reopen would duplicate
   them; `session/usage` totals still seed the context meter when a session
   opens.
+- Model reasoning streams into the timeline while a request is still
+  generating: a snapshot of the thought so far is forwarded at most every
+  500 ms (starting with its first non-blank chunk) and keeps one growing
+  reasoning row. A long thinking phase is therefore visible as it happens
+  instead of leaving only the running indicator until the model calls a tool
+  or finishes its request; the final snapshot lands with the tool call,
+  assistant message or turn end.
 - ZCode's generic `AskUserQuestion` flow uses Paseo's native question form.
   The plugin answers `interaction/requestUserInput` as a `question`
   permission and maps Paseo's form answers back to ZCode's

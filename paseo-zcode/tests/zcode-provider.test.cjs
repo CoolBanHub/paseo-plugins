@@ -3054,6 +3054,45 @@ test("delta-only streams close the decode window at turn completion and tool cal
   assert.match(f.notifications().at(-1).item.message, /速度 10 tok\/s/);
 });
 
+test("reasoning streams to the timeline while the model is still thinking", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  await f.prompt();
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  const reasoning = () => f.events.filter((event) => event.type === "timeline.item" && event.item.type === "reasoning");
+
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn-thought", timestamp: 1_000 });
+  f.sessionEvent({
+    type: "model.streaming", sessionId, turnId: "turn-thought", timestamp: 1_100,
+    payload: { kind: "start", assistantMessageId: "assistant-thought" },
+  });
+  f.sessionEvent({
+    type: "model.streaming", sessionId, turnId: "turn-thought", timestamp: 1_200,
+    payload: { kind: "reasoning_delta", assistantMessageId: "assistant-thought", delta: "先查" },
+  });
+  assert.deepEqual(reasoning().map((event) => event.item.text), ["先查"], "the first thought lands without waiting for the request");
+  const id = reasoning()[0].item.id;
+
+  f.sessionEvent({
+    type: "model.streaming", sessionId, turnId: "turn-thought", timestamp: 1_300,
+    payload: { kind: "reasoning_delta", assistantMessageId: "assistant-thought", delta: "一下" },
+  });
+  assert.equal(reasoning().length, 1, "deltas within the interval stay together");
+
+  f.sessionEvent({
+    type: "model.streaming", sessionId, turnId: "turn-thought", timestamp: 1_700,
+    payload: { kind: "reasoning_delta", assistantMessageId: "assistant-thought", delta: "规则" },
+  });
+  assert.deepEqual(reasoning().map((event) => event.item.text), ["先查", "先查一下规则"], "a later snapshot carries the whole thought so far");
+  assert.ok(reasoning().every((event) => event.item.id === id), "snapshots stay on one timeline row");
+
+  f.sessionEvent({
+    type: "model.streaming", sessionId, turnId: "turn-thought", timestamp: 1_800,
+    payload: { kind: "tool_call", toolCallId: "tool-1", toolName: "Read", input: {} },
+  });
+  assert.equal(reasoning().length, 2, "the committed thought is not sent a second time");
+});
+
 test("compaction state updates render loading and completed rows", async (t) => {
   const f = await fixture(t);
   await f.open({ model: BINGLM });

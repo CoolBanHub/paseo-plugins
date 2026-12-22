@@ -400,6 +400,12 @@ interface TurnState {
   reasoning: string;
   assistantMessageId?: string;
   emittedAssistant: Set<string>;
+  /** Stable timeline id of the reasoning segment currently streaming. */
+  reasoningId?: string;
+  /** Length of `reasoning` already sent to Paseo for this segment. */
+  reasoningSentLength?: number;
+  /** Event time of the last reasoning snapshot sent while this segment streams. */
+  reasoningSentAt?: number;
   /** First generated content (text, reasoning or tool input) of the open decode window. */
   firstContentAt?: number;
   /** Most recent generated content of the open decode window. */
@@ -494,6 +500,9 @@ const RESUME_START_TIMEOUT_MS = 20_000;
 
 /** How long an account's allowance as last read still stands in for a fresh read. */
 const ALLOWANCE_TTL_MS = 2 * 60_000;
+
+/** How often a running model request forwards the reasoning it has produced so far. */
+const REASONING_STREAM_INTERVAL_MS = 500;
 
 /** How the provider may be adapted, mainly for tests. */
 export interface ZcodeProviderOptions {
@@ -2157,19 +2166,33 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
         });
       };
 
-      const flushReasoning = (state: SessionState, turn: TurnState) => {
-        if (!turn.reasoning.trim()) return;
-        const text = turn.reasoning;
-        turn.reasoning = "";
+      /**
+       * Send the thought produced so far. Paseo keeps one row per item id and
+       * appends only what is new, so repeated snapshots grow that row instead
+       * of duplicating it.
+       */
+      const emitReasoningSoFar = (state: SessionState, turn: TurnState): boolean => {
+        if (!turn.reasoning.trim() || turn.reasoning.length === (turn.reasoningSentLength ?? 0)) return false;
+        turn.reasoningId ??= `${turn.assistantMessageId ?? turn.turnId}:reasoning:${turn.emittedAssistant.size}`;
         emit({
           type: "timeline.item",
           sessionId: state.paseoSessionId,
           item: {
             type: "reasoning",
-            id: `${turn.assistantMessageId ?? turn.turnId}:reasoning:${turn.emittedAssistant.size}`,
-            text,
+            id: turn.reasoningId,
+            text: turn.reasoning,
           },
         });
+        turn.reasoningSentLength = turn.reasoning.length;
+        return true;
+      };
+
+      const flushReasoning = (state: SessionState, turn: TurnState) => {
+        emitReasoningSoFar(state, turn);
+        turn.reasoning = "";
+        turn.reasoningId = undefined;
+        turn.reasoningSentLength = 0;
+        turn.reasoningSentAt = undefined;
       };
 
       client.onServerRequest((request) => {
@@ -2758,6 +2781,10 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             }
             if (kind === "reasoning_delta" && typeof payload.delta === "string") {
               turn.reasoning += payload.delta;
+              const now = typeof event.timestamp === "number" ? event.timestamp : Date.now();
+              if (turn.reasoningSentAt === undefined || now - turn.reasoningSentAt >= REASONING_STREAM_INTERVAL_MS) {
+                if (emitReasoningSoFar(state, turn)) turn.reasoningSentAt = now;
+              }
             } else if (kind === "text_delta" && typeof payload.delta === "string") {
               turn.text += payload.delta;
             } else if (kind === "tool_call") {
