@@ -2540,6 +2540,96 @@ test("declining a generic question resolves as declined", async (t) => {
   assert.deepEqual(f.serverReplies, [{ id: "server-question-2", result: { action: "decline" } }]);
 });
 
+test("an AskUserQuestion row keeps what was asked and, once answered, the answer", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  const question = "哪台设备当出口节点？";
+  const questions = [{
+    header: "出口设备",
+    question,
+    multiSelect: false,
+    options: [
+      { label: "阿里云服务器当出口 (Recommended)", description: "最稳定" },
+      { label: "Mac 当出口", description: "不花钱" },
+      { label: "先不配" },
+    ],
+  }];
+  const row = () => f.events.filter((event) => event.type === "timeline.item" && event.item.id === "call-ask").at(-1)?.item;
+  const asked = `${question}\n- 阿里云服务器当出口 (Recommended)：最稳定\n- Mac 当出口：不花钱\n- 先不配`;
+
+  // The call is published as soon as the model names it: the question is readable while the form is open.
+  f.sessionEvent({
+    type: "model.streaming", sessionId, turnId: "turn-ask",
+    payload: { kind: "tool_call", toolCallId: "call-ask", toolName: "AskUserQuestion", input: { questions } },
+  });
+  assert.deepEqual(row(), {
+    type: "tool_call", id: "call-ask", callId: "call-ask", name: "AskUserQuestion", status: "running", error: null,
+    detail: { type: "plain_text", label: "出口设备", text: asked },
+  });
+
+  f.serverRequest("server-ask-1", {
+    sessionId, requestId: "ask-1", toolCallId: "call-ask", toolName: "AskUserQuestion", questions,
+  }, "interaction/requestUserInput");
+  await f.connection.send({
+    type: "session.permission",
+    sessionId: "paseo-session",
+    permissionId: "server-ask-1",
+    response: { behavior: "allow", updatedInput: { answers: { 出口设备: "Mac 当出口" } } },
+  });
+  assert.deepEqual(f.serverReplies, [{
+    id: "server-ask-1",
+    result: { action: "accept", content: { answers: { [question]: "Mac 当出口" } } },
+  }]);
+
+  // ZCode reports the call settled with a line for the model, which names neither the tool nor its input.
+  f.sessionEvent({
+    type: "tool.updated", sessionId, turnId: "turn-ask",
+    payload: { kind: "result", toolCallId: "call-ask", result: { success: true, content: "User has answered your questions" } },
+  });
+  assert.deepEqual(row(), {
+    type: "tool_call", id: "call-ask", callId: "call-ask", name: "AskUserQuestion", status: "completed", error: null,
+    detail: { type: "plain_text", label: "出口设备", text: `${asked}\n回答：Mac 当出口` },
+  });
+});
+
+test("a replayed AskUserQuestion row reads the answer from the line ZCode gave the model", () => {
+  const question = "你想让哪台设备当出口节点？";
+  const [row] = zcodeHistoryTimelineItems([{
+    info: { role: "assistant", messageId: "msg_a1", semantics: { transcriptVisibility: "visible" } },
+    // What the session store keeps: the call's input without the answers, and that line as its output.
+    parts: [{
+      type: "tool", tool: "AskUserQuestion", callId: "call-ask",
+      state: {
+        status: "completed",
+        input: { questions: [{ header: "出口设备", multiSelect: false, question, options: [{ label: "阿里云服务器当出口 (Recommended)" }, { label: "两台都配" }] }] },
+        output: `User has answered your questions: "${question}"="两台都配". You can now continue with the user's answers in mind.`,
+      },
+    }],
+  }], "sess_x");
+  assert.deepEqual(row.detail, {
+    type: "plain_text", label: "出口设备",
+    text: `${question}\n- 阿里云服务器当出口 (Recommended)\n- 两台都配\n回答：两台都配`,
+  });
+});
+
+test("replayed answers are told apart by the questions they were asked", () => {
+  const first = '要先做 "最小可用" 的那部分吗？';
+  const [row] = zcodeHistoryTimelineItems([{
+    info: { role: "assistant", messageId: "msg_a1", semantics: { transcriptVisibility: "visible" } },
+    parts: [{
+      type: "tool", tool: "AskUserQuestion", callId: "call-ask",
+      state: {
+        status: "completed",
+        input: { questions: [{ header: "范围", question: first }, { header: "时机", question: "什么时候开始？" }, { header: "验收", question: "谁来验收？" }] },
+        output: `The user answered some questions and skipped 1. Provided answers: "${first}"="最小可用, 现在就做", "什么时候开始？"="明天". Continue with the provided answers and use your best judgment for the unanswered questions; do not invent user preferences.`,
+      },
+    }],
+  }], "sess_x");
+  // Quotes in a question and a multi-select answer do not confuse the pairs; the skipped question gets no answer.
+  assert.equal(row.detail.text, `${first}\n回答：最小可用, 现在就做\n\n什么时候开始？\n回答：明天\n\n谁来验收？`);
+});
+
 test("the command catalog exposes ZCode commands Paseo can execute", async (t) => {
   const f = await fixture(t, {
     slashCommands: [

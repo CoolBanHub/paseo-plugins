@@ -284,6 +284,12 @@ local ZCode sessions are listed in Paseo's session picker.
   permission and maps Paseo's form answers back to ZCode's
   `{action:"accept", content:{answers}}` shape. Plan approval keeps its
   dedicated plan card.
+- The call's timeline row outlives the question form: it shows the questions
+  and their options as soon as the model names the call, labelled by the first
+  question's header, and the answers once the call settles. Live, these are the
+  answers the plugin forwarded; a replay reads them from the line ZCode says it
+  gave the model (`"question"="answer"`), which is all the session store keeps
+  of them.
 - A question stays open until the user answers it in Paseo, however long
   that takes. ZCode's own auto-resolution (on by default there) closes a
   question nobody answered five minutes after it was asked and tells the

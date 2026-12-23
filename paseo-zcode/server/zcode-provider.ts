@@ -346,6 +346,8 @@ interface PendingPermission {
   answer?: string;
   /** Original question batch for mapping Paseo's form answers back. */
   questions?: Array<Record<string, unknown>>;
+  /** The call that asked; its timeline row is where the answers stay once the form closes. */
+  toolCallId?: string;
 }
 
 /** One entry of the ZCode `session/subagents` listing. */
@@ -639,6 +641,8 @@ interface SessionState {
   backgroundReconcileQueued?: boolean;
   /** Tool calls that have settled and may have returned an image, waiting for ZCode to file their parts; and the reads that look for them. */
   toolImageCalls?: Map<string, PendingToolImages>;
+  /** What the user answered to a waiting question, by the id of the call that asked, until ZCode reports that call. */
+  questionAnswers?: Map<string, Record<string, string>>;
   toolImageTimer?: ReturnType<typeof setTimeout>;
   toolImageReads?: number;
   toolImageReading?: boolean;
@@ -964,9 +968,90 @@ function buildToolDetail(name: string, input: Record<string, unknown> | undefine
         description: typeof i.description === "string" ? i.description : undefined,
         log: "",
       };
+    case ASK_USER_QUESTION:
+      return askUserQuestionDetail(input);
     default:
       return { type: "plain_text", label: name };
   }
+}
+
+/** The tool ZCode pauses on to ask the user; its call waits for `interaction/requestUserInput`. */
+const ASK_USER_QUESTION = "AskUserQuestion";
+
+/** The questions of an AskUserQuestion call, from whichever frame carried its input. */
+function askUserQuestions(input: Record<string, unknown> | undefined): Array<Record<string, unknown>> {
+  return Array.isArray(input?.questions)
+    ? input.questions.filter((question): question is Record<string, unknown> => !!question && typeof question === "object")
+    : [];
+}
+
+/**
+ * The row of an AskUserQuestion call. The question form Paseo shows while the
+ * call waits is gone once it is answered, so the row keeps what was asked, and
+ * what was answered once the call is settled. Its label is the first
+ * question's header, the form's title, rather than the tool's name again.
+ */
+function askUserQuestionDetail(
+  input: Record<string, unknown> | undefined,
+  /** The answers by question; a call still waiting has none. */
+  answers?: ReadonlyMap<string, string>,
+): ProviderToolCallDetail {
+  const questions = askUserQuestions(input);
+  const header = questions[0]?.header;
+  const label = typeof header === "string" && header.trim() ? header.trim() : ASK_USER_QUESTION;
+  const text = questions.map((question) => {
+    const lines = [String(question.question ?? "").trim()];
+    for (const option of Array.isArray(question.options) ? question.options : []) {
+      if (!option || typeof option !== "object") continue;
+      const optionLabel = String(option.label ?? "").trim();
+      const description = typeof option.description === "string" ? option.description.trim() : "";
+      if (optionLabel) lines.push(`- ${optionLabel}${description ? `：${description}` : ""}`);
+    }
+    const answer = answers?.get(String(question.question ?? ""));
+    if (answer) lines.push(`回答：${answer}`);
+    return lines.filter(Boolean).join("\n");
+  }).join("\n\n");
+  return text ? { type: "plain_text", label, text } : { type: "plain_text", label };
+}
+
+/**
+ * The answers of a settled AskUserQuestion call, read from the line ZCode says
+ * it gave the model. That line is all the session store keeps of them, so it
+ * is what a replay has: each answer as `"question"="answer"`.
+ */
+function askUserQuestionAnswers(output: string, questions: Array<Record<string, unknown>>): Map<string, string> {
+  const answers = new Map<string, string>();
+  for (const question of questions) {
+    const text = String(question.question ?? "");
+    const opening = `"${text}"="`;
+    const at = output.indexOf(opening);
+    if (at < 0) continue;
+    const from = at + opening.length;
+    // The answer's closing quote comes before the next answer, a note on it, or the end of the sentence.
+    const closing = /"(?:, "|" selected preview:|" user notes:|\.(?:\s|$)|$)/.exec(output.slice(from));
+    const answer = output.slice(from, closing ? from + closing.index : undefined);
+    if (answer) answers.set(text, answer);
+  }
+  return answers;
+}
+
+/**
+ * The row of a settled call: the running row with what the call returned. A
+ * question's call reports its answers as a line of text for the model, so its
+ * row takes them from the answers the plugin forwarded instead, when it
+ * forwarded them, and from that line otherwise.
+ */
+function settledToolDetail(
+  name: string,
+  input: Record<string, unknown> | undefined,
+  output: string,
+  sentAnswers?: Record<string, string>,
+): ProviderToolCallDetail {
+  if (name !== ASK_USER_QUESTION) return withOutput(buildTimelineToolDetail(name, input), output);
+  return askUserQuestionDetail(
+    input,
+    sentAnswers ? new Map(Object.entries(sentAnswers)) : askUserQuestionAnswers(output, askUserQuestions(input)),
+  );
 }
 
 function withOutput(detail: ProviderToolCallDetail, output: unknown): ProviderToolCallDetail {
@@ -1672,7 +1757,7 @@ export function zcodeHistoryTimelineItems(
         const output = historyOutput(snapshot.output);
         let detail = output === undefined
           ? buildTimelineToolDetail(name, input)
-          : withOutput(buildTimelineToolDetail(name, input), output);
+          : settledToolDetail(name, input, output);
         const childSessionId = childSessionIds?.get(callId);
         if (childSessionId && detail.type === "sub_agent") {
           detail = { ...detail, childSessionId };
@@ -2333,6 +2418,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
               logicalId,
               kind: "question",
               questions: entries,
+              toolCallId: typeof params.toolCallId === "string" ? params.toolCallId : undefined,
             });
             if (logicalId) pendingPermissionIds.set(logicalId, permissionId);
             emit({
@@ -2937,10 +3023,9 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
               tool.outcome = success ? "completed" : "failed";
               tool.log = outputText.slice(0, 8000);
               if (!success) tool.error = String(result.content ?? "tool failed");
-              const detail = withOutput(
-                buildTimelineToolDetail(tool.name, tool.input),
-                result.content,
-              );
+              const sentAnswers = state.questionAnswers?.get(toolCallId);
+              state.questionAnswers?.delete(toolCallId);
+              const detail = settledToolDetail(tool.name, tool.input, outputText, sentAnswers);
               const linkedChild = [...(state.subagents?.values() ?? [])].find((entry) => entry.toolCallId === toolCallId);
               if (linkedChild && detail.type === "sub_agent") {
                 detail.childSessionId = linkedChild.childSessionId;
@@ -5032,6 +5117,11 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
                     ? value.filter((entry) => typeof entry === "string").join(", ")
                     : typeof value === "string" ? value.trim() : "";
                   if (answer) answers[text] = answer;
+                }
+                // The question form closes with this answer; the call's row is where it stays.
+                const state = stateByPaseoId(input.sessionId);
+                if (state && pending.toolCallId && Object.keys(answers).length) {
+                  (state.questionAnswers ??= new Map()).set(pending.toolCallId, answers);
                 }
                 client.replyServerRequest(pending.request.id, {
                   action: "accept",
