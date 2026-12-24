@@ -159,6 +159,32 @@ test("lines that are not read give nothing", () => {
   );
 });
 
+test("a turn that begins or ends in a notification too long to be parsed is still known to", () => {
+  const parser = openedParser();
+  parser.push(note("turn/started", { threadId: thread, turn: { id: "turn-1" } }), 1000);
+  parser.push(itemStarted("i1", "agentMessage", 1100), 1102);
+  assert.deepEqual(parser.push(tokenUsage(used(1000, 0, 20), used(1000, 0, 20)), 1500), [
+    { input: 1000, cacheRead: 0, cacheWrite: undefined, output: 20, reasoning: 0, decodeMs: 400 },
+  ]);
+  // A completed turn's notification carries every item of the turn, a command's whole output included.
+  const output = { id: "c", type: "commandExecution", aggregatedOutput: "x".repeat(2_000_000) };
+  const completed = note("turn/completed", { threadId: thread, turn: { id: "turn-1", status: "completed", items: [output] } });
+  assert.ok(completed.length > 1024 * 1024);
+  assert.deepEqual(parser.push(completed, 1600), []);
+  // The total moves with no turn running: another thread's work reported here, not a request.
+  assert.deepEqual(parser.push(tokenUsage(used(1000, 0, 20), used(2000, 0, 40)), 1700), []);
+  // Another thread's turn ending the same way is none of this session's.
+  assert.deepEqual(parser.push(note("turn/started", { threadId: otherThread, turn: { id: "o", status: "inProgress", items: [output] } }), 1800), []);
+  assert.deepEqual(parser.push(tokenUsage(used(1000, 0, 20), used(3000, 0, 60)), 1850), []);
+  const started = note("turn/started", { threadId: thread, turn: { id: "turn-2", status: "inProgress", items: [output] } });
+  assert.ok(started.length > 1024 * 1024);
+  assert.deepEqual(parser.push(started, 2000), []);
+  parser.push(itemStarted("i2", "agentMessage", 2100), 2102);
+  assert.deepEqual(parser.push(tokenUsage(used(500, 0, 7), used(3500, 0, 67)), 2500), [
+    { input: 500, cacheRead: 0, cacheWrite: undefined, output: 7, reasoning: 0, decodeMs: 400 },
+  ]);
+});
+
 test("stdin is only read for the requests that name a thread", () => {
   const parser = createCodexUsageParser();
   parser.stdin('{"id":1,"method":"initialize","params":{}}');

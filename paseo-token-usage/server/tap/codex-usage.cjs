@@ -175,6 +175,25 @@ function threadIn(response) {
   return start < 0 ? undefined : ownId(response, start + 9);
 }
 
+/** A line's first this many characters, where a turn notification names its thread. */
+const HEAD_CHARS = 4096;
+
+/** What is needed of a turn notification is in the head of its line: the thread it is about, and how the turn stands. */
+const THREAD_AT_HEAD = /"(?:threadId|thread_id)"\s*:\s*"([^"]{1,128})"/;
+
+/**
+ * What is needed of a turn notification, read without parsing the whole line.
+ *
+ * @param {string} line
+ * @returns {{ method: string, id: string | undefined } | undefined}
+ */
+function readTurnNote(line) {
+  const method = LEADING_METHOD.exec(line)?.[1];
+  if (method !== "turn/started" && method !== "turn/completed") return undefined;
+  const id = THREAD_AT_HEAD.exec(line.slice(0, HEAD_CHARS))?.[1];
+  return { method, id };
+}
+
 /**
  * Reads usage records out of the app-server's stdio.
  *
@@ -277,6 +296,24 @@ function createCodexUsageParser() {
   }
 
   /**
+   * A turn's beginning or end in a notification too long to be parsed: a
+   * completed turn's carries every item of the turn, tool output included.
+   * The thread and the turn's standing are read off the head of the line
+   * instead, so that a turn is never left running.
+   *
+   * @param {string} line
+   * @returns {import("./types").UsageCounts[]}
+   */
+  function onLongTurnNote(line) {
+    const note = readTurnNote(line);
+    if (!note || !isSessionThread(note.id)) return NOTHING;
+    // A thread no start or resume named is taken to be the session's from its first turn.
+    if (threadId === undefined && note.id !== undefined) threadId = note.id;
+    turnRunning = note.method === "turn/started";
+    return NOTHING;
+  }
+
+  /**
    * @param {string} line
    * @param {number} at
    * @returns {import("./types").UsageCounts[]}
@@ -297,7 +334,7 @@ function createCodexUsageParser() {
     let message;
     if (LEADING_METHOD.test(line.slice(0, 96))) {
       // Long lines are mostly tool output; only a short notification is parsed.
-      if (line.length > 1024 * 1024) return NOTHING;
+      if (line.length > 1024 * 1024) return onLongTurnNote(line);
     } else if (line.length > 4096) {
       return NOTHING;
     }
