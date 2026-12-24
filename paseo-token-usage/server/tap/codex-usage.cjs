@@ -13,10 +13,11 @@
 //     with that response's counts (`last`) beside the thread's running total
 //     (`total`).
 //
-// One record is read per notification whose total moved while a turn was
-// running. The same usage is reported again when a thread resumes and at
-// other quiet moments; a notification that leaves the total where it was is
-// one of those, not a request.
+// One record is read per notification whose total moved while a turn of the
+// session's thread was running. The same usage is reported again as a thread
+// resumes (under the turn that ran last) and at other quiet moments; a
+// notification that leaves the total where it was is one of those, not a
+// request, and so is one that names another turn than the one running.
 //
 // Field names differ by protocol version: camelCase (`tokenUsage`,
 // `inputTokens`) or snake_case (`token_usage`, `input_tokens`). Both are read.
@@ -78,10 +79,14 @@ function readBreakdown(value) {
   return { input, cached, output, reasoning, total, cacheWrite, key: [input, cached, output, reasoning, total, cacheWrite].join("/") };
 }
 
+/** A value read as an id only when it is a non-empty string. */
+function idLike(/** @type {unknown} */ value) {
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
 /** @param {import("./types").StreamMessage} params @returns {string | undefined} */
 function threadOf(params) {
-  const id = params.threadId ?? params.thread_id;
-  return typeof id === "string" && id !== "" ? id : undefined;
+  return idLike(params.threadId) ?? idLike(params.thread_id);
 }
 
 /** Whether anything at all was counted. */
@@ -113,6 +118,14 @@ function readString(text, at) {
     }
   }
   return undefined;
+}
+
+/** The turn a notification is about: named beside the thread, or in the turn object a turn's beginning carries. */
+function turnOf(/** @type {import("./types").StreamMessage} */ params) {
+  const named = idLike(params.turnId) ?? idLike(params.turn_id);
+  if (named !== undefined) return named;
+  const turn = /** @type {import("./types").StreamMessage | undefined} */ (params.turn);
+  return turn && typeof turn === "object" ? idLike(turn.id) : undefined;
 }
 
 /** The names a thread's id goes by, across protocol versions. */
@@ -175,23 +188,25 @@ function threadIn(response) {
   return start < 0 ? undefined : ownId(response, start + 9);
 }
 
-/** A line's first this many characters, where a turn notification names its thread. */
+/** A line's first this many characters, where a turn notification names its thread and its turn. */
 const HEAD_CHARS = 4096;
 
-/** What is needed of a turn notification is in the head of its line: the thread it is about, and how the turn stands. */
 const THREAD_AT_HEAD = /"(?:threadId|thread_id)"\s*:\s*"([^"]{1,128})"/;
+const TURN_AT_HEAD = /"(?:turnId|turn_id)"\s*:\s*"([^"]{1,128})"/;
 
 /**
  * What is needed of a turn notification, read without parsing the whole line.
  *
  * @param {string} line
- * @returns {{ method: string, id: string | undefined } | undefined}
+ * @returns {{ method: string, id: string | undefined, turn: string | undefined } | undefined}
  */
 function readTurnNote(line) {
   const method = LEADING_METHOD.exec(line)?.[1];
   if (method !== "turn/started" && method !== "turn/completed") return undefined;
-  const id = THREAD_AT_HEAD.exec(line.slice(0, HEAD_CHARS))?.[1];
-  return { method, id };
+  const head = line.slice(0, HEAD_CHARS);
+  const id = THREAD_AT_HEAD.exec(head)?.[1];
+  const turn = TURN_AT_HEAD.exec(head)?.[1];
+  return { method, id, turn };
 }
 
 /**
@@ -205,6 +220,8 @@ function createCodexUsageParser() {
   /** The session's own thread. Unknown until its start or resume is answered. */
   let threadId = /** @type {string | undefined} */ (undefined);
   let turnRunning = false;
+  /** The turn that is running, when its beginning named it. */
+  let runningTurn = /** @type {string | undefined} */ (undefined);
   /** The totals reported last, whenever that was. */
   let lastTotals = /** @type {string | undefined} */ (undefined);
   /** When the model's first output item of the response in progress began. */
@@ -217,6 +234,16 @@ function createCodexUsageParser() {
     if (id === undefined) return true;
     if (threadId === undefined) return true;
     return id === threadId;
+  }
+
+  /** @param {string | undefined} id @param {string | undefined} turn */
+  function onTurnBegins(id, turn) {
+    // A thread no start or resume named is taken to be the session's from its first turn.
+    if (threadId === undefined && id !== undefined) threadId = id;
+    turnRunning = true;
+    runningTurn = turn;
+    // What the model began to write before this turn times no response of it.
+    firstItem = undefined;
   }
 
   /** @param {string} line @returns {import("./types").UsageCounts[]} */
@@ -247,9 +274,7 @@ function createCodexUsageParser() {
       const id = threadOf(params);
       if (!isSessionThread(id)) return NOTHING;
       if (method === "turn/started") {
-        // A thread no start or resume named is taken to be the session's from its first turn.
-        if (threadId === undefined && id !== undefined) threadId = id;
-        turnRunning = true;
+        onTurnBegins(id, turnOf(params));
       } else {
         turnRunning = false;
       }
@@ -279,6 +304,9 @@ function createCodexUsageParser() {
       const decodeMs = firstItem !== undefined && at > firstItem ? at - firstItem : undefined;
       firstItem = undefined;
       if (!turnRunning || !moved || !last) return NOTHING;
+      // A report under another turn's name is the thread's past told again, not the response in hand.
+      const turn = turnOf(params);
+      if (turn !== undefined && runningTurn !== undefined && turn !== runningTurn) return NOTHING;
       // Codex counts cached tokens inside its input; the row shows the two apart.
       const cached = last.cached ?? 0;
       const input = last.input === undefined ? undefined : Math.max(last.input - cached, 0);
@@ -307,9 +335,8 @@ function createCodexUsageParser() {
   function onLongTurnNote(line) {
     const note = readTurnNote(line);
     if (!note || !isSessionThread(note.id)) return NOTHING;
-    // A thread no start or resume named is taken to be the session's from its first turn.
-    if (threadId === undefined && note.id !== undefined) threadId = note.id;
-    turnRunning = note.method === "turn/started";
+    if (note.method === "turn/started") onTurnBegins(note.id, note.turn);
+    else turnRunning = false;
     return NOTHING;
   }
 

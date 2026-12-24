@@ -13,13 +13,13 @@ Token 用量：输入 1.2k · 缓存读 45k · 缓存写 900 · 输出 100 · �
 - **挂载**：`agent.open.before` 钩子给会话返回一个启动包装（wrap），Paseo 按 `[...wrap, command, ...args]` 启动 provider。包装是 `[/bin/sh, launch.sh, <Node>, <tap.cjs>, <socket>, <provider>, <agentId>]`（后四个在 `server/tap/`）：`launch.sh` 用 `exec` 把自己换成 tap，所以 Paseo 发给这个进程的信号到得了 tap，由它转给 provider。tap 用插件进程自己的可执行文件以 Node 模式运行，不依赖 PATH 上有没有 `node`。
 - **读取**：tap 把 provider 写到 stdout 的每个字节先原样写出去，再自己读一份；stdin 转发给 provider，stderr 不碰。
   - **Claude Code**：读流式 JSON 里的 `stream_event` 帧和 `assistant` 消息。每次应答的用量在它的 `message_delta` 帧到了的时候读：起头的 `message_start` 报输入和缓存，收尾的 `message_delta` 报输出，同一项两边都有时取大的；第一个内容帧到最后一个内容帧之间是生成窗口。不从 `assistant` 消息里读：Claude Code 2.1 把它写在最后几帧之前，那时输出还是起始值（1）；经协议桥转换的流（走 Chat 协议的模型，例如 GLM）要到收尾才有数，那条消息里全是 0。没有帧、只有 `assistant` 消息时（没开部分消息）才从它里面读。带 `parent_tool_use_id` 的是子智能体的请求，跳过。
-  - **Codex**：读 app-server 的 JSON-RPC。先从 stdin 里 `thread/start` / `thread/resume` / `thread/fork` 的应答认出这个会话的线程，之后只认 `thread/tokenUsage/updated` 里属于它的；回合开始时那次总数没动的上报、同一份数据的重复上报都不算一次请求。
+  - **Codex**：读 app-server 的 JSON-RPC。先从 stdin 里 `thread/start` / `thread/resume` / `thread/fork` 的应答认出这个会话的线程，之后只认 `thread/tokenUsage/updated` 里属于它的：每个模型请求结束上报一次，带这一次的用量（`last`）和线程的累计（`total`）。总数没动的重复上报不算一次请求。线程恢复（`thread/resume`）时 app-server 会把上一个回合的用量原样再报一次，带的是旧回合的 id：它落在回合进行中也不算一次请求，只有报的是正在跑的那个回合的才算。
 - **上报**：tap 每读出一次请求，就往插件的 unix socket（`$PASEO_HOME/plugin-data/token-usage/usage.sock`，路径太长时落到系统临时目录）连一下、写一行 JSON、断开。插件进程校验后把它写成一条时间线行（`type: "plugin"`、`kind: "token-usage"`、`version: 1`），行的 id 由 tap 进程和序号组成，同一条记录不会写成两行。
 - **显示**：插件注册的时间线渲染器把这行画成一条提示，文字每次画的时候由计数生成。为零的缓存写、推理不显示；速度 = 输出 token ÷ 生成窗口，窗口不到 100 ms 或算出来超过 1000 tok/s 时不显示（那是 provider 一次吐出一串帧，不是吞吐）。
 
 ## 前置条件
 
-- Paseo >= 0.18.2。启动包装是插件协议的一部分，但只有 provider 在这台 Paseo 上的快照写着 `launchWrap: true` 才会被包装：插件在打开会话前先问 Paseo（答案记 30 秒），问不到就不包装；在 Paseo 0.22.3 上验证过。
+- Paseo >= 0.18.2。启动包装是插件协议的一部分，但只有 provider 在这台 Paseo 上的快照写着 `launchWrap: true` 才会被包装：插件在打开会话前先问 Paseo（答案记 30 秒），问不到就不包装；在 Paseo 0.22.3、0.22.4 上验证过。
 - macOS 或 Linux：`launch.sh`、unix socket 和信号转发都按 POSIX 来。
 - 插件按本地目录添加（Paseo 设置 > Plugins > 添加本地插件）：守护进程要从插件目录里读 `server/tap/`。
 - Claude、Codex provider 在这台 Paseo 上可用。
@@ -73,4 +73,5 @@ npm run typecheck
 - 速度是按帧到达的时间估的。provider 把一次响应攒着一次吐出来时窗口很短，这样的请求没有速度。
 - Codex 的「输入」是不含缓存命中的部分（它的 `inputTokens` 含缓存，这里减掉了）；「推理」单独列出，已经算在「输出」里。Claude Code 不分开报推理 token，所以没有这一项。
 - 用量行是插件写进时间线的，不是 provider 历史的一部分。实测 Paseo 重新载入智能体、重启之后它们都还在；恢复会话时会重新挂一个计数进程，接着往下记。
-- 只在 Paseo 0.22.3 的守护进程上验证过挂载；更早的版本能加载插件，能不能包装以守护进程的快照为准。
+- 在 Paseo 0.22.3 和 0.22.4 的守护进程上验证过挂载；更早的版本能加载插件，能不能包装以守护进程的快照为准。
+- 两边的输出对照过真的程序：Claude Code 2.1.334 和 codex-cli 0.180.0，模型请求指向本机的假端点，没有向模型发过真的请求。别的版本改了输出格式的话，以它们的为准。

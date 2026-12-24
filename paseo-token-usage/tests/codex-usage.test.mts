@@ -20,12 +20,17 @@ const used = (input: number, cached: number, output: number, reasoning = 0) => (
   totalTokens: input + output,
 });
 
-const tokenUsage = (last: ReturnType<typeof used>, total: ReturnType<typeof used>, threadId: string | null = thread) =>
-  note("thread/tokenUsage/updated", {
-    threadId,
-    turnId: "turn-1",
-    tokenUsage: { last, total, modelContextWindow: 272_000 },
-  });
+/** A usage report: of the turn named, `turn-1` of the session's thread unless said otherwise. */
+const tokenUsage = (
+  last: ReturnType<typeof used>,
+  total: ReturnType<typeof used>,
+  threadId: string | null = thread,
+  turnId: string | null = "turn-1",
+) => {
+  const params: Params = { threadId, tokenUsage: { last, total, modelContextWindow: 272_000 } };
+  if (turnId !== null) params.turnId = turnId;
+  return note("thread/tokenUsage/updated", params);
+};
 
 const itemStarted = (id: string, type: string, startedAtMs: number, threadId: string | null = thread) =>
   note("item/started", { threadId, turnId: "turn-1", startedAtMs, item: { id, type, text: "", summary: [] } });
@@ -49,7 +54,7 @@ test("the session's thread is learned from the response to its start or resume, 
   assert.deepEqual(parser.push(tokenUsage(used(100, 0, 10), used(100, 0, 10), otherThread), 20), []);
   // The response to some other request names no thread.
   parser.push('{"id":40,"result":{"thread":{"id":"' + otherThread + '"}}}', 25);
-  parser.push(note("turn/started", { threadId: thread, turn: { id: "t" } }), 30);
+  parser.push(note("turn/started", { threadId: thread, turn: { id: "turn-1" } }), 30);
   assert.deepEqual(parser.push(tokenUsage(used(100, 0, 10), used(100, 0, 10)), 40), [
     { input: 100, cacheRead: 0, cacheWrite: undefined, output: 10, reasoning: 0 },
   ]);
@@ -98,7 +103,7 @@ test("another thread's usage is not the session's", () => {
 test("a thread no start or resume named is taken to be the session's from its first report", () => {
   const parser = createCodexUsageParser();
   assert.deepEqual(parser.push(note("turn/started", { threadId: otherThread, turn: { id: "t" } }), 10), []);
-  assert.deepEqual(parser.push(tokenUsage(used(10, 0, 5), used(10, 0, 5), otherThread), 20), [
+  assert.deepEqual(parser.push(tokenUsage(used(10, 0, 5), used(10, 0, 5), otherThread, "t"), 20), [
     { input: 10, cacheRead: 0, cacheWrite: undefined, output: 5, reasoning: 0 },
   ]);
 });
@@ -111,7 +116,7 @@ test("a resume's response names the thread without its history being read", () =
   assert.ok(response.length > 4096);
   assert.deepEqual(parser.push(response, 1), []);
   parser.push(note("turn/started", { threadId: thread, turn: { id: "t" } }), 10);
-  assert.deepEqual(parser.push(tokenUsage(used(10, 0, 5), used(10, 0, 5)), 20), [
+  assert.deepEqual(parser.push(tokenUsage(used(10, 0, 5), used(10, 0, 5), thread, "t"), 20), [
     { input: 10, cacheRead: 0, cacheWrite: undefined, output: 5, reasoning: 0 },
   ]);
   assert.deepEqual(parser.push(tokenUsage(used(10, 0, 5), used(10, 0, 5), otherThread), 30), []);
@@ -176,11 +181,13 @@ test("a turn that begins or ends in a notification too long to be parsed is stil
   // Another thread's turn ending the same way is none of this session's.
   assert.deepEqual(parser.push(note("turn/started", { threadId: otherThread, turn: { id: "o", status: "inProgress", items: [output] } }), 1800), []);
   assert.deepEqual(parser.push(tokenUsage(used(1000, 0, 20), used(3000, 0, 60)), 1850), []);
-  const started = note("turn/started", { threadId: thread, turn: { id: "turn-2", status: "inProgress", items: [output] } });
+  const started = note("turn/started", { threadId: thread, turnId: "turn-2", turn: { id: "turn-2", status: "inProgress", items: [output] } });
   assert.ok(started.length > 1024 * 1024);
   assert.deepEqual(parser.push(started, 2000), []);
+  // The turn before, told again now that another runs: not a request, its turn read off the head of a line too long to parse.
+  assert.deepEqual(parser.push(tokenUsage(used(1000, 0, 20), used(2500, 0, 50), thread, "turn-1"), 2050), []);
   parser.push(itemStarted("i2", "agentMessage", 2100), 2102);
-  assert.deepEqual(parser.push(tokenUsage(used(500, 0, 7), used(3500, 0, 67)), 2500), [
+  assert.deepEqual(parser.push(tokenUsage(used(500, 0, 7), used(3500, 0, 67), thread, "turn-2"), 2500), [
     { input: 500, cacheRead: 0, cacheWrite: undefined, output: 7, reasoning: 0, decodeMs: 400 },
   ]);
 });
@@ -192,7 +199,55 @@ test("stdin is only read for the requests that name a thread", () => {
   // Neither was a thread request, so the response to neither is taken as naming one.
   parser.push('{"id":"big","result":{"thread":{"id":"' + otherThread + '"}}}', 1);
   parser.push(note("turn/started", { threadId: thread, turn: { id: "t" } }), 10);
-  assert.deepEqual(parser.push(tokenUsage(used(10, 0, 5), used(10, 0, 5)), 20), [
+  assert.deepEqual(parser.push(tokenUsage(used(10, 0, 5), used(10, 0, 5), thread, "t"), 20), [
     { input: 10, cacheRead: 0, cacheWrite: undefined, output: 5, reasoning: 0 },
+  ]);
+});
+
+test("the usage a thread reports again as it resumes is no request, wherever it arrives", () => {
+  // A session opened on an existing thread: the resume's answer names it, and what the thread last used is reported again at once.
+  const resumed = () => {
+    const parser = createCodexUsageParser();
+    parser.stdin('{"id":2,"method":"thread/resume","params":{"threadId":"' + thread + '"}}');
+    parser.push('{"id":2,"result":{"thread":{"id":"' + thread + '"}}}', 1);
+    return parser;
+  };
+  const before = tokenUsage(used(11000, 10000, 300, 200), used(11000, 10000, 300, 200), thread, "turn-before");
+  const first = tokenUsage(used(12000, 11000, 500, 300), used(23000, 21000, 800, 500), thread, "turn-1");
+  const row = { input: 1000, cacheRead: 11000, cacheWrite: undefined, output: 500, reasoning: 300, decodeMs: 400 };
+  // The order codex app-server 0.180 writes: the report comes before the first turn begins.
+  const early = resumed();
+  assert.deepEqual(early.push(before, 2), []);
+  early.push(note("turn/started", { threadId: thread, turn: { id: "turn-1" } }), 1000);
+  early.push(itemStarted("i1", "agentMessage", 1100), 1102);
+  assert.deepEqual(early.push(first, 1500), [row]);
+  // Should it come after the turn began, it still names the turn before: not the response in hand, but the total it moved is the one known.
+  const late = resumed();
+  late.push(note("turn/started", { threadId: thread, turn: { id: "turn-1" } }), 1000);
+  assert.deepEqual(late.push(before, 1001), []);
+  late.push(itemStarted("i1", "agentMessage", 1100), 1102);
+  assert.deepEqual(late.push(first, 1500), [row]);
+  // A report that names no turn, or a turn that began without its name, is read as it was.
+  const nameless = resumed();
+  nameless.push(note("turn/started", { threadId: thread }), 1000);
+  assert.deepEqual(nameless.push(tokenUsage(used(11000, 10000, 300, 200), used(11000, 10000, 300, 200), thread, "turn-before"), 1001), [
+    { input: 1000, cacheRead: 10000, cacheWrite: undefined, output: 300, reasoning: 200 },
+  ]);
+  nameless.push(note("turn/started", { threadId: thread, turn: { id: "turn-1" } }), 2000);
+  assert.deepEqual(nameless.push(tokenUsage(used(12000, 11000, 500, 300), used(23000, 21000, 800, 500), thread, null), 2500), [
+    { input: 1000, cacheRead: 11000, cacheWrite: undefined, output: 500, reasoning: 300 },
+  ]);
+});
+
+test("what the model began to write in a turn that ended without a report times nothing in the next", () => {
+  const parser = openedParser();
+  parser.push(note("turn/started", { threadId: thread, turn: { id: "turn-1" } }), 1000);
+  parser.push(itemStarted("i1", "agentMessage", 1100), 1102);
+  // The turn is stopped before its response completes, and nothing reports for it.
+  parser.push(note("turn/completed", { threadId: thread, turn: { id: "turn-1", status: "interrupted" } }), 1300);
+  parser.push(note("turn/started", { threadId: thread, turn: { id: "turn-2" } }), 5000);
+  parser.push(itemStarted("i2", "agentMessage", 5100), 5102);
+  assert.deepEqual(parser.push(tokenUsage(used(100, 0, 20), used(200, 0, 40), thread, "turn-2"), 5500), [
+    { input: 100, cacheRead: 0, cacheWrite: undefined, output: 20, reasoning: 0, decodeMs: 400 },
   ]);
 });
