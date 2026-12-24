@@ -228,7 +228,7 @@ test("假数据：点名的才建，叫不上名字的就拒绝，拒绝在清�
   // Earlier fixtures left a program and a variable; this round names none that writes them.
   writeFileSync(join(place.bin, "left-over"), "#!/bin/sh\n");
   addEnv(place, { LEFT_OVER: "1" });
-  assert.match(seed(place, ["dsh"])[0], /13 个上报过的，4 个关着/);
+  assert.match(seed(place, ["dsh"])[0], /13 个上报过的，4 个关着.*来源：/);
   assert.deepEqual(readdirSync(place.bin), []);
   // The one variable the dsh fixture asks for names the stand-in it built; the one left over is gone.
   assert.deepEqual(extraEnv(place), { DSH_DESKTOP_APP: join(place.fakeHome, "Applications", "DeepSeek Harness.app") });
@@ -266,6 +266,7 @@ test("三个插件的假数据各建各的，都在实例目录里：飞书有�
   assert.equal(archive.readUInt32LE(0), 4);
   const index = JSON.parse(archive.subarray(16, 16 + archive.readUInt32LE(12)).toString("utf8"));
   assert.deepEqual(Object.keys(index.files.dsh.files["node_modules"].files["@deepseek-ai"].files.dsh.files), ["lib", "package.json"]);
+  assert.deepEqual(JSON.parse(readFileSync(join(place.home, "plugin-data", "dsh", "cli.json"), "utf8")), { order: ["global", "desktop", "path", "npx"] });
   // Each fixture removes only what it wrote: the others' files are still there after it ran again.
   seed(place, ["dsh"]);
   assert.equal(existsSync(join(place.fakeHome, ".zcode/v2/provider_config.json")), true);

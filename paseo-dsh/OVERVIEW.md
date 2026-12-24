@@ -8,8 +8,9 @@ any project directory, send prompts, rewind to an earlier message to
 withdraw or edit it, watch the timeline (reasoning, tool calls, the images
 they return, replies),
 answer permission prompts, and switch models, reasoning effort, dsh Agent
-presets, dsh permission presets and dsh Agent Teams independently, and see
-which skills a session injects and switch them.
+presets, dsh permission presets and dsh Agent Teams independently, see
+which skills a session injects and switch them, and choose which installed
+dsh new sessions start from.
 
 ## How it works
 
@@ -97,6 +98,17 @@ is part of the catalog cache key, so the catalog is discovered again under
 the new order. Every `starting dsh acp` log line names the source its dsh
 came from, `DSH_BIN` for the one that variable names.
 
+The order is changed on the **dsh 来源** settings screen, without editing
+the file. It lists the four sources in the order they are looked in, each
+with where its dsh is installed and its version, marks the one a new session
+is started from, and has a select for the source to look in first: naming
+one moves it to the front and leaves the others in their order, and
+「恢复默认」 puts the default order back. Both are stored at once and apply
+to the next session opened; naming the default first source, or restoring
+the default, leaves no file. The screen reads files only; no dsh is run to
+find out what each source has. While `DSH_BIN` names a dsh, the screen says
+that that one is run whatever the order says.
+
 An install on disk is a bin script. It is spawned through a real node
 executable when one can be found:
 `DSH_NODE_PATH`, else, for a global install, the `node` beside it in the
@@ -138,7 +150,8 @@ the plugin process down with every running dsh session.
 - The DeepSeek Harness desktop app, or dsh installed globally
   (`npm i -g @deepseek-ai/dsh`), or the npx cache (run
   `npx @deepseek-ai/dsh web` once), or `DSH_BIN` pointing at a bin script;
-  see dsh discovery above for which one is taken.
+  see dsh discovery above for which one is taken, and the **dsh 来源**
+  settings screen for changing it.
 - Node >=22.15.0 available to the Paseo daemon when dsh is an npm install
   (the current dsh session store uses Node's built-in Zstandard support).
   The desktop app carries its own runtime.

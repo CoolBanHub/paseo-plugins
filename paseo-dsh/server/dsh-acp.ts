@@ -206,6 +206,14 @@ const DSH_SOURCE_LOOKUPS: Record<DshSource, () => string | undefined> = {
   npx: npxDsh,
 };
 
+/**
+ * The dsh bin script a source has, when it has one, looked for where
+ * `resolveDsh` looks. Nothing is run to find out.
+ */
+export function dshScriptOfSource(source: DshSource): string | undefined {
+  return DSH_SOURCE_LOOKUPS[source]();
+}
+
 /** A dsh to run, and the source it was found through. */
 export interface ResolvedDsh {
   /** The bin script (`lib/bin.js` of `@deepseek-ai/dsh`). */

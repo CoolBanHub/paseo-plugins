@@ -10,6 +10,11 @@
  * asked for as a function of that earlier one, which it is given while that
  * is still to be stored.
  *
+ * A change is never null itself: to `ask`'s function, null is what "nothing
+ * is asked for yet" looks like, and a change that is null is taken for it and
+ * dropped. A change that stands for "none of the above" is wrapped, `{ value:
+ * null }`.
+ *
  * `settled` hears of a save only when nothing newer was asked while it ran.
  * Its reply is then the truth for what the page shows. A reply that arrived
  * while a newer change was being made is left alone: applied, it would move

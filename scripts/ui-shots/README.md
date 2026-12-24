@@ -128,7 +128,7 @@ export default {
 | --- | --- | --- |
 | `demo-shop` | Git 面板 | 假 HOME 里的 git 身份和几个仓库（见 `fixtures/demo-shop.mjs`）；主克隆的 origin 指向一个没人应的回环端口 |
 | `lark-bot` | 飞书机器人中心 | 设置里开着监听、绑了两个群；假的 `lark-cli` |
-| `dsh` | dsh 的 Skills 页 | 实例里的一份 `skills.json`：会话上报过的技能和开关位置；假 HOME 里的假桌面应用（带真的 `app.asar`） |
+| `dsh` | dsh 的两个设置页 | 实例里的一份 `skills.json`（会话上报过的技能和开关位置）和一份 `cli.json`（查找顺序，npm 全局排在桌面应用前面）；假 HOME 里的假桌面应用（带真的 `app.asar`）、假的全局安装和 npx 缓存，各带一个版本 |
 | `zcode` | zcode 的三个设置页 | 假 HOME 里的技能目录、三个套餐账号；假的 app-server |
 
 插件要跟外面的程序打交道时，给它一个假的，不让它跑到真的：
@@ -145,7 +145,7 @@ export default {
 
 - `lark-cli`（`fixtures/bin/lark-cli.mjs`）：版本、当前应用、群列表、群成员；`event consume` 说一声就绪然后干等，事件永远不来。发消息、建应用、登录都做不到。
 - `zcode app-server`（`fixtures/bin/zcode-app-server.cjs`）：只答应 `skills/referenceCatalog`，读旁边的 `zcode-catalog.json`；别的都说没这个方法。每次启动和每个请求记在 `<目录>/bin/zcode-app-server.log`。
-- dsh 的替身（由 `fixtures/dsh.mjs` 建在假 HOME 里，不放进 `bin`）：桌面应用的启动脚本和归档里的 `bin.js` 都是一启动就退出，什么都不答。
+- dsh 的替身（由 `fixtures/dsh.mjs` 建在假 HOME 里，不放进 `bin`）：桌面应用的启动脚本和各处的 `bin.js` 都是一启动就退出，什么都不答；版本从旁边的 `package.json` 读，来源页只读这些文件。
 
 ## 隔离实例
 
