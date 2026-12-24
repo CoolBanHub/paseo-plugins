@@ -63,23 +63,39 @@ transcript. The underlying dsh session keeps its full context either way.
 
 ### dsh discovery
 
-The plugin resolves dsh in this order:
+`DSH_BIN` names the dsh bin script outright (absolute path). Otherwise the
+plugin looks in four sources and takes the first dsh one has:
 
-1. `DSH_BIN` environment variable (absolute path);
-2. the DeepSeek Harness desktop app: the bundle `DSH_DESKTOP_APP` names,
-   else `~/Applications/DeepSeek Harness.app`, then
-   `/Applications/DeepSeek Harness.app`;
-3. a global `@deepseek-ai/dsh` install, which is what `dsh` runs as in the
-   user's shell: under the prefix named by `npm_config_prefix`, then under
-   each nvm-managed node from the newest down
-   (`~/.nvm/versions/node/<version>`), then under `/opt/homebrew` and
-   `/usr/local`. The Paseo daemon is started by the app, so its `PATH`
-   usually lacks nvm's bin dir and a `PATH` lookup never sees a global
-   install;
-4. `dsh` on the daemon's `PATH`;
-5. the newest `@deepseek-ai/dsh` copy in the npx cache
-   (`~/.npm/_npx/…`), which exists once you have run
-   `npx @deepseek-ai/dsh web`.
+- **desktop**: the DeepSeek Harness desktop app — the bundle
+  `DSH_DESKTOP_APP` names, else `~/Applications/DeepSeek Harness.app`, then
+  `/Applications/DeepSeek Harness.app`;
+- **global**: a global `@deepseek-ai/dsh` install, which is what `dsh` runs
+  as in the user's shell: under the prefix named by `npm_config_prefix`, then
+  under each nvm-managed node from the newest down
+  (`~/.nvm/versions/node/<version>`), then under `/opt/homebrew` and
+  `/usr/local`. The Paseo daemon is started by the app, so its `PATH`
+  usually lacks nvm's bin dir and a `PATH` lookup never sees a global
+  install;
+- **path**: `dsh` on the daemon's `PATH`;
+- **npx**: the newest `@deepseek-ai/dsh` copy in the npx cache
+  (`~/.npm/_npx/…`), which exists once you have run
+  `npx @deepseek-ai/dsh web`.
+
+The order is the user's, in `<PASEO_HOME>/plugin-data/dsh/cli.json`:
+
+```json
+{ "order": ["desktop", "global", "path", "npx"] }
+```
+
+The sources named are looked in in that order and every other follows in the
+default order above, so `{"order": ["global"]}` puts a global install ahead
+of the desktop app and changes nothing else. A name the file does not know
+is skipped, the first mention of a source is the one that counts, and a file
+that is missing or malformed leaves the default. The file is read each time
+a dsh process starts, so an edit applies to the next session opened, and it
+is part of the catalog cache key, so the catalog is discovered again under
+the new order. Every `starting dsh acp` log line names the source its dsh
+came from, `DSH_BIN` for the one that variable names.
 
 An install on disk is a bin script. It is spawned through a real node
 executable when one can be found:
@@ -93,13 +109,15 @@ fingerprint.
 
 The desktop app is spawned through its own launcher instead, and no node
 is picked for it. The app keeps the whole dsh package inside its
-`app.asar`, an Electron archive that only the app's own Electron reads,
-and the launcher runs that binary in Node mode on the runtime the app
-carries. The plugin reads what it needs from the archive itself — the
-preset patches of `@deepseek-ai/dsh-web-app` and the manifest of
-`@deepseek-ai/dsh-tool-cordis` — because `fs` reads into an archive only
-in a daemon that runs on Electron, and the plugin also runs in one that
-does not. A preset patch is handed to dsh at
+`app.asar`, an Electron archive, and the launcher runs that binary in Node
+mode on the runtime the app carries. The plugin reads what it needs from the
+archive — the preset patches of `@deepseek-ai/dsh-web-app` and the manifest
+of `@deepseek-ai/dsh-tool-cordis` — from whichever side of an archive its
+runtime reads: Electron, which the daemon's plugin hosts run on, patches
+`fs` to read a path into one and will not let the archive be opened as the
+file it is, and Node does the reverse. Before the reader took the first
+side that answers, the daemon passed the desktop app over as not carrying
+dsh and ran a global install instead. A preset patch is handed to dsh at
 its path inside the archive: its `!!js` rows resolve packages from the
 patch's own location, so a copy elsewhere would not do. The `dsh` command
 the app offers to install (`/usr/local/bin/dsh`) is a link to that
@@ -569,6 +587,20 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
 Run `npm run typecheck` for TypeScript checks. After editing this
 directory, run `paseo plugin reload dsh` to load the changes into the
 daemon.
+
+`tests/dsh-host-runtime-probe.mts` is not part of `npm test`. It runs the
+plugin's own discovery under the binary Paseo starts plugin hosts with,
+Electron in Node mode, whose `fs` reads asar archives differently from
+Node's: what resolves under Node need not resolve in the daemon. With the
+desktop app installed it checks that the app's dsh is the one found, that
+the files the plugin reads out of its archive are read, and that dsh
+answers the ACP handshake through its launcher; without the app there is
+nothing to check. Run it after changing discovery:
+
+```
+PASEO_PLUGIN_HOST_BINARY="/Applications/Paseo.app/Contents/Frameworks/Paseo Helper (Plugin).app/Contents/MacOS/Paseo Helper (Plugin)" \
+  node tests/dsh-host-runtime-probe.mts
+```
 
 `tests/dsh-skills-live.mts` is not part of `npm test`. It drives one real
 dsh session (dsh installed, a working model route for the `acp` profile)

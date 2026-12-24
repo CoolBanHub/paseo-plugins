@@ -97,6 +97,7 @@ test("dsh comes from the app: its launcher is spawned, with the patches named in
     );
 
     const starting = logged.find(([message]) => message === "starting dsh acp")?.[1] as Record<string, unknown>;
+    assert.equal(starting?.source, "desktop", "the log says which source the dsh came from");
     assert.equal(starting?.desktopApp, app);
     assert.equal("node" in (starting ?? {}), false, "no node is picked for the app");
     assert.equal(starting?.script, script);

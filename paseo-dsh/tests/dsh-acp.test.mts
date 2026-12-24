@@ -1606,6 +1606,21 @@ test("catalog cache key changes when either profile changes", async (t) => {
   assert.notEqual(dshCatalogCacheKey(options, profiles), afterWebChange);
 });
 
+test("catalog cache key changes when the order the sources are looked in changes", async (t) => {
+  const profiles = mkdtempSync(join(tmpdir(), "dsh-profile-cache-test-"));
+  const orderFile = join(profiles, "cli.json");
+  t.after(() => rmSync(profiles, { recursive: true, force: true }));
+  const options = { scope: "workspace" as const, cwd: "/tmp" };
+
+  const withoutOrder = dshCatalogCacheKey(options, "/nonexistent-profiles", undefined, orderFile);
+  assert.equal(dshCatalogCacheKey(options, "/nonexistent-profiles", undefined, orderFile), withoutOrder);
+  writeFileSync(orderFile, JSON.stringify({ order: ["global"] }));
+  const globalFirst = dshCatalogCacheKey(options, "/nonexistent-profiles", undefined, orderFile);
+  assert.notEqual(globalFirst, withoutOrder);
+  writeFileSync(orderFile, JSON.stringify({ order: ["desktop"] }));
+  assert.notEqual(dshCatalogCacheKey(options, "/nonexistent-profiles", undefined, orderFile), globalFirst);
+});
+
 test("permission labels map one-to-one to dsh preset values and feed the catalog key", () => {
   for (const option of DEFAULT_PERMISSION_OPTIONS) {
     assert.equal(

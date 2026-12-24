@@ -64,6 +64,7 @@ import {
   sweepEmptyProbeSessions,
 } from "./probe-cleanup.ts";
 import { dshFileExists, readDshFile } from "./dsh-files.ts";
+import { dshSourceOrder, type DshSource } from "./dsh-cli-order.ts";
 
 /**
  * The bin script of a global `@deepseek-ai/dsh` inside an npm prefix, as npm
@@ -146,35 +147,23 @@ function desktopDshScriptOfLauncher(path: string): string | undefined {
   return desktopDshScript(path.slice(0, -DESKTOP_LAUNCHER.length - 1));
 }
 
-/**
- * Locate the dsh bin script (`lib/bin.js` of `@deepseek-ai/dsh`). The
- * daemon's PATH may not include nvm's node, so an install on disk is spawned
- * through an explicit node executable instead of relying on its shebang; the
- * desktop app is spawned through its own launcher instead (see
- * `desktopAppOf`).
- *
- * Resolution order: DSH_BIN, the DeepSeek Harness desktop app, a global
- * `@deepseek-ai/dsh` install, `dsh` on PATH, then the newest copy in the npx
- * cache (left behind by `npx @deepseek-ai/dsh web`).
- */
-export function resolveDshScript(): string | undefined {
-  const fromEnv = process.env.DSH_BIN;
-  if (fromEnv && existsSync(fromEnv)) {
-    try {
-      const real = realpathSync(fromEnv);
-      return desktopDshScriptOfLauncher(real) ?? real;
-    } catch {
-      return fromEnv;
-    }
-  }
+function desktopDsh(): string | undefined {
   for (const app of desktopAppBundles()) {
     const script = desktopDshScript(app);
     if (script) return script;
   }
+  return undefined;
+}
+
+function globalDsh(): string | undefined {
   for (const prefix of globalDshPrefixes()) {
     const script = join(prefix, GLOBAL_DSH_SCRIPT);
     if (existsSync(script)) return script;
   }
+  return undefined;
+}
+
+function pathDsh(): string | undefined {
   const pathDirs = (process.env.PATH ?? "").split(":").filter(Boolean);
   for (const dir of pathDirs) {
     const candidate = join(dir, "dsh");
@@ -186,6 +175,10 @@ export function resolveDshScript(): string | undefined {
       continue;
     }
   }
+  return undefined;
+}
+
+function npxDsh(): string | undefined {
   const npxRoot = join(homedir(), ".npm", "_npx");
   try {
     const hits: Array<{ path: string; mtime: number }> = [];
@@ -203,6 +196,57 @@ export function resolveDshScript(): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Where the dsh of each source is looked for. */
+const DSH_SOURCE_LOOKUPS: Record<DshSource, () => string | undefined> = {
+  desktop: desktopDsh,
+  global: globalDsh,
+  path: pathDsh,
+  npx: npxDsh,
+};
+
+/** A dsh to run, and the source it was found through. */
+export interface ResolvedDsh {
+  /** The bin script (`lib/bin.js` of `@deepseek-ai/dsh`). */
+  script: string;
+  /** The source it came from; `DSH_BIN` for the one that variable names. */
+  source: DshSource | "DSH_BIN";
+}
+
+/**
+ * Locate the dsh bin script (`lib/bin.js` of `@deepseek-ai/dsh`). The
+ * daemon's PATH may not include nvm's node, so an install on disk is spawned
+ * through an explicit node executable instead of relying on its shebang; the
+ * desktop app is spawned through its own launcher instead (see
+ * `desktopAppOf`).
+ *
+ * `DSH_BIN` names the script outright. Otherwise the sources are looked in
+ * as the order file lists them (see `dshSourceOrder`), by default: the
+ * DeepSeek Harness desktop app, a global `@deepseek-ai/dsh` install, `dsh`
+ * on PATH, then the newest copy in the npx cache (left behind by
+ * `npx @deepseek-ai/dsh web`).
+ */
+export function resolveDsh(): ResolvedDsh | undefined {
+  const fromEnv = process.env.DSH_BIN;
+  if (fromEnv && existsSync(fromEnv)) {
+    try {
+      const real = realpathSync(fromEnv);
+      return { script: desktopDshScriptOfLauncher(real) ?? real, source: "DSH_BIN" };
+    } catch {
+      return { script: fromEnv, source: "DSH_BIN" };
+    }
+  }
+  for (const source of dshSourceOrder()) {
+    const script = DSH_SOURCE_LOOKUPS[source]();
+    if (script) return { script, source };
+  }
+  return undefined;
+}
+
+/** The dsh bin script `resolveDsh` finds. */
+export function resolveDshScript(): string | undefined {
+  return resolveDsh()?.script;
 }
 
 /**
@@ -2333,14 +2377,15 @@ export function createDshConnector(
   }
 
   return async (): Promise<AcpStream> => {
-    const script = resolveDshScript();
-    if (!script) {
+    const found = resolveDsh();
+    if (!found) {
       throw new Error(
         "dsh was not found. Install the DeepSeek Harness app or @deepseek-ai/dsh globally " +
           "(npm i -g @deepseek-ai/dsh), run `npx @deepseek-ai/dsh web` once so the npx cache exists, " +
           "or set DSH_BIN to the dsh bin script.",
       );
     }
+    const { script, source } = found;
     // The desktop app's launcher runs dsh on the runtime the app carries, and
     // replaces itself with that process: the child is dsh itself there, as it
     // is for an install on disk. Everything the app ships sits inside its
@@ -2402,6 +2447,7 @@ export function createDshConnector(
     env.DSH_SKILLS_CATALOG_FILE = skillsCatalogFile;
     env.DSH_SKILLS_INJECT = startsInjecting(launchContext) ? "true" : "false";
     log("starting dsh acp", {
+      source,
       ...(desktopApp ? { desktopApp } : { node: command }),
       script,
       cwd: launchContext?.cwd,

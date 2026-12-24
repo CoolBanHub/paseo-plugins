@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { asarFileOf, dshFileExists, readDshFile } from "../server/dsh-files.ts";
 import { writeAsar } from "./asar-fixture.mts";
 
@@ -92,6 +92,20 @@ test("an archive rewritten is read again, and one that is not an archive reads a
   assert.equal(readDshFile(entry), undefined);
   writeFileSync(archive, "");
   assert.equal(dshFileExists(entry), false);
+});
+
+test("a path into an archive that fs reads itself is read through fs", () => {
+  // A daemon on Electron patches `fs` to read into an archive, and will not
+  // let the archive be opened as the file it is. A folder that is merely
+  // named like an archive behaves the same way from here: `fs` reads the
+  // path and there is no archive to parse.
+  const folder = join(archiveOf("Folder.app"), dshBin);
+  mkdirSync(dirname(folder), { recursive: true });
+  writeFileSync(folder, "// read by fs\n");
+
+  assert.equal(readDshFile(folder)?.toString(), "// read by fs\n");
+  assert.equal(dshFileExists(folder), true);
+  assert.equal(dshFileExists(join(archiveOf("Folder.app"), "dsh", "missing.js")), false);
 });
 
 // The stand-ins follow the format as it is written out here; the app's own

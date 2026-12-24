@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { parseDocument, stringify } from "yaml";
 import type { ProviderCatalogOptions } from "@getpaseo/plugin/server/provider";
 import { writeFileAtomic } from "./atomic-file.ts";
+import { dshCliOrderFile } from "./dsh-cli-order.ts";
 import { dshCatalogShape } from "./dsh-labels.ts";
 
 const PROFILE_FILES = ["cordis.yml", "cordis.patch.yml", "package.json", "pnpm-lock.yaml"];
@@ -75,11 +76,12 @@ function hashPluginSources(hash: Hash, pluginRoot: string): void {
   }
 }
 
-/** Invalidate the catalog when either dsh profile or the execution environment changes. */
+/** Invalidate the catalog when a dsh profile, the execution environment or the dsh discovered changes. */
 export function dshCatalogCacheKey(
   options: ProviderCatalogOptions,
   profileRoot = join(process.env.DSH_HOME ?? join(homedir(), ".dsh"), "profiles"),
   pluginRoot: string | undefined = resolvePluginSourceRoot(),
+  cliOrderFile: string = dshCliOrderFile(),
 ): string {
   const hash = createHash("sha256");
   hash.update(JSON.stringify({
@@ -102,6 +104,15 @@ export function dshCatalogCacheKey(
       // The configured root vanished or lost its server directory; the
       // shape fingerprint above still covers the label tables.
     }
+  }
+
+  // Which dsh answers discovery follows the order the sources are looked
+  // in, and another dsh may offer other models.
+  hash.update("cli-order");
+  try {
+    hash.update(readFileSync(cliOrderFile));
+  } catch {
+    hash.update("<missing>");
   }
 
   for (const profile of ["acp", "web"]) {

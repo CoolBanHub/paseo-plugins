@@ -15,15 +15,18 @@ import { dirname, join } from "node:path";
 import {
   agentPresetIntegrationPatch,
   desktopAppOf,
+  resolveDsh,
   resolveDshScript,
   resolveNodePath,
   webPresetPatchPath,
 } from "../server/dsh-acp.ts";
+import { DSH_SOURCES, dshSourceOrder } from "../server/dsh-cli-order.ts";
 import { writeAsar } from "./asar-fixture.mts";
 
 const saved = {
   HOME: process.env.HOME,
   PATH: process.env.PATH,
+  PASEO_HOME: process.env.PASEO_HOME,
   DSH_BIN: process.env.DSH_BIN,
   DSH_NODE_PATH: process.env.DSH_NODE_PATH,
   DSH_WEB_PRESET_ROOT: process.env.DSH_WEB_PRESET_ROOT,
@@ -41,6 +44,8 @@ function fakeHome(): { home: string; pathDir: string } {
   mkdirSync(pathDir, { recursive: true });
   process.env.HOME = home;
   process.env.PATH = pathDir;
+  // The order file is read from the Paseo home, which is this one here.
+  process.env.PASEO_HOME = home;
   for (const name of [
     "DSH_BIN",
     "DSH_NODE_PATH",
@@ -303,4 +308,61 @@ test("the app's preset patch and package manifest are read out of its archive", 
   assert.equal(webPresetPatchPath(script, "standard"), join(scope, "dsh-web-app", "presets", "standard.patch.yml"));
   assert.equal(webPresetPatchPath(script, "ptc"), join(scope, "dsh-web-app", "presets", "ptc.patch.yml"));
   assert.equal(hasInspectRow(agentPresetIntegrationPatch(script)), true);
+});
+
+const orderFile = (home: string) => join(home, "plugin-data", "dsh", "cli.json");
+const plantOrder = (home: string, order: unknown) =>
+  writeText(orderFile(home), JSON.stringify({ order }));
+
+test("with no order file the sources are looked in as they are listed, and each says its name", () => {
+  const { home, pathDir } = fakeHome();
+  delete process.env.DSH_DESKTOP_APP;
+  plantDesktopApp(join(home, "Applications", DESKTOP_APP));
+  plant(globalBin(nvmPrefix(home, "26.13.1")));
+  plant(join(pathDir, "dsh"));
+  plant(npxBin(home, "cache-slot"));
+
+  assert.deepEqual(dshSourceOrder(), [...DSH_SOURCES]);
+  assert.equal(resolveDsh()?.source, "desktop");
+  assert.equal(resolveDshScript(), resolveDsh()?.script);
+});
+
+test("the order file moves a source to the front; the others follow as they do by default", () => {
+  const { home, pathDir } = fakeHome();
+  process.env.DSH_DESKTOP_APP = join(home, "Applications", DESKTOP_APP);
+  plantDesktopApp(process.env.DSH_DESKTOP_APP);
+  const installed = plant(globalBin(nvmPrefix(home, "26.13.1")));
+  const onPath = realpathSync(plant(join(pathDir, "dsh")));
+  const cached = plant(npxBin(home, "cache-slot"));
+
+  // Only the sources named move; those left out keep their order.
+  plantOrder(home, ["global"]);
+  assert.deepEqual(dshSourceOrder(), ["global", "desktop", "path", "npx"]);
+  assert.deepEqual(resolveDsh(), { script: installed, source: "global" });
+
+  plantOrder(home, ["path", "npx", "global", "desktop"]);
+  assert.deepEqual(dshSourceOrder(), ["path", "npx", "global", "desktop"]);
+  assert.deepEqual(resolveDsh(), { script: onPath, source: "path" });
+  // A source with nothing installed is passed over, whichever it is.
+  rmSync(onPath);
+  assert.deepEqual(resolveDsh(), { script: cached, source: "npx" });
+  rmSync(cached);
+  assert.deepEqual(resolveDsh(), { script: installed, source: "global" });
+
+  // DSH_BIN still names the dsh outright, whatever the order.
+  const pinned = plant(join(home, "pinned", "bin.js"));
+  process.env.DSH_BIN = pinned;
+  assert.deepEqual(resolveDsh(), { script: realpathSync(pinned), source: "DSH_BIN" });
+});
+
+test("a name the order file does not know, a repeat, or a file that is no order leaves the default", () => {
+  const { home } = fakeHome();
+  plantOrder(home, ["npx", "bogus", "npx"]);
+  assert.deepEqual(dshSourceOrder(), ["npx", "desktop", "global", "path"]);
+  writeText(orderFile(home), "{ not json");
+  assert.deepEqual(dshSourceOrder(), [...DSH_SOURCES]);
+  plantOrder(home, "global");
+  assert.deepEqual(dshSourceOrder(), [...DSH_SOURCES]);
+  writeText(orderFile(home), JSON.stringify({ order: ["global", 7, null, "GLOBAL"] }));
+  assert.deepEqual(dshSourceOrder(), ["global", "desktop", "path", "npx"]);
 });

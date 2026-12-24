@@ -3,9 +3,12 @@ import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 /**
  * Files of the dsh package tree, wherever the dsh in use keeps them. An npm
  * install keeps them on disk. The DeepSeek Harness desktop app keeps them
- * inside its `app.asar`, an Electron archive: Electron's `fs` reads a path
- * into one transparently and Node's does not, and the plugin runs under
- * either, so a path into an archive is read from the archive here instead.
+ * inside its `app.asar`, an Electron archive. The plugin runs under either
+ * runtime, and the two read an archive from opposite sides: Electron patches
+ * `fs` to read a path into one itself, and will not let the archive be
+ * opened as the file it is; Node reads no path into one, and opens the
+ * archive like any file. A path into an archive is therefore tried through
+ * `fs` first, and read from the archive's own index second.
  */
 
 interface AsarNode {
@@ -88,6 +91,20 @@ function bytesOf(archive: string, node: AsarNode, entry: string, dataOffset: num
   }
 }
 
+/** The bytes of an entry, found through the archive's own index. */
+function readInArchive(archive: string, entry: string): Buffer | undefined {
+  const { tree, dataOffset } = headerOf(archive);
+  let current = entry;
+  // A link names its target by that target's own path in the archive.
+  for (let hops = 0; hops < LINK_HOPS; hops++) {
+    const node = nodeAt(tree, current);
+    if (!node) return undefined;
+    if (node.link === undefined) return bytesOf(archive, node, current, dataOffset);
+    current = node.link;
+  }
+  return undefined;
+}
+
 /**
  * The bytes of a file, from disk or out of the asar archive its path runs
  * into; undefined when there is no such file to read.
@@ -96,16 +113,13 @@ export function readDshFile(path: string): Buffer | undefined {
   try {
     const asar = asarFileOf(path);
     if (!asar) return readFileSync(path);
-    const { tree, dataOffset } = headerOf(asar.archive);
-    let entry = asar.entry;
-    // A link names its target by that target's own path in the archive.
-    for (let hops = 0; hops < LINK_HOPS; hops++) {
-      const node = nodeAt(tree, entry);
-      if (!node) return undefined;
-      if (node.link === undefined) return bytesOf(asar.archive, node, entry, dataOffset);
-      entry = node.link;
+    try {
+      return readFileSync(path);
+    } catch {
+      // Not a path this runtime's `fs` reads into the archive: a daemon on
+      // Node, or no such entry in it.
+      return readInArchive(asar.archive, asar.entry);
     }
-    return undefined;
   } catch {
     // Missing, unreadable or malformed: nothing to read.
     return undefined;
