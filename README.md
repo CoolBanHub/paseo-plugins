@@ -6,7 +6,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 
 | 目录 | 插件 ID | 说明 | 额外依赖 |
 | --- | --- | --- | --- |
-| [`paseo-dsh/`](paseo-dsh/) | `dsh` | 通过 dsh 的 ACP 接口（`dsh --profile acp`）把 DeepSeek 编码智能体 [dsh](https://www.npmjs.com/package/@deepseek-ai/dsh) 接入 Paseo：独立切换 Agent 模式（标准 / PTC / 极简 / 创造）与权限预设，PTC 模式下每个子工具调用都展开为独立时间线行，工具读取的图片直接显示在时间线里；输入框的 Features 面板里可按会话开关「注入 Skills」，并在 Skills 列表里查看、逐个启停 skills | dsh（npx 缓存 / 全局 / `DSH_BIN`）、DeepSeek 账号、Node 版本见环境要求 |
+| [`paseo-dsh/`](paseo-dsh/) | `dsh` | 通过 dsh 的 ACP 接口（`dsh --profile acp`）把 DeepSeek 编码智能体 [dsh](https://www.npmjs.com/package/@deepseek-ai/dsh) 接入 Paseo：独立切换 Agent 模式（标准 / PTC / 极简 / 创造）与权限预设，PTC 模式下每个子工具调用都展开为独立时间线行，工具读取的图片直接显示在时间线里；输入框的 Features 面板里可按会话开关「注入 Skills」，并在 Skills 列表里查看、逐个启停 skills | dsh（装有 DeepSeek Harness 桌面应用时优先用它自带的，其次全局 / npx 缓存 / `DSH_BIN`）、DeepSeek 账号、Node 版本见环境要求 |
 | [`paseo-git/`](paseo-git/) | `git-manager` | IDEA 风格的 Git 面板：左侧分支 / 标签 / Worktree 树，右侧提交图谱（车道着色、合并斜线、徽章）与提交详情，筛选条（分支 / 作者 / 日期 / 路径 / 文本），fetch / pull，以及可配置的网络代理设置 | `git` 在 PATH 上 |
 | [`paseo-zcode/`](paseo-zcode/) | `zcode` | 通过本地 `zcode app-server --stdio` 协议把 ZCode（GLM）接入 Paseo，会话与桌面端共享，工具读取的图片直接显示在时间线里；附带智谱 Coding Plan 配额的用量展示，以及可选的额度用完自动切换账号（默认关闭）；同一个人配了几个 Coding Plan 账号时，模型列表里的「自动/GLM-x」由插件按剩余额度代选账号，不用自己挑；输入框的 Features 面板里可按会话开关「注入 Skills」，并在 Skills 列表里查看、逐个启停 skills（逐个启停写入 ZCode 配置，桌面端同步生效） | macOS + ZCode 桌面端（`zcode login`）；Coding Plan 以 API Key 接入 |
 | [`paseo-lark-bot/`](paseo-lark-bot/) | `lark-bot` | 飞书群机器人接入 Paseo：按会话绑定 provider，群里 @ 机器人（或单聊直发）即由对应智能体处理并以话题回复返回；支持话题内命令、进度卡片、附件回传、定时任务、可配置的完成 @ 提醒、按会话生效的 `/remember` 纠正记忆、限时只读的访客协作，以及把群话题登记到多维表格的问题跟踪台账（未 @ 也采集，验收/发布分离，可按会话把话题聊天全文同步进记录），权限请求默认只在 Paseo 内处理，可选用通知到群 | `lark-cli`（长连接事件订阅 + 机器人入群，详见 OVERVIEW） |
@@ -16,7 +16,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 
 ## 环境要求
 
-下表从各插件的 `paseo-plugin.json` 和 `package.json` 生成，CI 会检查是否过期。Paseo 要求表示声明的宿主兼容范围；开发 SDK 版本不代表已在所有宿主版本上完成实测。额外 Node 要求用于 dsh 子进程，其他插件使用 Paseo 宿主运行时。
+下表从各插件的 `paseo-plugin.json` 和 `package.json` 生成，CI 会检查是否过期。Paseo 要求表示声明的宿主兼容范围；开发 SDK 版本不代表已在所有宿主版本上完成实测。额外 Node 要求用于以 npm 方式安装的 dsh 子进程（DeepSeek Harness 桌面应用自带运行时），其他插件使用 Paseo 宿主运行时。
 
 <!-- plugin-requirements:start -->
 | 目录 | 插件 ID | 显示名称 | Paseo 要求 | 开发 SDK | 额外 Node 要求 |
