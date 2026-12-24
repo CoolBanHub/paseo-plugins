@@ -470,9 +470,9 @@ test("ready 是正则的 source：带斜杠的 String(/…/) 和写坏的正则�
   assert.equal(new RegExp(screen("已加载 \\d").ready).test("已加载 32 / 约 32 条"), true);
 });
 
-test("仓库里的五份导览都能读，格式都对；点名的假数据都存在，每份假数据也都有导览用到", async () => {
+test("仓库里的六份导览都能读，格式都对；点名的假数据都存在，每份假数据也都有导览用到", async () => {
   const tours = await loadTours();
-  assert.deepEqual(tours.map((tour) => tour.id).sort(), ["paseo-claude-models", "paseo-dsh", "paseo-git", "paseo-lark-bot", "paseo-zcode"]);
+  assert.deepEqual(tours.map((tour) => tour.id).sort(), ["paseo-claude-models", "paseo-dsh", "paseo-git", "paseo-lark-bot", "paseo-token-usage", "paseo-zcode"]);
   assert.ok(tours.every((tour) => checkTour(tour, tour.id).length === 0));
   await assert.rejects(loadTours(["paseo-none"]), /没有导览 paseo-none/);
   // A tour that names a fixture there is not is refused when the data is to be built; a fixture no tour names is never built.
