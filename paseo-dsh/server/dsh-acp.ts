@@ -63,6 +63,7 @@ import {
   removeEmptyProbeSession,
   sweepEmptyProbeSessions,
 } from "./probe-cleanup.ts";
+import { dshFileExists, readDshFile } from "./dsh-files.ts";
 
 /**
  * The bin script of a global `@deepseek-ai/dsh` inside an npm prefix, as npm
@@ -95,23 +96,80 @@ function globalDshPrefixes(): string[] {
   return prefixes;
 }
 
+/** The DeepSeek Harness desktop app, as macOS names its bundle. */
+const DESKTOP_APP = "DeepSeek Harness.app";
+
 /**
- * Locate the dsh bin script (a Node JS file). The daemon's PATH may not
- * include nvm's node, so the plugin always spawns the script through an
- * explicit node executable instead of relying on its shebang.
+ * Where the app keeps the two things the plugin needs from it: the `dsh`
+ * command it ships for the terminal, and the dsh package inside its
+ * `app.asar`.
+ */
+const DESKTOP_LAUNCHER = join("Contents", "Resources", "runtime", "cli", "bin", "dsh");
+const DESKTOP_RUNTIME = join(
+  "Contents",
+  "Resources",
+  "app.asar",
+  "dsh",
+  "node_modules",
+  "@deepseek-ai",
+  "dsh",
+  "lib",
+  "bin.js",
+);
+
+/**
+ * The app bundles dsh may come from, most preferred first: the one
+ * `DSH_DESKTOP_APP` names, then the user's own Applications folder, then the
+ * system-wide one.
+ */
+function desktopAppBundles(): string[] {
+  const configured = process.env.DSH_DESKTOP_APP;
+  // An explicit bundle replaces the lookup rather than joining it.
+  if (configured) return [configured];
+  return [join(homedir(), "Applications", DESKTOP_APP), join("/Applications", DESKTOP_APP)];
+}
+
+/** The dsh package `app` carries, when it carries one along with the command that runs it. */
+function desktopDshScript(app: string): string | undefined {
+  if (!existsSync(join(app, DESKTOP_LAUNCHER))) return undefined;
+  const script = join(app, DESKTOP_RUNTIME);
+  return dshFileExists(script) ? script : undefined;
+}
+
+/**
+ * The dsh package of the desktop app a launcher leads to. The `dsh` command
+ * the app offers to install is a shell wrapper around the app's own runtime,
+ * not a Node script, so wherever one turns up it stands for the app.
+ */
+function desktopDshScriptOfLauncher(path: string): string | undefined {
+  if (!path.endsWith(`/${DESKTOP_LAUNCHER}`)) return undefined;
+  return desktopDshScript(path.slice(0, -DESKTOP_LAUNCHER.length - 1));
+}
+
+/**
+ * Locate the dsh bin script (`lib/bin.js` of `@deepseek-ai/dsh`). The
+ * daemon's PATH may not include nvm's node, so an install on disk is spawned
+ * through an explicit node executable instead of relying on its shebang; the
+ * desktop app is spawned through its own launcher instead (see
+ * `desktopAppOf`).
  *
- * Resolution order: DSH_BIN, a global `@deepseek-ai/dsh` install, `dsh` on
- * PATH, then the newest copy in the npx cache (left behind by
- * `npx @deepseek-ai/dsh web`).
+ * Resolution order: DSH_BIN, the DeepSeek Harness desktop app, a global
+ * `@deepseek-ai/dsh` install, `dsh` on PATH, then the newest copy in the npx
+ * cache (left behind by `npx @deepseek-ai/dsh web`).
  */
 export function resolveDshScript(): string | undefined {
   const fromEnv = process.env.DSH_BIN;
   if (fromEnv && existsSync(fromEnv)) {
     try {
-      return realpathSync(fromEnv);
+      const real = realpathSync(fromEnv);
+      return desktopDshScriptOfLauncher(real) ?? real;
     } catch {
       return fromEnv;
     }
+  }
+  for (const app of desktopAppBundles()) {
+    const script = desktopDshScript(app);
+    if (script) return script;
   }
   for (const prefix of globalDshPrefixes()) {
     const script = join(prefix, GLOBAL_DSH_SCRIPT);
@@ -122,7 +180,8 @@ export function resolveDshScript(): string | undefined {
     const candidate = join(dir, "dsh");
     if (!existsSync(candidate)) continue;
     try {
-      return realpathSync(candidate);
+      const real = realpathSync(candidate);
+      return desktopDshScriptOfLauncher(real) ?? real;
     } catch {
       continue;
     }
@@ -189,6 +248,16 @@ export function resolveNodePath(script?: string): string {
     return candidates[0].path;
   }
   return process.execPath;
+}
+
+/**
+ * The desktop app whose archive holds `script`, when dsh came from one. Its
+ * launcher runs dsh on the runtime the app carries: the package sits inside
+ * the app's `app.asar`, which only the app's own Electron reads, so no node
+ * is picked for it.
+ */
+export function desktopAppOf(script: string): string | undefined {
+  return script.endsWith(`/${DESKTOP_RUNTIME}`) ? script.slice(0, -DESKTOP_RUNTIME.length - 1) : undefined;
 }
 
 function versionTupleOf(nodePath: string): number[] | undefined {
@@ -1573,7 +1642,7 @@ export function agentPresetIntegrationPatch(script: string): string {
  * Whether the dsh the script came from still ships the `host` subpath of
  * `@deepseek-ai/dsh-tool-cordis`, read where dsh itself resolves the
  * package: nested under a global install first, then flat beside an npx
- * cache copy.
+ * cache copy or in the desktop app's archive.
  */
 function shipsCordisHost(script: string): boolean {
   const dshPackageRoot = dirname(dirname(script));
@@ -1583,7 +1652,9 @@ function shipsCordisHost(script: string): boolean {
   ];
   for (const manifest of manifests) {
     try {
-      const pkg = JSON.parse(readFileSync(manifest, "utf8")) as { exports?: Record<string, unknown> };
+      const pkg = JSON.parse((readDshFile(manifest) ?? "").toString("utf8")) as {
+        exports?: Record<string, unknown>;
+      };
       return "./host" in (pkg.exports ?? {});
     } catch {
       // Not laid out here; try the next place.
@@ -1604,9 +1675,13 @@ function modeById(modeId: string) {
 /**
  * The `${preset}.patch.yml` of `@deepseek-ai/dsh-web-app` shipped with the
  * dsh the script came from. An npx cache flattens every package next to
- * `dsh`; a global install keeps dsh's dependencies nested under
- * `dsh/node_modules`. `DSH_WEB_PRESET_ROOT` replaces the lookup with one
- * directory.
+ * `dsh`, and so does the desktop app inside its archive; a global install
+ * keeps dsh's dependencies nested under `dsh/node_modules`. `DSH_WEB_PRESET_ROOT`
+ * replaces the lookup with one directory.
+ *
+ * A patch inside the desktop app's archive is handed to dsh at that path:
+ * its `!!js` rows resolve packages from the patch's own location, so a copy
+ * elsewhere would not do, and the app's Electron reads the archive.
  */
 export function webPresetPatchPath(script: string, preset: DshModeId): string {
   const override = process.env.DSH_WEB_PRESET_ROOT;
@@ -1616,7 +1691,7 @@ export function webPresetPatchPath(script: string, preset: DshModeId): string {
     join(dirname(dshPackageRoot), "dsh-web-app", "presets", `${preset}.patch.yml`),
     join(dshPackageRoot, "node_modules", "@deepseek-ai", "dsh-web-app", "presets", `${preset}.patch.yml`),
   ];
-  return candidates.find((path) => existsSync(path)) ?? candidates[0];
+  return candidates.find((path) => dshFileExists(path)) ?? candidates[0];
 }
 
 function presetPatchPaths(script: string, preset: DshModeId, dataDir: string): string[] {
@@ -1626,7 +1701,7 @@ function presetPatchPaths(script: string, preset: DshModeId, dataDir: string): s
   writeFileAtomic(join(localPresetRoot, "cordis.patch.yml"), agentPresetIntegrationPatch(script));
   const paths = [join(localPresetRoot, "cordis.patch.yml"), webPresetPatchPath(script, preset)];
   for (const path of paths) {
-    if (!existsSync(path)) throw new Error(`dsh preset patch was not found: ${path}`);
+    if (!dshFileExists(path)) throw new Error(`dsh preset patch was not found: ${path}`);
   }
   return paths;
 }
@@ -2261,12 +2336,17 @@ export function createDshConnector(
     const script = resolveDshScript();
     if (!script) {
       throw new Error(
-        "dsh was not found. Install @deepseek-ai/dsh globally (npm i -g @deepseek-ai/dsh), " +
-          "run `npx @deepseek-ai/dsh web` once so the npx cache exists, " +
+        "dsh was not found. Install the DeepSeek Harness app or @deepseek-ai/dsh globally " +
+          "(npm i -g @deepseek-ai/dsh), run `npx @deepseek-ai/dsh web` once so the npx cache exists, " +
           "or set DSH_BIN to the dsh bin script.",
       );
     }
-    const node = resolveNodePath(script);
+    // The desktop app's launcher runs dsh on the runtime the app carries, and
+    // replaces itself with that process: the child is dsh itself there, as it
+    // is for an install on disk. Everything the app ships sits inside its
+    // app.asar, which only that launcher's Electron reads.
+    const desktopApp = desktopAppOf(script);
+    const command = desktopApp ? join(desktopApp, DESKTOP_LAUNCHER) : resolveNodePath(script);
     const launchContext = getLaunchContext?.();
     // spawn reports a removed working directory as `spawn <node> ENOENT`,
     // which reads as a missing runtime. Name what actually went away.
@@ -2322,7 +2402,7 @@ export function createDshConnector(
     env.DSH_SKILLS_CATALOG_FILE = skillsCatalogFile;
     env.DSH_SKILLS_INJECT = startsInjecting(launchContext) ? "true" : "false";
     log("starting dsh acp", {
-      node,
+      ...(desktopApp ? { desktopApp } : { node: command }),
       script,
       cwd: launchContext?.cwd,
       agentPreset: initialMode,
@@ -2330,7 +2410,8 @@ export function createDshConnector(
     });
     const patchArgs = [...presetPatches, ...(modelOverlay.path ? [modelOverlay.path] : [])]
       .flatMap((path) => ["--patch", path]);
-    const child = spawn(node, [script, "--profile", "acp", ...patchArgs], {
+    const args = ["--profile", "acp", ...patchArgs];
+    const child = spawn(command, desktopApp ? args : [script, ...args], {
       stdio: ["pipe", "pipe", "pipe"],
       env,
       cwd,

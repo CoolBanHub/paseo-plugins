@@ -1,7 +1,8 @@
 # dsh (DeepSeek) for Paseo
 
 Registers the local DeepSeek coding agent (`dsh`, from
-`@deepseek-ai/dsh`) as a native Paseo provider. dsh sessions appear in
+`@deepseek-ai/dsh` or the DeepSeek Harness desktop app) as a native Paseo
+provider. dsh sessions appear in
 Paseo alongside Claude Code, Codex and ZCode: you can start sessions in
 any project directory, send prompts, rewind to an earlier message to
 withdraw or edit it, watch the timeline (reasoning, tool calls, the images
@@ -19,13 +20,20 @@ custom connector that spawns:
 <node> <dsh> --profile acp
 ```
 
+or, when the DeepSeek Harness desktop app is installed, the `dsh` command
+the app ships, which runs the dsh the app carries:
+
+```
+<DeepSeek Harness.app>/Contents/Resources/runtime/cli/bin/dsh --profile acp
+```
+
 `dsh --profile acp` serves the standard Agent Client Protocol (ACP v1)
 over stdio, which is dsh's supported automation surface (the same one
 used by out-of-process subagents and test harnesses). The already-running
-`dsh web` instance is not controlled by this plugin; both share the same
-`~/.dsh` home, so the DeepSeek account you logged in with on the web (or
-desktop) profile authorizes ACP sessions too, and persisted sessions are
-visible to both.
+`dsh web` instance or DeepSeek Harness app is not controlled by this
+plugin; they share the same `~/.dsh` home, so the DeepSeek account you
+logged in with there authorizes ACP sessions too, and persisted sessions
+are visible to all of them.
 
 ### Why a custom connector
 
@@ -55,22 +63,26 @@ transcript. The underlying dsh session keeps its full context either way.
 
 ### dsh discovery
 
-The plugin resolves the dsh bin script in this order:
+The plugin resolves dsh in this order:
 
 1. `DSH_BIN` environment variable (absolute path);
-2. a global `@deepseek-ai/dsh` install, which is what `dsh` runs as in the
+2. the DeepSeek Harness desktop app: the bundle `DSH_DESKTOP_APP` names,
+   else `~/Applications/DeepSeek Harness.app`, then
+   `/Applications/DeepSeek Harness.app`;
+3. a global `@deepseek-ai/dsh` install, which is what `dsh` runs as in the
    user's shell: under the prefix named by `npm_config_prefix`, then under
    each nvm-managed node from the newest down
    (`~/.nvm/versions/node/<version>`), then under `/opt/homebrew` and
    `/usr/local`. The Paseo daemon is started by the app, so its `PATH`
    usually lacks nvm's bin dir and a `PATH` lookup never sees a global
    install;
-3. `dsh` on the daemon's `PATH`;
-4. the newest `@deepseek-ai/dsh` copy in the npx cache
+4. `dsh` on the daemon's `PATH`;
+5. the newest `@deepseek-ai/dsh` copy in the npx cache
    (`~/.npm/_npx/…`), which exists once you have run
    `npx @deepseek-ai/dsh web`.
 
-The script is spawned through a real node executable when one can be found:
+An install on disk is a bin script. It is spawned through a real node
+executable when one can be found:
 `DSH_NODE_PATH`, else, for a global install, the `node` beside it in the
 same prefix (the two were installed together), else the newest `node` on
 the daemon's `PATH`, in nvm, or in Homebrew. This is because the Paseo
@@ -78,6 +90,22 @@ daemon itself runs on Electron and dsh's launcher refuses Electron runtime
 fingerprints; when none of those exist the daemon's own executable is the
 last resort, which dsh's launcher may still reject by its Electron
 fingerprint.
+
+The desktop app is spawned through its own launcher instead, and no node
+is picked for it. The app keeps the whole dsh package inside its
+`app.asar`, an Electron archive that only the app's own Electron reads,
+and the launcher runs that binary in Node mode on the runtime the app
+carries. The plugin reads what it needs from the archive itself — the
+preset patches of `@deepseek-ai/dsh-web-app` and the manifest of
+`@deepseek-ai/dsh-tool-cordis` — because `fs` reads into an archive only
+in a daemon that runs on Electron, and the plugin also runs in one that
+does not. A preset patch is handed to dsh at
+its path inside the archive: its `!!js` rows resolve packages from the
+patch's own location, so a copy elsewhere would not do. The `dsh` command
+the app offers to install (`/usr/local/bin/dsh`) is a link to that
+launcher, so wherever one turns up, through `DSH_BIN` or on the `PATH`,
+it stands for the app. An app without the package in its archive, or
+without the launcher, is passed over.
 
 A launch failure is confined to the connection that caused it. A session
 whose working directory has disappeared (a review worktree removed after its
@@ -89,10 +117,13 @@ the plugin process down with every running dsh session.
 
 ## Requirements
 
-- Node >=22.15.0 available to the Paseo daemon (the current dsh session store uses
-  Node's built-in Zstandard support).
-- dsh installed globally (preferred), or via npx cache (run
-  `npx @deepseek-ai/dsh web` once), or `DSH_BIN` pointing at its bin script.
+- The DeepSeek Harness desktop app, or dsh installed globally
+  (`npm i -g @deepseek-ai/dsh`), or the npx cache (run
+  `npx @deepseek-ai/dsh web` once), or `DSH_BIN` pointing at a bin script;
+  see dsh discovery above for which one is taken.
+- Node >=22.15.0 available to the Paseo daemon when dsh is an npm install
+  (the current dsh session store uses Node's built-in Zstandard support).
+  The desktop app carries its own runtime.
 - A working LLM route for the `acp` profile. The auto-initialized profile
   defaults to `deepseek-official` with an API key; if your web profile
   uses a custom provider instead (for example a pi-ai route), configure the

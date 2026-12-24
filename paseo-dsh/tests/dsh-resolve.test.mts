@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -13,10 +14,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   agentPresetIntegrationPatch,
+  desktopAppOf,
   resolveDshScript,
   resolveNodePath,
   webPresetPatchPath,
 } from "../server/dsh-acp.ts";
+import { writeAsar } from "./asar-fixture.mts";
 
 const saved = {
   HOME: process.env.HOME,
@@ -24,6 +27,7 @@ const saved = {
   DSH_BIN: process.env.DSH_BIN,
   DSH_NODE_PATH: process.env.DSH_NODE_PATH,
   DSH_WEB_PRESET_ROOT: process.env.DSH_WEB_PRESET_ROOT,
+  DSH_DESKTOP_APP: process.env.DSH_DESKTOP_APP,
   npm_config_prefix: process.env.npm_config_prefix,
   NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX,
 };
@@ -41,11 +45,16 @@ function fakeHome(): { home: string; pathDir: string } {
     "DSH_BIN",
     "DSH_NODE_PATH",
     "DSH_WEB_PRESET_ROOT",
+    "DSH_DESKTOP_APP",
     "npm_config_prefix",
     "NPM_CONFIG_PREFIX",
   ] as const) {
     delete process.env[name];
   }
+  // The DeepSeek Harness app is looked for in /Applications too, which this
+  // machine may have one in. A bundle DSH_DESKTOP_APP names replaces that
+  // lookup, and one that is not there is no app.
+  process.env.DSH_DESKTOP_APP = join(home, "no-such-app");
   return { home, pathDir };
 }
 
@@ -200,4 +209,98 @@ test("the cordis inspect providers row only goes in where dsh still ships its mo
 
   cordisManifest(nestedScope, true);
   assert.equal(hasInspectRow(agentPresetIntegrationPatch(nestedScript)), true);
+});
+
+const DESKTOP_APP = "DeepSeek Harness.app";
+
+/**
+ * A stand-in for the DeepSeek Harness app: the `dsh` command it ships, and
+ * the dsh package in its archive beside the `scope` gives beside it.
+ */
+function plantDesktopApp(app: string, scope: Record<string, string> = {}) {
+  const resources = join(app, "Contents", "Resources");
+  writeAsar(join(resources, "app.asar"), {
+    "dsh/node_modules/@deepseek-ai/dsh/lib/bin.js": "// the app's dsh\n",
+    ...scope,
+  });
+  const launcher = plant(join(resources, "runtime", "cli", "bin", "dsh"));
+  const archive = join(resources, "app.asar");
+  return {
+    app,
+    launcher,
+    archive,
+    script: join(archive, "dsh", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"),
+  };
+}
+
+test("the DeepSeek Harness app wins over a global install", () => {
+  const { home } = fakeHome();
+  const installed = globalBin(nvmPrefix(home, "26.13.1"));
+  plant(installed);
+
+  // Looked for where this user keeps apps, ahead of the system-wide folder.
+  const own = plantDesktopApp(join(home, "Applications", DESKTOP_APP));
+  delete process.env.DSH_DESKTOP_APP;
+  assert.equal(resolveDshScript(), own.script);
+  assert.equal(desktopAppOf(own.script), own.app);
+
+  // A bundle DSH_DESKTOP_APP names replaces the lookup, not joins it.
+  const named = plantDesktopApp(join(home, "Elsewhere", "Renamed.app"));
+  process.env.DSH_DESKTOP_APP = named.app;
+  assert.equal(resolveDshScript(), named.script);
+
+  // An install on disk needs a node; the app, whose launcher runs dsh on the
+  // runtime it carries, does not.
+  assert.equal(desktopAppOf(installed), undefined);
+});
+
+test("an app that carries no dsh package, or no command for it, is passed over", () => {
+  const { home } = fakeHome();
+  const installed = globalBin(nvmPrefix(home, "26.13.1"));
+  plant(installed);
+
+  // The command, with no package behind it in the archive.
+  const bare = join(home, "Bare.app");
+  plant(join(bare, "Contents", "Resources", "runtime", "cli", "bin", "dsh"));
+  process.env.DSH_DESKTOP_APP = bare;
+  assert.equal(resolveDshScript(), installed);
+
+  // The package, with no command to run it.
+  process.env.DSH_DESKTOP_APP = join(home, "Silent.app");
+  writeAsar(join(home, "Silent.app", "Contents", "Resources", "app.asar"), {
+    "dsh/node_modules/@deepseek-ai/dsh/lib/bin.js": "// the app's dsh\n",
+  });
+  assert.equal(resolveDshScript(), installed);
+});
+
+test("the command the app offers to install stands for the app, from PATH and from DSH_BIN", () => {
+  const { home, pathDir } = fakeHome();
+  const app = join(home, "Applications", DESKTOP_APP);
+  const { launcher } = plantDesktopApp(app);
+  // The app links `dsh` into a bin directory; resolving follows the link,
+  // and the link's target names the app by its real path.
+  const real = realpathSync(app);
+  const script = join(real, "Contents", "Resources", "app.asar", "dsh", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
+  symlinkSync(launcher, join(pathDir, "dsh"));
+  assert.equal(resolveDshScript(), script);
+  assert.equal(desktopAppOf(script), real);
+
+  process.env.DSH_BIN = join(pathDir, "dsh");
+  assert.equal(resolveDshScript(), script);
+});
+
+test("the app's preset patch and package manifest are read out of its archive", () => {
+  const { home } = fakeHome();
+  const { script, archive } = plantDesktopApp(join(home, "Applications", DESKTOP_APP), {
+    "dsh/node_modules/@deepseek-ai/dsh-web-app/presets/standard.patch.yml": "# standard\n",
+    "dsh/node_modules/@deepseek-ai/dsh-tool-cordis/package.json": JSON.stringify({
+      exports: { ".": "./lib/index.js", "./host": "./lib/types/host.js" },
+    }),
+  });
+  const scope = join(archive, "dsh", "node_modules", "@deepseek-ai");
+
+  // The app keeps every package flat in its archive, as an npx cache does.
+  assert.equal(webPresetPatchPath(script, "standard"), join(scope, "dsh-web-app", "presets", "standard.patch.yml"));
+  assert.equal(webPresetPatchPath(script, "ptc"), join(scope, "dsh-web-app", "presets", "ptc.patch.yml"));
+  assert.equal(hasInspectRow(agentPresetIntegrationPatch(script)), true);
 });
