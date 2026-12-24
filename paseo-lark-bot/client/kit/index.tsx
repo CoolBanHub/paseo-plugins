@@ -1044,12 +1044,19 @@ export function Notice({
   icon,
   children,
   action,
+  announce = true,
 }: {
   tone: "info" | "success" | "warning" | "danger";
   icon?: string;
   children: ReactNode;
   /** At most one, on the right. */
   action?: ReactNode;
+  /**
+   * Whether a screen reader reads the notice as it appears. Off for a line
+   * that turns up on its own again and again (an accounting row per model
+   * request), which is read when the person comes to it, like any other row.
+   */
+  announce?: boolean;
 }) {
   const c = useKit();
   const bar = tone === "success" ? c.success : tone === "warning" ? c.warning : tone === "danger" ? c.danger : c.accent;
@@ -1062,8 +1069,8 @@ export function Notice({
   return (
     // Announced by screen readers as it appears: a problem at once, anything else when idle.
     <View
-      accessibilityRole={tone === "danger" ? "alert" : undefined}
-      accessibilityLiveRegion={tone === "danger" ? "assertive" : "polite"}
+      accessibilityRole={announce && tone === "danger" ? "alert" : undefined}
+      accessibilityLiveRegion={announce ? (tone === "danger" ? "assertive" : "polite") : undefined}
       style={{ flexDirection: "row", alignItems: "stretch", alignSelf: "stretch" }}
     >
       <View style={{ width: 2, borderTopLeftRadius: radius.tag, borderBottomLeftRadius: radius.tag, backgroundColor: bar }} />
