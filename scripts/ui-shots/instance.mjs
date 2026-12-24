@@ -105,7 +105,7 @@ export function pluginsOf(place) {
  * absolute path — and the variable their fixture leaves that points them at a fake instead. Such
  * a plugin is loaded the moment the daemon starts, and would start the real program then.
  */
-export const OUT_OF_REACH = { zcode: "ZCODE_CLI_PATH" };
+export const OUT_OF_REACH = { zcode: "ZCODE_CLI_PATH", dsh: "DSH_DESKTOP_APP" };
 
 /**
  * Why the instance must not start yet: a plugin that reaches past the fake HOME is to be loaded,

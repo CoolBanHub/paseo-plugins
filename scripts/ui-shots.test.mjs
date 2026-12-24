@@ -188,26 +188,33 @@ test("隔离的环境里，隔离靠的那几个值压在最上面：夹具那�
   assert.equal(env.ZCODE_CLI_PATH, "/nowhere/zcode.cjs");
 });
 
-test("加载着 zcode 的实例没有它的假程序就不启动：一启动，这个插件就会去启动这台机器上真的 ZCode", async (t) => {
+test("加载着 zcode 或 dsh 的实例没有它们的假程序就不启动：一启动，这两个插件就会去启动这台机器上真的程序", async (t) => {
   const place = instance(t);
   mkdirSync(join(place.dir, "paseo-dsh"));
   mkdirSync(join(place.dir, "paseo-zcode"));
-  // A plugin that finds its program under the fake HOME, or on the instance's PATH, needs nothing left for it.
-  init(place, [{ id: "dsh", path: join(place.dir, "paseo-dsh") }]);
-  assert.equal(missingFake(place), null);
-  init(place, [{ id: "dsh", path: join(place.dir, "paseo-dsh") }, { id: "zcode", path: join(place.dir, "paseo-zcode") }]);
-  assert.match(missingFake(place), /config\.json 里加载着 zcode，实例里却没有它的假程序.*seed --fixture zcode/);
-  // Refused before anything is started, and it says what to do.
-  await assert.rejects(start(place, { paseo: "/tools/paseo", node: "/node/bin", chrome: "/nowhere/Chrome" }), /加载着 zcode.*seed --fixture zcode/);
-  assert.equal(existsSync(place.chromePid), false);
+  // The dsh plugin looks for the desktop app at /Applications, and starts the dsh it finds there; nothing is left for it.
+  const dsh = { id: "dsh", path: join(place.dir, "paseo-dsh") };
+  const zcode = { id: "zcode", path: join(place.dir, "paseo-zcode") };
+  init(place, [dsh]);
+  assert.match(missingFake(place), /config\.json 里加载着 dsh，实例里却没有它的假程序.*seed --fixture dsh/);
   // A variable that names nothing is as good as none.
+  addEnv(place, { DSH_DESKTOP_APP: join(place.dir, "no-such-app") });
+  assert.match(missingFake(place), /加载着 dsh/);
+  // Both loaded, each is asked for by name, with the fixture that builds its fake.
+  init(place, [dsh, zcode]);
+  assert.match(missingFake(place), /config\.json 里加载着 zcode、dsh，实例里却没有它的假程序.*seed --fixture zcode --fixture dsh/);
+  // Refused before anything is started, and it says what to do.
+  await assert.rejects(start(place, { paseo: "/tools/paseo", node: "/node/bin", chrome: "/nowhere/Chrome" }), /加载着 zcode、dsh.*seed --fixture zcode --fixture dsh/);
+  assert.equal(existsSync(place.chromePid), false);
   addEnv(place, { ZCODE_CLI_PATH: join(place.bin, "nowhere.cjs") });
-  assert.match(missingFake(place), /加载着 zcode/);
-  // Seeded, it may start; seeded over with another fixture, the fake is gone again and it may not.
-  seed(place, ["zcode"]);
-  assert.equal(missingFake(place), null);
+  assert.match(missingFake(place), /加载着 zcode、dsh/);
+  // Seeded, each may start; seeded over with another fixture, its fake is gone again and it may not.
   seed(place, ["dsh"]);
   assert.match(missingFake(place), /加载着 zcode/);
+  seed(place, ["zcode"]);
+  assert.match(missingFake(place), /加载着 dsh/);
+  seed(place, ["dsh", "zcode"]);
+  assert.equal(missingFake(place), null);
 });
 
 test("假数据：点名的才建，叫不上名字的就拒绝，拒绝在清掉和动手之前；上一轮留下的假程序和环境变量先清掉，这一轮没点名的不留给实例", (t) => {
@@ -223,16 +230,16 @@ test("假数据：点名的才建，叫不上名字的就拒绝，拒绝在清�
   addEnv(place, { LEFT_OVER: "1" });
   assert.match(seed(place, ["dsh"])[0], /13 个上报过的，4 个关着/);
   assert.deepEqual(readdirSync(place.bin), []);
-  assert.equal(existsSync(place.envFile), false);
-  assert.deepEqual(extraEnv(place), {});
-  assert.deepEqual(Object.keys(isolatedEnv(place, { paseo: "/tools", node: "/node/bin" })).sort(), ["GIT_ASKPASS", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "HOME", "LANG", "PASEO_HOME", "PATH", "SHELL", "TMPDIR"]);
+  // The one variable the dsh fixture asks for names the stand-in it built; the one left over is gone.
+  assert.deepEqual(extraEnv(place), { DSH_DESKTOP_APP: join(place.fakeHome, "Applications", "DeepSeek Harness.app") });
+  assert.deepEqual(Object.keys(isolatedEnv(place, { paseo: "/tools", node: "/node/bin" })).sort(), ["DSH_DESKTOP_APP", "GIT_ASKPASS", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "HOME", "LANG", "PASEO_HOME", "PATH", "SHELL", "TMPDIR"]);
   // …and the clearing is the fixture's own to do, not something left to whoever calls it.
   writeFileSync(join(place.bin, "left-over"), "");
   clearFakes(place);
   assert.deepEqual(readdirSync(place.bin), []);
 });
 
-test("三个插件的假数据各建各的，都在实例目录里：飞书有假的 lark-cli，zcode 的环境把它的程序指到假的上", (t) => {
+test("三个插件的假数据各建各的，都在实例目录里：飞书有假的 lark-cli，zcode 和 dsh 的环境把它们各自要启动的程序指到假的上", (t) => {
   const place = instance(t);
   seed(place, ["lark-bot", "dsh", "zcode"]);
   const env = isolatedEnv(place, { paseo: "/tools", node: "/node/bin" });
@@ -250,6 +257,15 @@ test("三个插件的假数据各建各的，都在实例目录里：飞书有�
   // The keys of the accounts are not keys.
   const providers = readFileSync(join(place.fakeHome, ".zcode/v2/provider_config.json"), "utf8");
   assert.equal((providers.match(/not-a-real-key-[abc]{32}/g) ?? []).length, 3);
+  // The dsh plugin does the same for the desktop app at /Applications. Its stand-in carries a real archive, which is
+  // what the Electron host reads a path into: two pickles, the index behind them, the files behind that.
+  const app = join(place.fakeHome, "Applications", "DeepSeek Harness.app");
+  assert.equal(env.DSH_DESKTOP_APP, app);
+  assert.equal(existsSync(join(app, "Contents", "Resources", "runtime", "cli", "bin", "dsh")), true);
+  const archive = readFileSync(join(app, "Contents", "Resources", "app.asar"));
+  assert.equal(archive.readUInt32LE(0), 4);
+  const index = JSON.parse(archive.subarray(16, 16 + archive.readUInt32LE(12)).toString("utf8"));
+  assert.deepEqual(Object.keys(index.files.dsh.files["node_modules"].files["@deepseek-ai"].files.dsh.files), ["lib", "package.json"]);
   // Each fixture removes only what it wrote: the others' files are still there after it ran again.
   seed(place, ["dsh"]);
   assert.equal(existsSync(join(place.fakeHome, ".zcode/v2/provider_config.json")), true);

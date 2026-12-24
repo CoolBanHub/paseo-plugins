@@ -128,21 +128,24 @@ export default {
 | --- | --- | --- |
 | `demo-shop` | Git 面板 | 假 HOME 里的 git 身份和几个仓库（见 `fixtures/demo-shop.mjs`）；主克隆的 origin 指向一个没人应的回环端口 |
 | `lark-bot` | 飞书机器人中心 | 设置里开着监听、绑了两个群；假的 `lark-cli` |
-| `dsh` | dsh 的 Skills 页 | 实例里的一份 `skills.json`：会话上报过的技能和开关位置。不需要 dsh 程序 |
+| `dsh` | dsh 的 Skills 页 | 实例里的一份 `skills.json`：会话上报过的技能和开关位置；假 HOME 里的假桌面应用（带真的 `app.asar`） |
 | `zcode` | zcode 的三个设置页 | 假 HOME 里的技能目录、三个套餐账号；假的 app-server |
 
 插件要跟外面的程序打交道时，给它一个假的，不让它跑到真的：
 
 - **PATH 上只有 `<目录>/bin` 和系统目录。** `bin` 里是 `paseo`、`node` 两个链接（工具每次交出实例的环境时都确保它们在）和夹具放的假程序。`paseo`、`node` 所在的那两个目录不放进 PATH：开发机上它们里面还有别的程序（别的智能体的命令行就在其中），插件按 PATH 找就会找到真的。所以假程序的名字别取 `paseo`、`node`。
 - **`<目录>/env.json`。** 夹具用它给实例加环境变量（`addEnv`），比如插件自己认的那个「程序在哪」的变量。隔离靠的那几个（`HOME`、`PASEO_HOME`、`PATH`、`TMPDIR` 等）不能给，名字要像环境变量，值只能是文字。
-- **两者都在守护进程启动时才生效。** `run` 本来就是先 `seed` 再 `start`；手动走 `init`、`seed`、`use`、`start` 时别忘了 `seed`。忘了的后果分两种：别的插件只是页面和有假数据时不一样；像 zcode 这样会到假的 HOME 外面去找程序的，`start` 直接拒绝（见下面）。
+- **两者都在守护进程启动时才生效。** `run` 本来就是先 `seed` 再 `start`；手动走 `init`、`seed`、`use`、`start` 时别忘了 `seed`。忘了的后果分两种：别的插件只是页面和有假数据时不一样；像 zcode、dsh 这样会到假的 HOME 外面去找程序的，`start` 直接拒绝（见下面）。
 
 **给 zcode 写导览一定要经过 `zcode` 这份假数据。** 这个插件找它的程序时，除了环境变量还会去 `/Applications/ZCode.app/…` 这个假 HOME 管不到的绝对路径；装了 ZCode 桌面版的机器上，插件一加载、界面一连上就会去启动真的，Skills 页更是每读一次启动一次。`ZCODE_CLI_PATH` 指到一个存在的文件，它才不再往下找。所以 `start` 先看一眼：加载着 zcode，`ZCODE_CLI_PATH` 却没设、或者指的文件不在，就不启动，并说该建哪份假数据。哪些插件要这样看着，记在 `instance.mjs` 的 `OUT_OF_REACH` 里。
+
+**给 dsh 写导览同样一定要经过 `dsh` 这份假数据。** 这个插件默认先找 `/Applications/DeepSeek Harness.app`，也是假 HOME 管不到的绝对路径；装了这个应用的机器上，插件一加载、界面一连上就会去启动它里面的 dsh。`DSH_DESKTOP_APP` 指到一个在的应用包，它才不去看 `/Applications`——所以假数据里的假桌面应用得真的建出来，指向一个不存在的路径不算。假应用里的 `app.asar` 要是真的归档：插件的宿主是 Electron，只认归档，一个只是叫 `app.asar` 的文件夹它读不出来。它还会去看 `/opt/homebrew` 和 `/usr/local` 下的全局安装，这两处装了 dsh 的机器上，实例会启动那一份。
 
 假的程序只回答「看页面」用得上的那几条，其余一律报错：
 
 - `lark-cli`（`fixtures/bin/lark-cli.mjs`）：版本、当前应用、群列表、群成员；`event consume` 说一声就绪然后干等，事件永远不来。发消息、建应用、登录都做不到。
 - `zcode app-server`（`fixtures/bin/zcode-app-server.cjs`）：只答应 `skills/referenceCatalog`，读旁边的 `zcode-catalog.json`；别的都说没这个方法。每次启动和每个请求记在 `<目录>/bin/zcode-app-server.log`。
+- dsh 的替身（由 `fixtures/dsh.mjs` 建在假 HOME 里，不放进 `bin`）：桌面应用的启动脚本和归档里的 `bin.js` 都是一启动就退出，什么都不答。
 
 ## 隔离实例
 
