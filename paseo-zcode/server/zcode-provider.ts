@@ -968,6 +968,8 @@ function buildToolDetail(name: string, input: Record<string, unknown> | undefine
         description: typeof i.description === "string" ? i.description : undefined,
         log: "",
       };
+    case "TodoWrite":
+      return todoWriteDetail(input);
     case ASK_USER_QUESTION:
       return askUserQuestionDetail(input);
     default:
@@ -977,6 +979,26 @@ function buildToolDetail(name: string, input: Record<string, unknown> | undefine
 
 /** The tool ZCode pauses on to ask the user; its call waits for `interaction/requestUserInput`. */
 const ASK_USER_QUESTION = "AskUserQuestion";
+
+/**
+ * The row of a TodoWrite call: the list it wrote. The native todo item shows
+ * the list as it stands now, once ZCode has filed the call, so the row is
+ * where what one call wrote stays. Its label counts the list rather than
+ * naming the tool again.
+ */
+function todoWriteDetail(input: Record<string, unknown> | undefined): ProviderToolCallDetail {
+  const list = input?.todos;
+  if (!Array.isArray(list)) return { type: "plain_text", label: "TodoWrite" };
+  const todos = list.filter((todo): todo is Record<string, unknown> => !!todo && typeof todo === "object");
+  const text = todos.map((todo) => {
+    const mark = todo.status === "completed" ? "x" : todo.status === "in_progress" ? ">" : " ";
+    return `- [${mark}] ${String(todo.content ?? "")}`;
+  }).join("\n");
+  const completed = todos.filter((todo) => todo.status === "completed").length;
+  return text
+    ? { type: "plain_text", label: `已完成 ${completed}/${todos.length}`, text }
+    : { type: "plain_text", label: "TodoWrite", text: "（空列表）" };
+}
 
 /** The questions of an AskUserQuestion call, from whichever frame carried its input. */
 function askUserQuestions(input: Record<string, unknown> | undefined): Array<Record<string, unknown>> {

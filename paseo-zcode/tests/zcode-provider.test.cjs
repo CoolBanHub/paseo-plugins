@@ -845,6 +845,76 @@ test("ZCode todo snapshots and TodoWrite updates reach the Paseo timeline", asyn
   ]);
 });
 
+test("a TodoWrite row lists what the call wrote, running and settled", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = zcodeSessionOf(f);
+  const todos = [
+    { content: "摸清应用自带 CLI 的入口与运行时", status: "completed", priority: "high" },
+    { content: "按仓库规范创建 worktree 与任务分支", status: "in_progress", priority: "high" },
+    { content: "同步文档", status: "pending", priority: "medium" },
+  ];
+  const detail = {
+    type: "plain_text", label: "已完成 1/3",
+    text: "- [x] 摸清应用自带 CLI 的入口与运行时\n- [>] 按仓库规范创建 worktree 与任务分支\n- [ ] 同步文档",
+  };
+  const row = (id) => f.events.filter((event) => event.type === "timeline.item" && event.item.id === id).at(-1)?.item;
+
+  // The model names the call with the whole list, so the row is readable before the call settles.
+  f.sessionEvent({
+    type: "model.streaming", sessionId, turnId: "turn-todo",
+    payload: { kind: "tool_call", toolCallId: "call-todo", toolName: "TodoWrite", input: { todos } },
+  });
+  assert.deepEqual(row("call-todo"), {
+    type: "tool_call", id: "call-todo", callId: "call-todo", name: "TodoWrite", status: "running", error: null, detail,
+  });
+
+  // The line ZCode reports back to the model is not the list; the row keeps the list.
+  f.sessionEvent({
+    type: "tool.updated", sessionId, turnId: "turn-todo",
+    payload: { kind: "result", toolCallId: "call-todo", result: { success: true, content: "Todos updated" } },
+  });
+  assert.deepEqual(row("call-todo"), {
+    type: "tool_call", id: "call-todo", callId: "call-todo", name: "TodoWrite", status: "completed", error: null, detail,
+  });
+
+  // A failed call stays a row with its error, beside the list it meant to write.
+  f.sessionEvent({
+    type: "model.streaming", sessionId, turnId: "turn-todo",
+    payload: { kind: "tool_call", toolCallId: "call-todo-2", toolName: "TodoWrite", input: { todos } },
+  });
+  f.sessionEvent({
+    type: "tool.updated", sessionId, turnId: "turn-todo",
+    payload: { kind: "result", toolCallId: "call-todo-2", result: { success: false, content: "todo list is read-only" } },
+  });
+  assert.deepEqual(row("call-todo-2"), {
+    type: "tool_call", id: "call-todo-2", callId: "call-todo-2", name: "TodoWrite", status: "failed", error: "todo list is read-only", detail,
+  });
+});
+
+test("a replayed TodoWrite row lists what the call wrote", () => {
+  const todos = [{ content: "清理临时文件", status: "completed", priority: "high" }];
+  const detail = { type: "plain_text", label: "已完成 1/1", text: "- [x] 清理临时文件" };
+  const rows = zcodeHistoryTimelineItems([{
+    info: { role: "assistant", messageId: "msg_a1", semantics: { transcriptVisibility: "visible" } },
+    parts: [
+      // What the session store keeps of a call: its input and the line it gave the model.
+      { type: "tool", tool: "TodoWrite", callId: "call-todo", state: { status: "completed", input: { todos }, output: "Todos updated" } },
+      // Clearing the list is a call too, and says so rather than showing no details.
+      { type: "tool", tool: "TodoWrite", callId: "call-clear", state: { status: "completed", input: { todos: [] }, output: "Todos updated" } },
+      { type: "tool", tool: "TodoWrite", callId: "call-failed", state: { status: "error", input: { todos }, error: "boom" } },
+      // A call the store keeps without its input has nothing to list but its name.
+      { type: "tool", tool: "TodoWrite", callId: "call-opaque" },
+    ],
+  }], "sess_x");
+  assert.deepEqual(rows.map((row) => [row.id, row.status, row.error, row.detail]), [
+    ["call-todo", "completed", null, detail],
+    ["call-clear", "completed", null, { type: "plain_text", label: "TodoWrite", text: "（空列表）" }],
+    ["call-failed", "failed", "boom", detail],
+    ["call-opaque", "completed", null, { type: "plain_text", label: "TodoWrite" }],
+  ]);
+});
+
 test("ZCode background terminal lifecycle is mirrored as a shell tool call", async (t) => {
   const f = await fixture(t);
   await f.open({ model: BINGLM });

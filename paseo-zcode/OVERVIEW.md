@@ -378,7 +378,9 @@ local ZCode sessions are listed in Paseo's session picker.
   Plan mode follows the official `session.updated` event's `planEnabled` flag;
   ZCode snapshots report the underlying permission mode.
 - ZCode todo snapshots and background terminal lifecycle events are mirrored
-  into Paseo's todo and shell-call timeline items. Paseo's provider timeline
+  into Paseo's todo and shell-call timeline items. A `TodoWrite` call's tool
+  row lists what that call wrote, with the count of it completed as its
+  label; the todo item shows the list as it stands. Paseo's provider timeline
   does not expose the per-process stop control shown in ZCode's own panel.
   A background task (including a shell command ZCode moved to the background
   after its timeout) is forwarded once per lifecycle state: ZCode keeps ended
