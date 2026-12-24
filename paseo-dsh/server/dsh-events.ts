@@ -205,29 +205,51 @@ export function isDshPromptEcho(item: ProviderTimelineItem): boolean {
   return item.type === "user_message" && typeof item.id === "string" && item.id.startsWith(PROMPT_ECHO_PREFIX);
 }
 
-function compactionUpdate(kind: string, data: Record<string, unknown>): AcpVendorUpdate[] {
+/**
+ * Compactions whose start was mirrored but whose end has not come yet, by
+ * Paseo session and dsh's compaction id, holding the token count the summary
+ * reported.
+ */
+const openCompactions = new Map<string, number | undefined>();
+
+/**
+ * Paseo closes only the newest loading compaction row, so a compaction must
+ * open exactly one. The summary used to open a second row that nothing ever
+ * closed, and it stayed on 正在压缩 forever; its token count rides on the
+ * completed row instead.
+ */
+function compactionUpdate(sessionId: string, kind: string, data: Record<string, unknown>): AcpVendorUpdate[] {
   const compactionId = text(data.compactionId);
   if (!compactionId) return [];
+  const key = `${sessionId}:${compactionId}`;
   const id = `dsh:compaction:${compactionId}`;
   const trigger = data.sourceCommandId === undefined ? "auto" : "manual";
+  const preTokens = typeof data.shadowedTokenCount === "number" ? data.shadowedTokenCount : undefined;
   if (kind === "compaction-start") {
+    if (openCompactions.has(key)) return [];
+    openCompactions.set(key, undefined);
     return [{
       type: "timeline",
       item: { type: "compaction", id, status: "loading", trigger },
     }];
   }
   if (kind === "compaction-summary") {
-    const preTokens = typeof data.shadowedTokenCount === "number" ? data.shadowedTokenCount : undefined;
-    return [{
+    // The connector attached after the start: the summary is its first sign
+    // that a compaction is running.
+    const opened = openCompactions.has(key);
+    openCompactions.set(key, preTokens);
+    return opened ? [] : [{
       type: "timeline",
       item: { type: "compaction", id, status: "loading", trigger, ...(preTokens ? { preTokens } : {}) },
     }];
   }
   if (kind === "compaction-end") {
+    const shadowed = openCompactions.get(key);
+    openCompactions.delete(key);
     const error = text(data.error);
     const updates: AcpVendorUpdate[] = [{
       type: "timeline",
-      item: { type: "compaction", id, status: "completed", trigger },
+      item: { type: "compaction", id, status: "completed", trigger, ...(shadowed ? { preTokens: shadowed } : {}) },
     }];
     if (error) updates.push(notice(`dsh:compaction-error:${compactionId}`, "warning", "上下文压缩失败", error));
     return updates;
@@ -420,7 +442,7 @@ export function dshEventUpdates(
     case "compaction-start":
     case "compaction-summary":
     case "compaction-end":
-      return compactionUpdate(kind, data);
+      return compactionUpdate(sessionId, kind, data);
     case "job-registered":
     case "job-settled":
       return jobUpdate(kind, data);

@@ -23,16 +23,50 @@ test("model retries become warning notices", () => {
   }
 });
 
-test("compaction events become native compaction items", () => {
-  const start = map("compaction-start", { compactionId: "c1", sourceCommandId: "cmd" });
+test("compaction events become one loading item that the end completes", () => {
+  // The shapes dsh 4 wrote for a `/compact` run from Paseo.
+  const start = map("compaction-start", { compactionId: "c1", sourceCommandId: "cmd-1", turn: null });
   assert.deepEqual(start, [{
     type: "timeline",
     item: { type: "compaction", id: "dsh:compaction:c1", status: "loading", trigger: "manual" },
   }]);
-  const summary = map("compaction-summary", { compactionId: "c1", shadowedTokenCount: 1234 });
-  assert.equal(summary[0]?.type === "timeline" && summary[0].item.type, "compaction");
-  const end = map("compaction-end", { compactionId: "c1" });
-  assert.equal(end[0]?.type === "timeline" && end[0].item.type === "compaction" && end[0].item.status, "completed");
+  // Paseo closes only the newest loading row: a second one would stay on 正在压缩 forever.
+  const summary = map("compaction-summary", { compactionId: "c1", sourceCommandId: "cmd-1", shadowedTokenCount: 2242 });
+  assert.deepEqual(summary, []);
+  const end = map("compaction-end", { compactionId: "c1", sourceCommandId: "cmd-1", turn: null });
+  assert.deepEqual(end, [{
+    type: "timeline",
+    item: { type: "compaction", id: "dsh:compaction:c1", status: "completed", trigger: "manual", preTokens: 2242 },
+  }]);
+  // Settled compactions are forgotten: the same id in another session is its own.
+  const elsewhere = dshEventUpdates(DSH_EVENT_METHOD, {
+    kind: "compaction-start", data: { compactionId: "c1", turn: 1 },
+  }, "other-session") ?? [];
+  assert.deepEqual(elsewhere, [{
+    type: "timeline",
+    item: { type: "compaction", id: "dsh:compaction:c1", status: "loading", trigger: "auto" },
+  }]);
+});
+
+test("a compaction whose start was not mirrored opens its row at the summary", () => {
+  const summary = map("compaction-summary", { compactionId: "c2", shadowedTokenCount: 2000 });
+  assert.deepEqual(summary, [{
+    type: "timeline",
+    item: { type: "compaction", id: "dsh:compaction:c2", status: "loading", trigger: "auto", preTokens: 2000 },
+  }]);
+  const end = map("compaction-end", { compactionId: "c2" });
+  const item = end[0]?.type === "timeline" ? end[0].item : undefined;
+  assert.equal(item?.type === "compaction" && item.status, "completed");
+  assert.equal(item?.type === "compaction" && item.preTokens, 2000);
+});
+
+test("a failed compaction completes its row and says why", () => {
+  map("compaction-start", { compactionId: "c3", turn: 1 });
+  const end = map("compaction-end", { compactionId: "c3", turn: 1, error: "provider overflow" });
+  assert.deepEqual(end.map((update) => update.type), ["timeline", "notice"]);
+  const item = end[0]?.type === "timeline" ? end[0].item : undefined;
+  assert.equal(item?.type === "compaction" && item.status, "completed");
+  assert.equal(end[1]?.type === "notice" && end[1].notice.description, "provider overflow");
 });
 
 test("background jobs become shell rows with their status", () => {

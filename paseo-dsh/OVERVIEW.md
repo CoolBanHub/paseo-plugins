@@ -402,8 +402,10 @@ root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
 - Retries and compaction surface as they happen: `llm/retry` becomes a
   warning notice (with the failure's stable code mapped to a short Chinese
   explanation), and `compaction/start|summary|end` becomes Paseo's native
-  compaction timeline item with manual/auto attribution and pre-compaction
-  token counts.
+  compaction timeline item with manual/auto attribution. The start opens one
+  loading row and the end completes it with the pre-compaction token count the
+  summary reported: Paseo closes only the newest loading row, so the summary
+  no longer opens a second one that would keep spinning.
 - Failed turns surface in Paseo: dsh's ACP bridge reports every failed turn
   as a normal `end_turn`, so the connector mirrors `turn/end` reasons and
   renders errors (quota, context window, credentials, rate limit — see
