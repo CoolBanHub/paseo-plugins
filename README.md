@@ -11,6 +11,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 | [`paseo-zcode/`](paseo-zcode/) | `zcode` | 通过本地 `zcode app-server --stdio` 协议把 ZCode（GLM）接入 Paseo，会话与桌面端共享，工具读取的图片直接显示在时间线里；附带智谱 Coding Plan 配额的用量展示，以及可选的额度用完自动切换账号（默认关闭）；同一个人配了几个 Coding Plan 账号时，模型列表里的「自动/GLM-x」由插件按剩余额度代选账号，不用自己挑；输入框的 Features 面板里可按会话开关「注入 Skills」，并在 Skills 列表里查看、逐个启停 skills（逐个启停写入 ZCode 配置，桌面端同步生效） | macOS + ZCode 桌面端（`zcode login`）；Coding Plan 以 API Key 接入 |
 | [`paseo-lark-bot/`](paseo-lark-bot/) | `lark-bot` | 飞书群机器人接入 Paseo：按会话绑定 provider，群里 @ 机器人（或单聊直发）即由对应智能体处理并以话题回复返回；支持话题内命令、进度卡片、附件回传、定时任务、可配置的完成 @ 提醒、按会话生效的 `/remember` 纠正记忆、限时只读的访客协作，以及把群话题登记到多维表格的问题跟踪台账（未 @ 也采集，验收/发布分离，可按会话把话题聊天全文同步进记录），权限请求默认只在 Paseo 内处理，可选用通知到群 | `lark-cli`（长连接事件订阅 + 机器人入群，详见 OVERVIEW） |
 | [`paseo-claude-models/`](paseo-claude-models/) | `claude-models` | 把自有 API Key 的模型（DeepSeek、GLM、Kimi、通义千问及任意 Anthropic / OpenAI 兼容端点）注入 Claude provider 的模型选择器：会话经内置本机代理桥按所选模型路由到对应厂商，Anthropic 协议直通、OpenAI Chat 协议自动转换 | 各厂商 API Key（或自建 vLLM / Ollama 等端点）、Claude provider 可用 |
+| [`paseo-token-usage/`](paseo-token-usage/) | `token-usage` | 给 Paseo 内置的 Claude Code 和 Codex 会话加上「Token 用量」时间线行，和 ZCode、dsh 会话里的那一行一样：每次模型请求记一行输入、缓存读写、输出和生成速度。在 Paseo 和 provider 的命令之间挂一个透明的计数进程读出来，两个 provider 各有开关 | macOS / Linux；Claude、Codex provider 可用；按本地目录添加 |
 
 每个插件目录内都有各自的 `OVERVIEW.md`，详细说明架构、能力边界、环境要求与已知限制。
 
@@ -25,6 +26,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 | [paseo-dsh/](paseo-dsh/) | `dsh` | dsh (DeepSeek) | `>=0.18.2` | `0.18.2` | `>=22.15.0` |
 | [paseo-git/](paseo-git/) | `git-manager` | Git 管理 | `>=0.18.2` | `0.18.2` | — |
 | [paseo-lark-bot/](paseo-lark-bot/) | `lark-bot` | 飞书机器人 | `>=0.18.2` | `0.18.2` | — |
+| [paseo-token-usage/](paseo-token-usage/) | `token-usage` | Claude / Codex Token 用量 | `>=0.18.2` | `0.18.2` | — |
 | [paseo-zcode/](paseo-zcode/) | `zcode` | ZCode（GLM） | `>=0.18.2` | `0.18.2` | — |
 <!-- plugin-requirements:end -->
 
@@ -32,7 +34,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 
 ## 安装
 
-在 Paseo 中把这些目录作为本地插件添加（Paseo 设置 > Plugins > 添加本地插件，指向对应插件目录），或直接把本仓库克隆到 Paseo 的插件目录。插件 ID 分别为 `dsh`、`git-manager`、`zcode`、`lark-bot`、`claude-models`。
+在 Paseo 中把这些目录作为本地插件添加（Paseo 设置 > Plugins > 添加本地插件，指向对应插件目录），或直接把本仓库克隆到 Paseo 的插件目录。插件 ID 分别为 `dsh`、`git-manager`、`zcode`、`lark-bot`、`claude-models`、`token-usage`。`token-usage` 只能按本地目录添加：守护进程要读它目录里的计数程序。
 
 ## 开发
 
@@ -41,7 +43,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 每个插件是独立的 npm 包，在各自目录内安装依赖并开发：
 
 ```bash
-cd paseo-dsh   # 或 paseo-git / paseo-zcode / paseo-lark-bot / paseo-claude-models
+cd paseo-dsh   # 或 paseo-git / paseo-zcode / paseo-lark-bot / paseo-claude-models / paseo-token-usage
 npm install
 npm test          # 回归测试（git 插件使用临时目录内的真实 git 仓库作为 fixture）
 npm run typecheck # TypeScript 检查
@@ -77,6 +79,7 @@ echo "refs/heads/main $(git rev-parse HEAD) refs/heads/main $(git rev-parse orig
 - `dsh`：每个会话对应一个 `dsh --profile acp` 子进程，reload 会中断进行中的 dsh 回合；会话由 dsh 持久化，重新打开可接着聊。建议避开活跃会话；
 - `lark-bot`：reload 会重启事件监听并中断所有进行中的轮次等待，不影响 Paseo 里已有的智能体会话；
 - `claude-models`：reload 会重启本机代理桥（自动恢复端口与路由），建议避开正在流式输出的自定义模型会话；
+- `token-usage`：reload 只重启插件进程，不断 Claude / Codex 会话；开着的会话从 reload 后的下一回合起继续记 Token 用量；
 - `zcode`：reload 会断开所有进行中的 ZCode 会话，建议使用 `npm run reload:check` 检查存活智能体、`npm run reload` 安全重载（有智能体运行时、或找不到任何 ZCode 智能体无法确认状态时都会拒绝重载，后者需手动确认后直接 reload）。
 
 文档、测试或开发脚本的改动不需要 reload。
@@ -89,6 +92,7 @@ paseo-plugins/
 ├── paseo-dsh/    # dsh (DeepSeek) provider 插件
 ├── paseo-git/    # Git 管理面板插件（git-manager）
 ├── paseo-lark-bot/    # 飞书群机器人插件（lark-bot）
+├── paseo-token-usage/  # Claude / Codex 会话的 Token 用量行（token-usage）
 ├── paseo-zcode/  # ZCode (GLM) provider 插件
 └── ui-kit/       # 各插件共用的界面规范与组件（拷贝进各插件的 client/kit/）
 ```
