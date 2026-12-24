@@ -601,6 +601,10 @@ interface SessionState {
   usageSignature?: string;
   compactionId?: string;
   compactionTrigger?: "manual" | "auto";
+  /** The ZCode operation (`cmp_…`) the open marker stands for, once its event named one. */
+  compactionOperation?: string;
+  /** Tokens the compaction started from, as far as the events have said. */
+  compactionPreTokens?: number;
   goalRefreshTimer?: ReturnType<typeof setTimeout>;
   /**
    * Provider-owned Paseo turn standing in for ZCode background work (a running
@@ -1315,31 +1319,135 @@ function emitUsageContext(
   });
 }
 
-function emitCompaction(
+/** One change to a ZCode compaction operation, as `session.updated` carries it. */
+interface ZcodeCompactionUpdate {
+  operationId: string;
+  status: "started" | "retrying" | "skipped" | "completed" | "failed" | "interrupted";
+  trigger: "manual" | "auto";
+  preTokens?: number;
+  reason?: string;
+}
+
+const COMPACTION_STATUSES = new Set(["started", "retrying", "skipped", "completed", "failed", "interrupted"]);
+
+/**
+ * ZCode projects its compaction timeline onto `session.updated`: one payload
+ * per change to a `cmp_…` operation, for manual and automatic compactions
+ * alike. The `state.updated` reasons only cover the `/compact` request, which
+ * is why an automatic compaction used to pass without a row.
+ */
+function compactionUpdate(payload: Record<string, unknown>): ZcodeCompactionUpdate | undefined {
+  const operationId = typeof payload.operationId === "string" ? payload.operationId : "";
+  const status = typeof payload.status === "string" ? payload.status : "";
+  if (!operationId || !COMPACTION_STATUSES.has(status) || typeof payload.trigger !== "string") return undefined;
+  return {
+    operationId,
+    status: status as ZcodeCompactionUpdate["status"],
+    trigger: payload.trigger === "manual" ? "manual" : "auto",
+    ...(typeof payload.preCompactTokenCount === "number" ? { preTokens: payload.preCompactTokenCount } : {}),
+    ...(typeof payload.reason === "string" && payload.reason ? { reason: payload.reason } : {}),
+  };
+}
+
+function emitCompactionItem(
   emit: (event: ProviderEvent) => void,
-  state: SessionState,
+  sessionId: string,
+  id: string,
   status: "loading" | "completed",
   trigger: "manual" | "auto",
   preTokens?: number,
 ): void {
-  if (!state.compactionId) {
-    state.compactionId = `zcode:${state.paseoSessionId}:compact:${Date.now()}`;
-    state.compactionTrigger = trigger;
-  }
   emit({
     type: "timeline.item",
-    sessionId: state.paseoSessionId,
-    item: {
-      type: "compaction",
-      id: state.compactionId,
-      status,
-      trigger: state.compactionTrigger ?? trigger,
-      ...(typeof preTokens === "number" ? { preTokens } : {}),
-    },
+    sessionId,
+    item: { type: "compaction", id, status, trigger, ...(typeof preTokens === "number" ? { preTokens } : {}) },
   });
-  if (status === "completed") {
-    state.compactionId = undefined;
-    state.compactionTrigger = undefined;
+}
+
+/**
+ * Paseo closes only the newest loading compaction row, so a compaction that
+ * opens a second one leaves the first spinning forever. The `/compact`
+ * request and the timeline event both announce a manual compaction, and an
+ * automatic one announces each of its retries the same way: all of them share
+ * the marker the first announcement opened.
+ */
+function openCompaction(
+  emit: (event: ProviderEvent) => void,
+  state: SessionState,
+  trigger: "manual" | "auto",
+  preTokens?: number,
+  operation?: string,
+): void {
+  if (state.compactionId) {
+    state.compactionOperation ??= operation;
+    if (preTokens !== undefined) state.compactionPreTokens = preTokens;
+    return;
+  }
+  state.compactionId = `zcode:${state.paseoSessionId}:compact:${operation ?? Date.now()}`;
+  state.compactionTrigger = trigger;
+  state.compactionOperation = operation;
+  state.compactionPreTokens = preTokens;
+  emitCompactionItem(emit, state.paseoSessionId, state.compactionId, "loading", trigger, preTokens);
+}
+
+/** Close the open marker, if any: one its event already closed is not reported twice. */
+function closeCompaction(
+  emit: (event: ProviderEvent) => void,
+  state: SessionState,
+  trigger?: "manual" | "auto",
+  preTokens?: number,
+): void {
+  if (!state.compactionId) return;
+  emitCompactionItem(
+    emit,
+    state.paseoSessionId,
+    state.compactionId,
+    "completed",
+    trigger ?? state.compactionTrigger ?? "auto",
+    preTokens ?? state.compactionPreTokens,
+  );
+  state.compactionId = undefined;
+  state.compactionTrigger = undefined;
+  state.compactionOperation = undefined;
+  state.compactionPreTokens = undefined;
+}
+
+function applyCompactionUpdate(
+  emit: (event: ProviderEvent) => void,
+  state: SessionState,
+  update: ZcodeCompactionUpdate,
+): void {
+  if (update.status === "started" || update.status === "retrying") {
+    // A marker still open for another operation never heard its end. Close it
+    // rather than leave it spinning underneath the new one.
+    if (state.compactionId && state.compactionOperation && state.compactionOperation !== update.operationId) {
+      closeCompaction(emit, state);
+    }
+    openCompaction(emit, state, update.trigger, update.preTokens, update.operationId);
+    return;
+  }
+  if (state.compactionId) {
+    closeCompaction(emit, state, update.trigger, update.preTokens);
+  } else if (update.status === "completed") {
+    // The start was never seen (the session opened mid-compaction, or an older
+    // app-server); the finished compaction still belongs in the timeline.
+    emitCompactionItem(
+      emit,
+      state.paseoSessionId,
+      `zcode:${state.paseoSessionId}:compact:${update.operationId}`,
+      "completed",
+      update.trigger,
+      update.preTokens,
+    );
+  }
+  // What is left is a `skipped` compaction nobody opened a marker for.
+  if (update.status === "failed" || update.status === "interrupted") {
+    emitCommandNotice(
+      emit,
+      state,
+      (update.status === "interrupted" ? "上下文压缩已中断" : "上下文压缩失败") + (update.reason ? "：" + update.reason : ""),
+      "warning",
+    );
   }
 }
 
@@ -2221,18 +2329,22 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
         if (state.ready && state.catalog) emitSessionConfig(state, state.catalog);
         const reason = typeof update.reason === "string" ? update.reason : "";
         if (reason === "compact_started") {
-          emitCompaction(emit, state, "loading", state.compactionTrigger ?? "auto");
+          openCompaction(emit, state, state.compactionTrigger ?? "manual");
         } else if (reason === "session_compacted") {
-          emitCompaction(emit, state, "completed", state.compactionTrigger ?? "auto");
+          closeCompaction(emit, state);
           scheduleGoalRefresh(state);
         } else if (reason === "session_compact_failed" || reason === "session_compact_cancelled") {
-          emitCompaction(emit, state, "completed", state.compactionTrigger ?? "auto");
-          emitCommandNotice(
-            emit,
-            state,
-            reason === "session_compact_cancelled" ? "上下文压缩已取消" : "上下文压缩失败",
-            "warning",
-          );
+          // The timeline event reports the outcome first; a marker still open
+          // here means that event never came.
+          if (state.compactionId) {
+            closeCompaction(emit, state);
+            emitCommandNotice(
+              emit,
+              state,
+              reason === "session_compact_cancelled" ? "上下文压缩已取消" : "上下文压缩失败",
+              "warning",
+            );
+          }
           scheduleGoalRefresh(state);
         } else if (reason.includes("goal")) {
           scheduleGoalRefresh(state);
@@ -2931,6 +3043,8 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             break;
           }
           case "session.updated": {
+            const compaction = compactionUpdate(payload);
+            if (compaction) applyCompactionUpdate(emit, state, compaction);
             if (typeof payload.mode === "string"
               && (state.modeEventSeq === undefined || event.seq > state.modeEventSeq)) {
               state.planEnabled = payload.planEnabled === true;
@@ -3241,7 +3355,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
         emitGoal(emit, state, snapshot.session.target ?? snapshot.projection?.target);
         emitUsageContext(emit, state, snapshot.projection?.contextUsed, snapshot.projection?.contextWindow);
         if (snapshot.runtime?.activeTurnKind === "compact") {
-          emitCompaction(emit, state, "loading", state.compactionTrigger ?? "auto", snapshot.projection?.contextUsed);
+          openCompaction(emit, state, state.compactionTrigger ?? "auto", snapshot.projection?.contextUsed);
         }
         emitVisibleBackgroundJobs(state, snapshot.projection?.backgroundJobs);
         if (state.ready && state.catalog) emitSessionConfig(state, state.catalog);
@@ -3805,7 +3919,6 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
         try {
           switch (name) {
             case "compact": {
-              state.compactionTrigger = "manual";
               const response = await withSessionRevision(state, (expectedRevision) => client.requestOk("session/compact", {
                 sessionId: state.zcodeSessionId,
                 expectedRevision,
@@ -3813,7 +3926,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
               }));
               const snapshot = response.snapshot as CreateOrResumeResult | undefined;
               if (snapshot) applyOfficialState(state, snapshot);
-              emitCompaction(emit, state, "loading", "manual", snapshot?.projection?.contextUsed);
+              openCompaction(emit, state, "manual", snapshot?.projection?.contextUsed);
               emitCommandNotice(emit, state, args ? "已开始压缩会话：" + args : "已开始压缩会话");
               completePrompt(state, clientMessageId);
               return;
@@ -4905,7 +5018,7 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             emitGoal(emit, state, result.session.target ?? result.projection?.target);
             emitUsageContext(emit, state, result.projection?.contextUsed, result.projection?.contextWindow);
             if (result.runtime?.activeTurnKind === "compact") {
-              emitCompaction(emit, state, "loading", "auto", result.projection?.contextUsed);
+              openCompaction(emit, state, "auto", result.projection?.contextUsed);
             }
             emitVisibleBackgroundJobs(state, result.projection?.backgroundJobs);
             if (resuming) {

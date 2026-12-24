@@ -318,8 +318,16 @@ local ZCode sessions are listed in Paseo's session picker.
   from the snapshot feeds Paseo's context meter.
 - Compaction is visible: manual `/compact` and automatic compaction emit
   Paseo's compaction timeline item (`loading` / `completed`), and failures
-  produce a warning. History replay restores compaction markers,
-  goal-verification notices and fork notices from the persisted transcript.
+  produce a warning. ZCode projects every change of a compaction onto a
+  `session.updated` event (`started`, `retrying`, `completed`, `failed`,
+  `interrupted`, `skipped`), whichever kind it is; the `/compact` request's
+  own state updates cover only the manual kind, which is why an automatic
+  compaction used to pass without a row. A compaction opens exactly one
+  loading row, with its pre-compaction token count, and its end settles that
+  row: Paseo closes only the newest loading row, so a second one (the
+  request's and the event's, or a retry) would keep spinning. History replay
+  restores compaction markers, goal-verification notices and fork notices from
+  the persisted transcript.
 - Forked ZCode sessions (`sessionKind: "fork"`) are included in Paseo's
   session-import picker; auxiliary side chats and child sessions stay out.
   `/fork latest` or `/fork <checkpointId>` creates a fork and reports its

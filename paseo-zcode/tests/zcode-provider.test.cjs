@@ -3263,6 +3263,107 @@ test("compaction state updates render loading and completed rows", async (t) => 
   assert.equal(f.compactionItems().at(-1).item.status, "completed");
 });
 
+/**
+ * A compaction change as ZCode 0.18 projects it onto `session.updated`, with
+ * the fields left out that no reader needs. Recorded from the app-server.
+ */
+const compactionEvent = (sessionId, status, fields = {}) => ({
+  type: "session.updated", sessionId, turnId: "turn-compaction", timestamp: 1_000,
+  payload: {
+    operationId: "cmp_9e71061a-4fb5-4ef9-9f32-e7f21b7d901d",
+    messageId: "msg_my19d5cx_ca8034a6",
+    partId: "part_my19d5cx_5941a9c2",
+    status,
+    trigger: "auto",
+    phase: "mid_turn",
+    compactReason: "context_limit",
+    display: "separator",
+    preCompactTokenCount: 573961,
+    startedAt: 1798091048533,
+    ...fields,
+  },
+});
+const compactionStates = (f) => f.compactionItems().map(({ item }) => [item.status, item.trigger]);
+
+test("an automatic compaction opens one loading row that its end closes", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  f.sessionEvent(compactionEvent(sessionId, "started"));
+  assert.deepEqual(compactionStates(f), [["loading", "auto"]]);
+  // An automatic compaction repeats `started` as `retrying` on each retry.
+  // Paseo only closes the newest loading row, so a second one would spin forever.
+  f.sessionEvent(compactionEvent(sessionId, "retrying", { attempt: 2, maxAttempts: 3 }));
+  assert.deepEqual(compactionStates(f), [["loading", "auto"]]);
+  f.sessionEvent(compactionEvent(sessionId, "completed", {
+    replace: true,
+    boundaryId: "compact_07b12daa-d547-4b4b-96d1-ed6a2af47a43",
+    postCompactTokenCount: 456930,
+    truePostCompactTokenCount: 37805,
+    endedAt: 1798091187326,
+  }));
+  const items = f.compactionItems();
+  assert.deepEqual(compactionStates(f), [["loading", "auto"], ["completed", "auto"]]);
+  assert.equal(items[1].item.id, items[0].item.id, "the end settles the row the start opened");
+  assert.equal(items[1].item.preTokens, 573961);
+  assert.equal(f.notifications().length, 0, "a finished compaction is not an error");
+});
+
+test("a manual /compact shares one marker between the request and its events", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  const manual = (status, fields) => compactionEvent(sessionId, status, {
+    trigger: "manual",
+    phase: "standalone_turn",
+    compactReason: "user_requested",
+    preCompactTokenCount: 6968,
+    ...fields,
+  });
+  // The app-server announces the request while it is still being answered,
+  // then the timeline event, then the request returns.
+  f.notify({}, f.state().revision + 1, "compact_started");
+  f.sessionEvent(manual("started"));
+  await f.command("compact");
+  assert.deepEqual(compactionStates(f), [["loading", "manual"]]);
+  f.sessionEvent(manual("completed", { replace: true, postCompactTokenCount: 23885, endedAt: 1798098436619 }));
+  f.notify({}, f.state().revision + 1, "session_compacted");
+  const items = f.compactionItems();
+  assert.deepEqual(compactionStates(f), [["loading", "manual"], ["completed", "manual"]]);
+  assert.equal(items[1].item.preTokens, 6968);
+  assert.equal(f.notifications().filter(({ item }) => item.message === "已开始压缩会话").length, 1);
+});
+
+test("a failed automatic compaction closes its marker with the reason", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  f.sessionEvent(compactionEvent(sessionId, "started"));
+  f.sessionEvent(compactionEvent(sessionId, "failed", { reason: "provider overflow", endedAt: 1798091187326 }));
+  assert.deepEqual(compactionStates(f), [["loading", "auto"], ["completed", "auto"]]);
+  assert.equal(f.notifications().at(-1).item.message, "上下文压缩失败：provider overflow");
+  assert.equal(f.notifications().at(-1).item.level, "warning");
+  // The request's own failure report follows the event; the marker is already closed.
+  f.notify({}, f.state().revision + 1, "session_compact_failed");
+  assert.equal(f.compactionItems().length, 2);
+  assert.equal(f.notifications().length, 1);
+});
+
+test("a compaction that ended before its start was seen leaves a completed row, a skipped one nothing", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  // The session was opened mid-compaction (or the start was replayed over).
+  f.sessionEvent(compactionEvent(sessionId, "completed", { replace: true, endedAt: 1798091187326 }));
+  assert.deepEqual(compactionStates(f), [["completed", "auto"]]);
+  assert.equal(f.compactionItems()[0].item.preTokens, 573961);
+  f.sessionEvent(compactionEvent(sessionId, "skipped", { operationId: "cmp_other", replace: true, endedAt: 1798091190000 }));
+  assert.equal(f.compactionItems().length, 1, "nothing was compacted, so nothing is reported");
+  // A `session.updated` that merely carries an operation and a status is not a compaction.
+  f.sessionEvent({ type: "session.updated", sessionId, payload: { taskId: "task-1", operationId: "op-1", status: "running" } });
+  assert.equal(f.compactionItems().length, 1);
+});
+
 test("forked ZCode sessions appear in the import list", async (t) => {
   const f = await fixture(t);
   await f.open({ model: BINGLM });
