@@ -234,34 +234,45 @@ test("what a tap reports becomes a row in that agent's timeline", { skip: !posix
   }));
 });
 
-test("nothing is written for a switched-off provider, before a hook ran, or without a way to append", { skip: !posix }, async () => {
-  await withDirectory((directory) => withUsage(directory, {}, async (usage) => {
-    const socketPath = join(directory, "usage.sock");
-    const { paseo, appended } = fakePaseo();
-    // The plugin was reloaded and no hook has run since.
-    await report(socketPath, codexRecord(1));
-    // Switched off since the session opened.
-    await usage.saveSwitches({ claude: true, codex: false });
-    usage.rememberPaseo(paseo);
-    await report(socketPath, codexRecord(2));
-    // A Paseo whose API has no way to append to a timeline.
-    await usage.saveSwitches({ claude: true, codex: true });
-    usage.rememberPaseo({ providers: {} });
-    await report(socketPath, codexRecord(3));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.equal(appended.length, 0);
-    // The session's next turn runs a hook, which hands over the API: what its tap reports from there is written, the rest is not made up.
-    usage.rememberPaseo(paseo);
-    await report(socketPath, codexRecord(4));
-    await until(() => appended.length >= 1);
-    assert.deepEqual(appended.map(({ item }) => (item as { id: string }).id), ["token-usage:4321.a:4"]);
-  }));
+test("nothing is written for a switched-off provider, before a hook ran, or without a way to append; the last two are said", { skip: !posix }, async () => {
+  await withDirectory((directory) => {
+    const lines: string[] = [];
+    let clock = 5_000_000;
+    return withUsage(directory, { log: (line) => void lines.push(line), now: () => clock }, async (usage) => {
+      const socketPath = join(directory, "usage.sock");
+      const { paseo, appended } = fakePaseo();
+      // The plugin was reloaded and no hook has run since: said once, whatever else comes in meanwhile.
+      await report(socketPath, codexRecord(1));
+      await report(socketPath, { ...codexRecord(2), agentId: "agent-2" });
+      // Switched off since the session opened: by choice, so nothing is said.
+      await usage.saveSwitches({ claude: true, codex: false });
+      usage.rememberPaseo(paseo);
+      await report(socketPath, codexRecord(3));
+      // A Paseo whose API has no way to append to a timeline: said once the minute is over.
+      await usage.saveSwitches({ claude: true, codex: true });
+      usage.rememberPaseo({ providers: {} });
+      await report(socketPath, codexRecord(4));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(appended.length, 0);
+      assert.deepEqual(lines, [`Token 用量记不下来（agent-1）：插件重载后还没有会话跑过钩子，拿不到写入接口`]);
+      clock += 61_000;
+      await report(socketPath, codexRecord(5));
+      await until(() => lines.length >= 2);
+      assert.deepEqual(lines[1], `Token 用量记不下来（agent-1）：这个 Paseo 的接口里没有写时间线的办法`);
+      // The session's next turn runs a hook, which hands over the API: what its tap reports from there is written, the rest is not made up.
+      usage.rememberPaseo(paseo);
+      await report(socketPath, codexRecord(6));
+      await until(() => appended.length >= 1);
+      assert.deepEqual(appended.map(({ item }) => (item as { id: string }).id), ["token-usage:4321.a:6"]);
+    });
+  });
 });
 
-test("more rows than a minute allows are left out, and counted again the next minute", { skip: !posix }, async () => {
+test("more rows than a minute allows are left out and said once, and counted again the next minute", { skip: !posix }, async () => {
   await withDirectory((directory) => {
     let clock = 5_000_000;
-    return withUsage(directory, { now: () => clock }, async (usage) => {
+    const lines: string[] = [];
+    return withUsage(directory, { now: () => clock, log: (line) => void lines.push(line) }, async (usage) => {
       const { paseo, appended } = fakePaseo();
       usage.rememberPaseo(paseo);
       const socketPath = join(directory, "usage.sock");
@@ -272,6 +283,7 @@ test("more rows than a minute allows are left out, and counted again the next mi
       await until(() => appended.length >= 300);
       await new Promise((resolve) => setTimeout(resolve, 50));
       assert.equal(appended.length, 300);
+      assert.deepEqual(lines, ["Token 用量这一分钟超过了 300 行，多出的没有记"]);
       clock += 61_000;
       await report(socketPath, codexRecord(999));
       await until(() => appended.length >= 301);

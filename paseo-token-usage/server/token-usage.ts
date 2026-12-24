@@ -133,6 +133,8 @@ export class TokenUsage {
   private wrapSupport = new Map<TokenUsageProvider, { allowed: boolean; askedAt: number }>();
   private rowsAt: number[] = [];
   private lastLog: { message: string; at: number } | null = null;
+  /** When a dropped record was last said, if one was. */
+  private droppedAt: number | null = null;
   private launch: { nodePath: string; launcher: string; tap: string; socketPath: string } | null = null;
   /** The run of the checks that is on, if one is. */
   private starting: Promise<void> | null = null;
@@ -289,8 +291,18 @@ export class TokenUsage {
     if (!this.switches[record.provider]) return;
     // After a reload no hook has been run yet, so there is nothing to write through.
     const append = this.paseo === undefined ? undefined : timelineAppender(this.paseo, record.agentId);
-    if (!append) return;
-    if (!this.allowRow()) return;
+    if (this.paseo === undefined) {
+      this.sayDrop(`Token 用量记不下来（${record.agentId}）：插件重载后还没有会话跑过钩子，拿不到写入接口`);
+      return;
+    }
+    if (!append) {
+      this.sayDrop(`Token 用量记不下来（${record.agentId}）：这个 Paseo 的接口里没有写时间线的办法`);
+      return;
+    }
+    if (!this.allowRow()) {
+      this.sayDrop(`Token 用量这一分钟超过了 ${MAX_ROWS_PER_MINUTE} 行，多出的没有记`);
+      return;
+    }
     try {
       const data = tokenUsageItemDataSchema.parse({
         input: record.input,
@@ -319,5 +331,17 @@ export class TokenUsage {
     if (this.lastLog?.message === message && now - this.lastLog.at < 60_000) return;
     this.lastLog = { message, at: now };
     (this.options.log ?? ((line: string) => console.log(`[token-usage] ${line}`)))(message);
+  }
+
+  /**
+   * A record that became no row, and why: said at most once a minute, whatever
+   * the reason and whichever the session. A tap reports a few times a turn at
+   * most, so the daemon's log says which side lost the record, and no more.
+   */
+  private sayDrop(message: string): void {
+    const now = (this.options.now ?? Date.now)();
+    if (this.droppedAt !== null && now - this.droppedAt < 60_000) return;
+    this.droppedAt = now;
+    this.say(message);
   }
 }
