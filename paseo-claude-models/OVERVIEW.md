@@ -11,6 +11,7 @@
 - **会话环境**：同时设置 `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL`、`CLAUDE_CODE_SUBAGENT_MODEL`（强/快模型按 `-pro/-max` 与 `-air/-flash/-mini` 等后缀识别，可在设置里显式指定）、按真实上下文窗口设置 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` / `CLAUDE_CODE_MAX_CONTEXT_TOKENS`，并清空继承的 `ANTHROPIC_*` / `AWS_*` / `DEEPSEEK_*` / `Z_AI_*` 等凭据，避免串线。
 - **1M 长上下文**：模型 ID 末尾加 `[1m]`（如 `glm-5.3[1m]`）即 Claude Code 的 1M 窗口开关——菜单里是独立条目，转发时桥自动剥掉该标识，厂商看到的仍是原始 ID；配合该条目的上下文窗口（如 1000000）设置自动压缩阈值。
 - **会话环境变量**：每个 Provider 可配置注入会话的额外变量（如智谱的 `Z_AI_API_KEY` / `Z_AI_BASE_URL`，供官方 Claude Code 插件使用），值中 `${API_KEY}` 占位符在会话打开时替换为已保存的 Key——Key 明文永远不进 providers.json。`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` 由插件接管，不可配置。
+- **压过用户级 settings**：Claude Code 里 settings 文件（`~/.claude/settings.json`、项目内的 `.claude/settings*.json`）的 `env` 优先于进程环境变量，而 Paseo 启动 Claude Code 时会加载它们——全局设了 `ANTHROPIC_BASE_URL`（比如用切换工具把账号指到另一个网关）会把自定义模型会话整个带走，新开会话报 `model_not_found`。所以 `agent.create.before` 还把 agent 的 `providerOptions.extraArgs.settings` 指向插件数据目录里的一个设置文件（`session-settings/<id>.json`，0600；文件名记在 agent 的 `metadata.claudeModels`），每次开会话时把桥地址、会话令牌和其余会话环境写进去：`--settings` 这一级高于上述 settings 文件。用户自己配的 `--settings` 作为底稿保留，只覆盖 `env` 里会话自己设置的那些键。
 - **reload 连续性**：桥的端口与路由哈希持久化在 `bridge-state.json`；插件重载后重新绑定同一端口并恢复路由，已开的自定义模型会话继续工作（仅在途请求会失败一次）。
 
 ## 前置条件
@@ -39,6 +40,7 @@
 - **模型自动发现**：「添加模型」对话框和添加 Provider 表单里的「从端点获取」用已保存（或表单里）的 Key 请求 `GET <baseUrl>/v1/models`（OpenAI / Anthropic 兼容端点同构）；端点不提供列表（404）、Key 无效或网络不通时在对话框里说明原因并提供「重试」，也可以「手动填写」一个 ID。
 - **连通性测试**：列表每一行的「测试」按该 Provider 的端点 / 鉴权 / 已保存的 Key 与该模型 ID（自动剥掉 `[1m]`）发一条 `max_tokens=16` 的最小请求，一步验证 Key、地址与模型 ID；结果显示延迟与回复，或厂商的原始错误（401 → Key 无效、404 → 模型不存在等）。对话框里填到一半的模型也能测（用表单里填的 Key）。测试不落库、不进菜单。
 - **别名映射的默认策略**：Opus / Sonnet / FABLE 跟随会话所选模型（未命中时取厂商旗舰，按 `-pro/-max/ultra` 或首个识别），Haiku 与子代理模型取快速模型（按 `-flash/-fast/-mini/-lite/-air` 等后缀，同系优先非 `[1m]` 变体——后台任务用不上 1M 窗口）；每个 Provider 可在插件页面显式指定三者。
+- **设置文件与会话令牌**：会话令牌因此落在本机 `session-settings/` 的文件里（目录 0700、文件 0600），不进 Paseo 配置；会话关闭、归档或切回官方模型时，文件改写为不含令牌的内容（路径保持有效，Claude Code 启动时读得到）。
 - 预设端点：DeepSeek `https://api.deepseek.com/anthropic`（预置 `deepseek-v4-pro` / `deepseek-flash`，1M 窗口）、GLM `https://open.bigmodel.cn/api/anthropic`（预置 `Z_AI_API_KEY` / `Z_AI_BASE_URL` 会话变量与 `[1m]` 模型变体）、Kimi `https://api.moonshot.ai/anthropic`、通义千问 DashScope Claude Code 代理；预设只是表单初始值，端点 / 鉴权 / 模型列表 / 环境变量全部可改（厂商改模型 ID 很频繁，模型列表以用户填写为准）。
 - 同一模型 ID 被多个 Provider 列出时各出自己的菜单条目（作用域即 Provider ID，description 中的 Provider 名区分），按所选 Provider 的 Key 路由；历史无作用域 ID 解析到第一个启用的 Provider，其禁用 / 删除后自动落到下一个。
 - `count_tokens`：Anthropic 协议透传，厂商返回 404/405 或 Chat 协议时按本地估算回答。
@@ -62,6 +64,8 @@ npm run typecheck
 
 - 只注入 Claude provider 的模型选择器；Codex 菜单不支持（Codex 需要命令行分发脚本与模型目录，见 paseo-team-work 的实现）。
 - 会话中途切换到另一个自定义模型：Claude Code 可能因不认识该模型名而拒绝（`/model` 校验）；桥按请求内的 model 字段路由，能切换则生效，稳妥做法是新开会话。
+- 会话中途用「切换 Provider」切到自定义模型：这条路不经过创建钩子，agent 没有设置文件，会话只靠进程环境变量——全局 settings 里若有 `ANTHROPIC_BASE_URL` 仍会被带走。新开会话不受影响。
+- 卸载前先把自定义模型上的会话切到官方模型或归档：它们的 `--settings` 指向插件数据目录里的文件，目录删掉后这些会话启动不了。
 - 每个会话只属于一个路由，但请求按模型实时路由：Provider 配置变更（换 Key、改端点）对下一条请求立即生效。
 - 不做多租户 / 服务端聚合：每个 Key 从本机直连厂商，用量与计费看厂商后台。
 - `purpose: "history"` 的回放会话不走路由、不需要 Key。

@@ -5,7 +5,8 @@ import type { ProviderInput, ProviderView } from "./shared/contracts.ts";
 import { createBridge } from "./server/bridge.ts";
 import { fetchVendorModels } from "./server/fetch-models.ts";
 import { testVendorModel } from "./server/test-model.ts";
-import { claudeSessionEnv, MODEL_SELECTED_ENV, resolveProviderEnv, sessionModels, takeSelectedMarker } from "./server/session.ts";
+import { claudeSessionEnv, envOverlay, MODEL_SELECTED_ENV, resolveProviderEnv, sessionModels, takeSelectedMarker } from "./server/session.ts";
+import { createSessionSettings } from "./server/session-settings.ts";
 import { syncClaudeModels, type ProviderApi } from "./server/sync.ts";
 import { createModelRegistry, ownsSessionModel, resolveEndpointApiKey } from "./server/store.ts";
 
@@ -28,6 +29,7 @@ async function readAgentModel(paseo: PaseoApi, agentId: string): Promise<string 
 export default function contribute(server: PluginServerContext) {
   const registry = createModelRegistry();
   const bridge = createBridge({ registry });
+  const sessionSettings = createSessionSettings({ root: registry.root });
   let lastPaseo: ProviderApi | undefined;
   // Menu entries live in daemon config and stay there across plugin reloads
   // and daemon restarts; one sync per plugin instance heals any drift (plus
@@ -126,13 +128,15 @@ export default function contribute(server: PluginServerContext) {
   });
 
   // A new Claude session on one of our models: tell the session-open hook,
-  // which has no model of its own, to put it on the bridge.
+  // which has no model of its own, to put it on the bridge, and give the agent
+  // the settings file the hook writes that route into.
   const removeCreate = server.addHook("agent.create.before", async ({ request }) => {
     if (request.config.internal) return;
     if (request.config.provider !== "claude") return;
     const model = request.config.model;
     if (typeof model === "string" && ownsSessionModel(registry, model)) {
-      return { ...request, env: { ...request.env, [MODEL_SELECTED_ENV]: model } };
+      const attached = sessionSettings.attach(request.config, request.metadata);
+      return { ...request, ...attached, env: { ...request.env, [MODEL_SELECTED_ENV]: model } };
     }
   });
 
@@ -146,8 +150,10 @@ export default function contribute(server: PluginServerContext) {
     if (request.purpose !== "interactive") return selected ? plain : undefined;
     const model = selected ?? (await readAgentModel(context.paseo, request.agentId));
     if (typeof model !== "string" || !ownsSessionModel(registry, model)) {
-      // Reopened on an official Claude model ends the session's bridge route.
+      // Reopened on an official Claude model ends the session's bridge route,
+      // and its settings file goes back to the person's own settings.
       bridge.release(request.agentId);
+      await sessionSettings.release(request.agentId, request.cwd, request.metadata);
       return selected ? plain : undefined;
     }
     const provider = registry.providerForModel(model);
@@ -155,14 +161,19 @@ export default function contribute(server: PluginServerContext) {
     try {
       const route = await bridge.openRoute(request.agentId, model);
       const apiKey = registry.apiKey(provider.id) ?? "";
-      return { ...plain, env: claudeSessionEnv({
+      const env = claudeSessionEnv({
         address: route.address,
         capability: route.capability,
         models: sessionModels(provider),
         preferred: model,
         providerEnv: resolveProviderEnv(provider.env, apiKey),
         aliases: provider.aliasOverrides,
-      }, plain.env) };
+      }, plain.env);
+      // Claude Code ranks settings files over the process environment, so what
+      // the session sets for itself also goes into its flag-level settings file.
+      const link = sessionSettings.linkOf(request.metadata);
+      if (link) await sessionSettings.write(request.agentId, link, envOverlay(env, plain.env), request.cwd);
+      return { ...plain, env };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[claude-models] 会话 ${request.agentId} 打开模型线路失败`, error);
@@ -170,11 +181,15 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
+  // Off the bridge is off its settings file too: the capability leaves the
+  // disk while the path Claude Code was started with keeps resolving.
   const removeClosed = server.addHook("agent.close.after", async (event) => {
     bridge.release(event.agent.id);
+    await sessionSettings.release(event.agent.id, event.agent.cwd, event.agent.metadata);
   });
   const removeArchived = server.addHook("agent.archive.after", async (event) => {
     bridge.release(event.agent.id);
+    await sessionSettings.release(event.agent.id, event.agent.cwd, event.agent.metadata);
   });
   // Any agent activity is a chance to heal the menu after a restart.
   const removeTurnStarted = server.addHook("agent.turn.before", async (event, context) => {

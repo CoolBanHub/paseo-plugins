@@ -125,6 +125,19 @@ export function claudeSessionEnv(route: ClaudeRouteEnv, current: Record<string, 
   };
 }
 
+/**
+ * What a session env changes against the environment it was built on — and so
+ * what its flag-level settings file must carry to win over the person's own
+ * settings `env`. An entry left untouched is theirs to keep.
+ */
+export function envOverlay(env: Record<string, string>, current: Record<string, string>): Record<string, string> {
+  const overlay: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (current[key] !== value) overlay[key] = value;
+  }
+  return overlay;
+}
+
 /** Splits our selection marker out of a session env. */
 export function takeSelectedMarker(env: Record<string, string>): { env: Record<string, string>; selected: string | undefined } {
   const { [MODEL_SELECTED_ENV]: selected, ...rest } = env;
