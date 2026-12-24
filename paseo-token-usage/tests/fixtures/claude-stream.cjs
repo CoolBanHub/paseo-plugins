@@ -17,59 +17,62 @@ const usage = (input, cacheRead, cacheWrite, output) => ({
   output_tokens: output,
 });
 
-/** Two model requests of the session's own, a subagent's between them, and the lines around them. */
+/** The assistant message as Claude Code writes it while a response is still closing: with the usage its opening frame carried. */
+const assistant = (id, messageUsage, parent = null) => ({
+  type: "assistant",
+  message: { id, type: "message", role: "assistant", usage: messageUsage, content: [] },
+  parent_tool_use_id: parent,
+  session_id: "s",
+  uuid: "u",
+});
+
+/**
+ * Two model requests of the session's own, a subagent's between them, and the lines around
+ * them, in the order Claude Code 2.1 writes them: the content, then the assistant message,
+ * then the frames that close the response. The first request is answered the way the
+ * Anthropic API answers; the second the way a stream converted from the Chat protocol does,
+ * with its usage only in the closing frame.
+ */
 const LINES = [
-  line({ type: "system", subtype: "init", session_id: "s", model: "claude-sonnet-4-5" }),
+  line({ type: "system", subtype: "init", cwd: "/work", session_id: "s", model: "claude-sonnet-4-5" }),
   // First request: a message that answers with a tool call.
-  line(frame({ type: "message_start", message: { id: "msg_1", usage: usage(1200, 45000, 0, 1) } })),
+  line(frame({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", usage: usage(1200, 45000, 0, 1) } })),
   line(frame({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })),
   line(frame({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "你好" } })),
   line(frame({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "，世界" } })),
+  line(assistant("msg_1", usage(1200, 45000, 0, 1))),
   line(frame({ type: "content_block_stop", index: 0 })),
-  line(frame({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 100 } })),
+  line(frame({ type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 100 } })),
   line(frame({ type: "message_stop" })),
-  line({
-    type: "assistant",
-    uuid: "u",
-    session_id: "s",
-    parent_tool_use_id: null,
-    message: { id: "msg_1", type: "message", role: "assistant", usage: usage(1200, 45000, 0, 100), content: [] },
-  }),
   // The tool's result, far longer than a pipe buffer holds.
   line({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "x".repeat(300000) }] } }),
   // A subagent's request: read past, not counted.
   line(frame({ type: "message_start", message: { id: "msg_sub", usage: usage(900, 0, 0, 1) } }, "toolu_sub")),
   line(frame({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "子智能体" } }, "toolu_sub")),
+  line(assistant("msg_sub", usage(900, 0, 0, 1), "toolu_sub")),
+  line(frame({ type: "content_block_stop", index: 0 }, "toolu_sub")),
+  line(frame({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 300 } }, "toolu_sub")),
   line(frame({ type: "message_stop" }, "toolu_sub")),
-  line({
-    type: "assistant",
-    uuid: "u",
-    session_id: "s",
-    parent_tool_use_id: "toolu_sub",
-    message: { id: "msg_sub", type: "message", role: "assistant", usage: usage(900, 0, 0, 300), content: [] },
-  }),
   // Second request: the tool call's arguments stream as JSON.
-  line(frame({ type: "message_start", message: { id: "msg_2", usage: usage(50000, 49000, 900, 1) } })),
+  line(frame({ type: "message_start", message: { id: "msg_2", type: "message", role: "assistant", usage: { input_tokens: 0, output_tokens: 0 } } })),
   line(frame({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_2", name: "Bash", input: {} } })),
   line(frame({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"command":"' } })),
   line(frame({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: 'ls"}' } })),
-  line(frame({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 40 } })),
+  line(assistant("msg_2", { input_tokens: 0, output_tokens: 0 })),
+  line(frame({ type: "content_block_stop", index: 0 })),
+  line(frame({ type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: usage(50000, 49000, 900, 40) })),
   line(frame({ type: "message_stop" })),
+  // Claude Code's result line does not start with its kind.
   line({
-    type: "assistant",
-    uuid: "u",
+    duration_api_ms: 4321,
+    stop_reason: "end_turn",
     session_id: "s",
-    parent_tool_use_id: null,
-    message: { id: "msg_2", type: "message", role: "assistant", usage: usage(50000, 49000, 900, 40), content: [] },
-  }),
-  line({
-    type: "result",
-    subtype: "success",
     is_error: false,
-    duration_ms: 4321,
     num_turns: 2,
     total_cost_usd: 0.12,
     usage: usage(51200, 94000, 900, 140),
+    type: "result",
+    subtype: "success",
   }),
 ];
 

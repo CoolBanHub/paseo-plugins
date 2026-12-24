@@ -12,7 +12,7 @@ Token 用量：输入 1.2k · 缓存读 45k · 缓存写 900 · 输出 100 · �
 
 - **挂载**：`agent.open.before` 钩子给会话返回一个启动包装（wrap），Paseo 按 `[...wrap, command, ...args]` 启动 provider。包装是 `[/bin/sh, launch.sh, <Node>, <tap.cjs>, <socket>, <provider>, <agentId>]`（后四个在 `server/tap/`）：`launch.sh` 用 `exec` 把自己换成 tap，所以 Paseo 发给这个进程的信号到得了 tap，由它转给 provider。tap 用插件进程自己的可执行文件以 Node 模式运行，不依赖 PATH 上有没有 `node`。
 - **读取**：tap 把 provider 写到 stdout 的每个字节先原样写出去，再自己读一份；stdin 转发给 provider，stderr 不碰。
-  - **Claude Code**：读流式 JSON 里的 `stream_event` 帧和 `assistant` 消息。`message_start` 到最后一个增量的时间是生成窗口，`assistant` 消息里的 `message.usage` 是这一次请求的用量；带 `parent_tool_use_id` 的是子智能体的请求，跳过。
+  - **Claude Code**：读流式 JSON 里的 `stream_event` 帧和 `assistant` 消息。每次应答的用量在它的 `message_delta` 帧到了的时候读：起头的 `message_start` 报输入和缓存，收尾的 `message_delta` 报输出，同一项两边都有时取大的；第一个内容帧到最后一个内容帧之间是生成窗口。不从 `assistant` 消息里读：Claude Code 2.1 把它写在最后几帧之前，那时输出还是起始值（1）；经协议桥转换的流（走 Chat 协议的模型，例如 GLM）要到收尾才有数，那条消息里全是 0。没有帧、只有 `assistant` 消息时（没开部分消息）才从它里面读。带 `parent_tool_use_id` 的是子智能体的请求，跳过。
   - **Codex**：读 app-server 的 JSON-RPC。先从 stdin 里 `thread/start` / `thread/resume` / `thread/fork` 的应答认出这个会话的线程，之后只认 `thread/tokenUsage/updated` 里属于它的；回合开始时那次总数没动的上报、同一份数据的重复上报都不算一次请求。
 - **上报**：tap 每读出一次请求，就往插件的 unix socket（`$PASEO_HOME/plugin-data/token-usage/usage.sock`，路径太长时落到系统临时目录）连一下、写一行 JSON、断开。插件进程校验后把它写成一条时间线行（`type: "plugin"`、`kind: "token-usage"`、`version: 1`），行的 id 由 tap 进程和序号组成，同一条记录不会写成两行。
 - **显示**：插件注册的时间线渲染器把这行画成一条提示，文字每次画的时候由计数生成。为零的缓存写、推理不显示；速度 = 输出 token ÷ 生成窗口，窗口不到 100 ms 或算出来超过 1000 tok/s 时不显示（那是 provider 一次吐出一串帧，不是吞吐）。
