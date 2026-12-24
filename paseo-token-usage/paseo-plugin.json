@@ -1,0 +1,7 @@
+{
+  "id": "token-usage",
+  "name": "Claude / Codex Token 用量",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}
