@@ -1,11 +1,12 @@
 import { execFile, spawn } from "node:child_process";
-import { accessSync, constants, readdirSync } from "node:fs";
+import { accessSync, constants, copyFileSync, readdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import { buildPostContent } from "./format.ts";
 import type { ReplyFormat } from "../shared/settings.ts";
+import { larkCliTempDir } from "./temp.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -896,16 +897,34 @@ export async function updateCard(options: {
   }
 }
 
+/**
+ * lark-cli refuses files outside its cwd, /tmp, and ~/files, while generated
+ * attachments usually live in a workspace or Paseo data directory. Copy the
+ * file to /tmp so the CLI can read it, then remove the copy.
+ */
+async function withUploadCopy<T>(path: string, run: (staged: string) => Promise<T>): Promise<T> {
+  const dir = larkCliTempDir("lark-bot-upload-");
+  try {
+    const staged = join(dir, basename(path));
+    copyFileSync(path, staged);
+    return await run(staged);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** Upload a local image and return its image_key. */
 export async function uploadImage(cliPath: string, path: string): Promise<string> {
-  const payload = await runCli(
-    cliPath,
-    ["im", "images", "create", "--data", '{"image_type":"message"}', "--file", path, "--as", "bot", "--format", "json"],
-    "上传图片",
-  );
-  const imageKey = (payload.data as { image_key?: unknown } | undefined)?.image_key;
-  if (typeof imageKey !== "string" || !imageKey) throw new Error("上传图片失败：lark-cli 未返回 image_key");
-  return imageKey;
+  return withUploadCopy(path, async (staged) => {
+    const payload = await runCli(
+      cliPath,
+      ["im", "images", "create", "--data", '{"image_type":"message"}', "--file", staged, "--as", "bot", "--format", "json"],
+      "上传图片",
+    );
+    const imageKey = (payload.data as { image_key?: unknown } | undefined)?.image_key;
+    if (typeof imageKey !== "string" || !imageKey) throw new Error("上传图片失败：lark-cli 未返回 image_key");
+    return imageKey;
+  });
 }
 
 /** Upload a local file and return its file_key (file_type by extension). */
@@ -925,26 +944,28 @@ export async function uploadFile(cliPath: string, path: string, name: string): P
               : extension === "opus" || extension === "ogg"
                 ? "opus"
                 : "stream";
-  const payload = await runCli(
-    cliPath,
-    [
-      "im",
-      "files",
-      "create",
-      "--data",
-      JSON.stringify({ file_name: name, file_type: type }),
-      "--file",
-      path,
-      "--as",
-      "bot",
-      "--format",
-      "json",
-    ],
-    "上传文件",
-  );
-  const fileKey = (payload.data as { file_key?: unknown } | undefined)?.file_key;
-  if (typeof fileKey !== "string" || !fileKey) throw new Error("上传文件失败：lark-cli 未返回 file_key");
-  return fileKey;
+  return withUploadCopy(path, async (staged) => {
+    const payload = await runCli(
+      cliPath,
+      [
+        "im",
+        "files",
+        "create",
+        "--data",
+        JSON.stringify({ file_name: name, file_type: type }),
+        "--file",
+        staged,
+        "--as",
+        "bot",
+        "--format",
+        "json",
+      ],
+      "上传文件",
+    );
+    const fileKey = (payload.data as { file_key?: unknown } | undefined)?.file_key;
+    if (typeof fileKey !== "string" || !fileKey) throw new Error("上传文件失败：lark-cli 未返回 file_key");
+    return fileKey;
+  });
 }
 
 /** Reply with an already-uploaded image/file key, inside the topic. */

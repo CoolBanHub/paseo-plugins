@@ -3,6 +3,7 @@ import { accessSync, constants, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
+import { larkCliTempDir } from "./temp.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -55,7 +56,7 @@ export async function downloadMessageResource(options: {
   maxBytes?: number;
 }): Promise<{ bytes: Buffer; extension: string }> {
   const maxBytes = options.maxBytes ?? 50 * 1024 * 1024;
-  const dir = mkdtempSync(join(tmpdir(), "lark-bot-media-"));
+  const dir = larkCliTempDir("lark-bot-media-");
   try {
     const output = join(dir, "resource");
     await execFileAsync(

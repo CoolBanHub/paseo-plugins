@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
@@ -18,6 +17,7 @@ import type { IssueClassification } from "./issue-classifier.ts";
 import type { LocalModelConfig } from "./local-model.ts";
 import type { SessionPaseoApi, SessionWorkspaceHandle } from "./sessions.ts";
 import { collectImageKeys, downloadMessageResource } from "./media.ts";
+import { larkCliTempDir } from "./temp.ts";
 
 const execFileAsync = promisify(execFile);
 const CLI_TIMEOUT_MS = 30_000;
@@ -1686,7 +1686,7 @@ export function createIssueTracker(options: IssueTrackerOptions): IssueTracker {
     const inFlightKey = `${record.recordId}:${messageId}`;
     if (mediaInFlight.has(inFlightKey)) return;
     mediaInFlight.add(inFlightKey);
-    const dir = mkdtempSync(join(tmpdir(), "lark-bot-issue-media-"));
+    const dir = larkCliTempDir("lark-bot-issue-media-");
     try {
       const cli = await cliPath(values);
       const raw = await readRaw(cli, messageId);

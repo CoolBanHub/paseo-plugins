@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,6 +15,8 @@ import {
   replyCard,
   replyMessage,
   resolveLarkCli,
+  uploadFile,
+  uploadImage,
 } from "../server/lark.ts";
 
 describe("parseLarkJson", () => {
@@ -474,6 +476,55 @@ process.stdin.on("end", () => {
         replyInThread: true,
       });
       assert.equal(messageId, "om_x");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("attachment uploads", () => {
+  it("stages images and files under /tmp before invoking lark-cli", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-bot-upload-test-"));
+    const log = join(dir, "calls.ndjson");
+    const cli = join(dir, "fake-lark-cli");
+    writeFileSync(
+      cli,
+      `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const file = args[args.indexOf("--file") + 1];
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({
+  args,
+  file,
+  exists: fs.existsSync(file),
+  content: fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "",
+}) + "\\n");
+const isImage = args[1] === "images";
+console.log(JSON.stringify({ ok: true, data: isImage ? { image_key: "img_staged" } : { file_key: "file_staged" } }));
+`,
+    );
+    chmodSync(cli, 0o755);
+    const image = join(dir, "qr.png");
+    const file = join(dir, "report.pdf");
+    writeFileSync(image, "png-bytes");
+    writeFileSync(file, "pdf-bytes");
+    const allowedRoot = process.platform === "win32" ? tmpdir() : "/tmp";
+    try {
+      assert.equal(await uploadImage(cli, image), "img_staged");
+      assert.equal(await uploadFile(cli, file, "report.pdf"), "file_staged");
+      const calls = readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { file: string; exists: boolean; content: string });
+      assert.equal(calls.length, 2);
+      assert.ok(calls[0]!.file.startsWith(allowedRoot));
+      assert.notEqual(calls[0]!.file, image);
+      assert.equal(calls[0]!.content, "png-bytes");
+      assert.ok(calls[1]!.file.startsWith(allowedRoot));
+      assert.notEqual(calls[1]!.file, file);
+      assert.equal(calls[1]!.content, "pdf-bytes");
+      assert.equal(existsSync(calls[0]!.file), false, "staged upload copy is cleaned up");
+      assert.equal(existsSync(calls[1]!.file), false, "staged upload copy is cleaned up");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
