@@ -325,9 +325,12 @@ local ZCode sessions are listed in Paseo's session picker.
   compaction used to pass without a row. A compaction opens exactly one
   loading row, with its pre-compaction token count, and its end settles that
   row: Paseo closes only the newest loading row, so a second one (the
-  request's and the event's, or a retry) would keep spinning. History replay
-  restores compaction markers, goal-verification notices and fork notices from
-  the persisted transcript.
+  request's and the event's, or a retry) would keep spinning. Only a
+  main-turn request's text is shown as the assistant's reply: the summary a
+  compaction writes is committed the same way, and it used to appear as a
+  message of its own. History replay restores one marker per compaction
+  (ZCode records each as two parts of one message), plus goal-verification
+  notices and fork notices, from the persisted transcript.
 - Forked ZCode sessions (`sessionKind: "fork"`) are included in Paseo's
   session-import picker; auxiliary side chats and child sessions stay out.
   `/fork latest` or `/fork <checkpointId>` creates a fork and reports its

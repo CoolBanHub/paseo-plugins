@@ -3364,6 +3364,42 @@ test("a compaction that ended before its start was seen leaves a completed row, 
   assert.equal(f.compactionItems().length, 1);
 });
 
+test("a compaction summary is not shown as the assistant's reply", async (t) => {
+  const f = await fixture(t);
+  await f.open({ model: BINGLM });
+  const sessionId = f.events.find((event) => event.type === "session.persistence").persistence.data.zcodeSessionId;
+  const replies = () => f.events
+    .filter((event) => event.type === "timeline.item" && event.item.type === "assistant_message")
+    .map((event) => event.item.text);
+  // Mid-turn, as the app-server projects an automatic compaction: the timeline
+  // events, and around them the summary committed like any model step.
+  f.sessionEvent(compactionEvent(sessionId, "started"));
+  f.sessionEvent({
+    type: "session.updated", sessionId, turnId: "turn-compaction", timestamp: 2_000,
+    payload: {
+      content: "Summary:\n1. Primary Request and Intent:\n   - The user asked for ok.",
+      stopReason: "stop",
+      usage: { inputTokens: 22_669, outputTokens: 975, cacheReadTokens: 8_512, cacheWriteTokens: 0 },
+      querySource: "compact",
+      toolCallCount: 0,
+    },
+  });
+  f.sessionEvent(compactionEvent(sessionId, "completed", { replace: true }));
+  assert.deepEqual(replies(), [], "the summary is written for the next context, not for the user");
+  assert.deepEqual(compactionStates(f), [["loading", "auto"], ["completed", "auto"]]);
+  // The step that follows the compaction is the reply. An app-server that
+  // names no source is an older one, whose steps are all the main turn's.
+  f.sessionEvent({
+    type: "session.updated", sessionId, turnId: "turn-compaction", timestamp: 3_000,
+    payload: { content: "done", querySource: "main_turn", usage: { inputTokens: 900, outputTokens: 20 } },
+  });
+  f.sessionEvent({
+    type: "session.updated", sessionId, turnId: "turn-compaction", timestamp: 4_000,
+    payload: { content: " too", usage: { inputTokens: 900, outputTokens: 20 } },
+  });
+  assert.deepEqual(replies(), ["done", " too"]);
+});
+
 test("forked ZCode sessions appear in the import list", async (t) => {
   const f = await fixture(t);
   await f.open({ model: BINGLM });
@@ -3426,6 +3462,95 @@ test("history replay surfaces compaction, fork and goal-verification markers", a
   assert.ok(notifications.some((item) => /not satisfied/.test(item.message)));
   assert.ok(notifications.some((item) => /checkpoint-9/.test(item.message)));
   assert.ok(items.some((item) => item.type === "assistant_message" && item.text === "done"));
+});
+
+test("history replay shows one row per compaction although ZCode persists each twice", async (t) => {
+  // What session/read returns for one compaction, as ZCode 0.18 answers it:
+  // the operation's message carries a `timeline` part and a `compaction` part
+  // for the same operation, and names the operation only inside `metadata`.
+  const operationId = "cmp_e6903dcf-1305-4e2e-8d7c-e9c1718a9f6e";
+  const boundaryId = "compact_07b12daa-d547-4b4b-96d1-ed6a2af47a43";
+  const f = await fixture(t, {
+    historyMessages: [
+      {
+        info: { role: "user", messageId: "history-ask", semantics: { transcriptVisibility: "visible" } },
+        parts: [{ type: "text", partId: "ask-text", text: "please continue" }],
+      },
+      {
+        info: {
+          role: "assistant", messageId: "history-compaction",
+          semantics: { origin: "system", kind: "timeline_event", transcriptVisibility: "visible" },
+        },
+        parts: [
+          {
+            type: "timeline", partId: "part-operation_timeline", timelineType: "context_compaction",
+            display: "separator", status: "completed", operationId, trigger: "auto", phase: "mid_turn",
+            compactReason: "context_limit", boundaryId, preCompactTokenCount: 573961,
+            postCompactTokenCount: 456930, attempt: 1, maxAttempts: 3,
+          },
+          {
+            type: "compaction", partId: "part-operation", auto: true,
+            metadata: {
+              operationId, boundaryId, trigger: "auto", phase: "mid_turn", compactReason: "context_limit",
+              timelineStatus: "completed", replace: true, preCompactTokenCount: 573961,
+              postCompactTokenCount: 456930, startedAt: 1798091048533, endedAt: 1798091187326,
+            },
+          },
+        ],
+      },
+      {
+        // The checkpoint the summary became is kept out of the transcript.
+        info: {
+          role: "user", messageId: "history-checkpoint",
+          semantics: { origin: "agent_runtime", kind: "compact_summary", transcriptVisibility: "hidden" },
+        },
+        parts: [{
+          type: "compaction", partId: "part-checkpoint", auto: true,
+          metadata: { operationId, trigger: "auto", phase: "mid_turn", compactReason: "context_limit" },
+        }],
+      },
+      {
+        info: { role: "assistant", messageId: "history-after", semantics: { transcriptVisibility: "visible" } },
+        parts: [{ type: "text", partId: "after-text", text: "continuing" }],
+      },
+    ],
+  });
+  await f.open({}, { version: 1, data: { zcodeSessionId: "sess_history_compaction" } }, "replay");
+
+  const items = f.events
+    .filter((event) => event.type === "timeline.item" && event.sessionId === "paseo-session")
+    .map((event) => event.item);
+  assert.deepEqual(items.map((item) => item.type), ["user_message", "compaction", "assistant_message"]);
+  const [compaction] = items.filter((item) => item.type === "compaction");
+  assert.equal(compaction.trigger, "auto");
+  assert.equal(compaction.preTokens, 573961, "the part that knows the token count is the one kept");
+});
+
+test("replay keeps one row per compaction however its parts are ordered or repeated", () => {
+  const visible = (role, messageId, parts) => ({
+    info: { role, messageId, semantics: { transcriptVisibility: "visible" } },
+    parts,
+  });
+  const timelinePart = {
+    type: "timeline", timelineType: "context_compaction", status: "completed",
+    operationId: "cmp_1", boundaryId: "compact_1", trigger: "manual", preCompactTokenCount: 6968,
+  };
+  // ZCode's session store keeps the same ids on the part itself.
+  const operationPart = { type: "compaction", auto: false, operationId: "cmp_1", boundaryId: "compact_1" };
+  // A checkpoint message an older app-server left visible names the boundary only.
+  const checkpointPart = { type: "compaction", auto: false, compactBoundary: { boundaryId: "compact_1" } };
+
+  const items = zcodeHistoryTimelineItems([
+    visible("assistant", "m-checkpoint", [checkpointPart]),
+    visible("assistant", "m-operation", [operationPart, timelinePart]),
+    // A compaction the transcript only kept the plain part of is still shown.
+    visible("assistant", "m-older", [{ type: "compaction", auto: true, partId: "older-part" }]),
+  ], "paseo-session");
+  const compactions = items.filter((item) => item.type === "compaction");
+  assert.deepEqual(compactions.map((item) => [item.trigger, item.preTokens ?? null, item.id]), [
+    ["manual", 6968, "m-operation:part:1"],
+    ["auto", null, "older-part"],
+  ]);
 });
 
 test("app-server exit clears stale turns so next prompt starts a fresh turn", async (t) => {

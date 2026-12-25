@@ -1608,7 +1608,8 @@ function contextTokensFromUsage(fields: UsageFields): number | undefined {
 
 /**
  * Only main-turn model requests count as the turn's steps. Compact, title and
- * subagent requests also carry the same `usage` payload on `session.updated`.
+ * subagent requests also carry the same `usage` and `content` payloads on
+ * `session.updated`.
  */
 function isMainTurnModelUsage(payload: Record<string, unknown>): boolean {
   const source = payload.querySource;
@@ -1742,6 +1743,38 @@ export function toolResultMayCarryImages(name: string, input: Record<string, unk
   return name === "Read" && typeof file === "string" && IMAGE_FILE.test(file);
 }
 
+/**
+ * A transcript row ZCode marked user-visible, as `session/read` returns it:
+ * its `info` and its parts. Older or incomplete snapshots without visibility
+ * metadata must not leak the injected runtime context that shares the same
+ * message store.
+ */
+function transcriptMessage(raw: unknown): { info: Record<string, unknown>; parts: unknown[] } | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const message = raw as Record<string, unknown>;
+  const info = message.info && typeof message.info === "object"
+    ? message.info as Record<string, unknown>
+    : undefined;
+  const semantics = info?.semantics && typeof info.semantics === "object"
+    ? info.semantics as Record<string, unknown>
+    : undefined;
+  if (!info || semantics?.transcriptVisibility !== "visible") return undefined;
+  return { info, parts: Array.isArray(message.parts) ? message.parts : [] };
+}
+
+/**
+ * The operation and the boundary a persisted compaction part names, wherever
+ * the snapshot keeps them: `session/read` nests them in `metadata`; ZCode's
+ * own session store keeps them on the part, and the checkpoint message's part
+ * under `compactBoundary`.
+ */
+function compactionPartKeys(part: Record<string, unknown>): string[] {
+  return [part, part.metadata, part.compactBoundary]
+    .filter((value): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value))
+    .flatMap((value) => [value.operationId, value.boundaryId])
+    .filter((key): key is string => typeof key === "string" && !!key);
+}
+
 /** Convert the native ZCode snapshot returned by session/read into Paseo timeline rows. */
 export function zcodeHistoryTimelineItems(
   messages: unknown,
@@ -1752,22 +1785,28 @@ export function zcodeHistoryTimelineItems(
 ): ProviderTimelineItem[] {
   if (!Array.isArray(messages)) return [];
   const items: ProviderTimelineItem[] = [];
+  /**
+   * The operations and boundaries of the compactions whose `timeline` part
+   * the visible transcript carries. ZCode persists a compaction twice in one
+   * message: as that part, the one with the token counts, and as a
+   * `compaction` part naming the same operation (the checkpoint message
+   * repeats the latter). It is one row.
+   */
+  const replayedCompactions = new Set<string>();
+  for (const raw of messages) {
+    for (const rawPart of transcriptMessage(raw)?.parts ?? []) {
+      if (!rawPart || typeof rawPart !== "object") continue;
+      const part = rawPart as Record<string, unknown>;
+      if (part.type !== "timeline" || part.timelineType !== "context_compaction") continue;
+      for (const key of compactionPartKeys(part)) replayedCompactions.add(key);
+    }
+  }
   for (const [messageIndex, raw] of messages.entries()) {
-    if (!raw || typeof raw !== "object") continue;
-    const message = raw as Record<string, unknown>;
-    const info = message.info && typeof message.info === "object"
-      ? message.info as Record<string, unknown>
-      : undefined;
-    // Only replay transcript rows ZCode explicitly marked user-visible. Older
-    // or incomplete snapshots without visibility metadata must not leak the
-    // injected runtime context that shares the same message store.
-    const semantics = info?.semantics && typeof info.semantics === "object"
-      ? info.semantics as Record<string, unknown>
-      : undefined;
-    if (semantics?.transcriptVisibility !== "visible") continue;
-    const parts = Array.isArray(message.parts) ? message.parts : [];
-    const role = info?.role;
-    const messageId = typeof info?.messageId === "string" ? info.messageId : `zcode:history:${sessionId}:${messageIndex}`;
+    const visible = transcriptMessage(raw);
+    if (!visible) continue;
+    const { info, parts } = visible;
+    const role = info.role;
+    const messageId = typeof info.messageId === "string" ? info.messageId : `zcode:history:${sessionId}:${messageIndex}`;
     // Persisted compaction/fork/verification markers are message parts, not
     // model text. Surface them before the role-specific replay below.
     for (const [partIndex, rawPart] of parts.entries()) {
@@ -1775,6 +1814,7 @@ export function zcodeHistoryTimelineItems(
       const part = rawPart as Record<string, unknown>;
       const partId = typeof part.partId === "string" ? part.partId : `${messageId}:part:${partIndex}`;
       if (part.type === "compaction") {
+        if (compactionPartKeys(part).some((key) => replayedCompactions.has(key))) continue;
         items.push({
           type: "compaction",
           id: partId,
@@ -1850,7 +1890,7 @@ export function zcodeHistoryTimelineItems(
         id: messageId,
         messageId,
         text,
-        ...(typeof info?.messageId === "string" ? { revertToken: messageId } : {}),
+        ...(typeof info.messageId === "string" ? { revertToken: messageId } : {}),
       });
       continue;
     }
@@ -3071,7 +3111,10 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
             }
             if (!turn) break;
             if (typeof payload.contextWindow === "number") state.contextWindow = payload.contextWindow;
-            if (typeof payload.content === "string" && payload.content.trim()) {
+            // The step's own text. A compaction summary is committed the same
+            // way with `querySource: "compact"`: it is what the model wrote
+            // for the next context, not a reply to the user.
+            if (typeof payload.content === "string" && payload.content.trim() && isMainTurnModelUsage(payload)) {
               flushReasoning(state, turn);
               emitAssistantOnce(state, turn, payload.content);
             }
