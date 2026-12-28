@@ -18,7 +18,7 @@ node scripts/ui-shots.mjs run --base main
 1. 停掉实例上残留的东西，再建假数据（`seed`）。
 2. 把各个导览的插件在 `--base` 指的版本（默认 `main`）上的样子用 `git archive` 取出来，装上依赖（`baseline`）。读的是 git 里的内容，工作树里没提交的改动不会混进去；基线按版本的哈希存放，`main` 前进了就是另一份，不会用到上一轮留下的。
 3. 让隔离实例加载基线，拍一遍（`before`）。
-4. 让它加载当前检出的目录（或者 `--root` 指的那个），再拍一遍（`after`）。
+4. 停掉实例，再建一次假数据：基线的插件卸载时可能把存档按它认识的格式写回去，新插件要读的字段就没了。然后让它加载当前检出的目录（或者 `--root` 指的那个），再拍一遍（`after`）。
 5. 把两次拍摄并排，挑出改后新出现的问题（`compare`）。
 
 产出在 `artifacts/acceptance/ui-shots/`（不提交）：
@@ -127,7 +127,7 @@ export default {
 | 名字 | 给谁 | 建了什么 |
 | --- | --- | --- |
 | `demo-shop` | Git 面板 | 假 HOME 里的 git 身份和几个仓库（见 `fixtures/demo-shop.mjs`）；主克隆的 origin 指向一个没人应的回环端口 |
-| `lark-bot` | 飞书机器人中心 | 设置里开着监听、绑了两个群；假的 `lark-cli` |
+| `lark-bot` | 飞书机器人中心 | 设置里开着监听、绑了两个群；三个话题会话（最老的一个已归档，智能体本身在实例里不存在）；假的 `lark-cli` |
 | `dsh` | dsh 的两个设置页 | 实例里的一份 `skills.json`（会话上报过的技能和开关位置）和一份 `cli.json`（查找顺序，npm 全局排在桌面应用前面）；假 HOME 里的假桌面应用（带真的 `app.asar`）、假的全局安装和 npx 缓存，各带一个版本 |
 | `zcode` | zcode 的三个设置页 | 假 HOME 里的技能目录、三个套餐账号；假的 app-server |
 

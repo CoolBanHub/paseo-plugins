@@ -336,6 +336,10 @@ export async function main(argv, { cwd = process.cwd(), root: rootSaid } = {}) {
         // Always, whatever --keep says: which plugins the instance loads is said in its config, which it reads
         // when it starts. Without this the "after" would be photographed with the "before" still loaded.
         await stop(place, found);
+        // The baseline ran on the fake data and, as it unloaded, may have saved its stores back in the
+        // shape it knew — dropping fields a newer plugin reads. The "after" starts from the data as
+        // written, not from what the "before" left behind.
+        seed(place, fixturesOf(tours), { conflict: Boolean(options.conflict) });
         init(place, current(root, tours));
         await start(place, found);
         say("改后", await walk({ ...round, tag: "after", workspaces: readJson(workspacesFile, {}) }));
