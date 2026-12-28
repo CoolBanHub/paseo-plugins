@@ -327,6 +327,7 @@ export interface RankCandidatesInput {
   /** Whether the session's model can be selected under a provider. */
   offers: (providerId: string) => boolean;
   cooldown: (providerId: string) => { until: Date } | undefined;
+  /** Each account's allowance as its quota endpoint reports it; an account missing here has none read. */
   quotas?: Map<string, AccountQuota | undefined>;
   /** Sessions already moved to a provider in this round, to spread them out. */
   assigned?: Map<string, number>;
@@ -342,29 +343,57 @@ export interface FailoverCandidate {
 }
 
 /**
- * Where a session can continue, best first: the account with the most left
- * of its tighter window, shared with as few sessions as possible. An account
- * whose allowance is spent is left out and remembered until it resets. An
- * account whose allowance could not be read ranks as half spent.
+ * Hours until an account's weekly allowance returns, when its quota endpoint
+ * says so and that time has not passed. What is left of the week is lost at
+ * that moment and a new one comes a week later; the 5-hour window, whatever
+ * is left of it, is back within hours of closing.
+ */
+function weeklyHoursLeft(quota: AccountQuota | undefined, now: Date): number | undefined {
+  const resetsAt = quota?.weekly?.resetsAt;
+  if (!resetsAt) return undefined;
+  const hours = (resetsAt.getTime() - now.getTime()) / 3_600_000;
+  return Number.isFinite(hours) && hours > 0 ? hours : undefined;
+}
+
+/**
+ * Where a session can continue, best first: the account whose weekly
+ * allowance returns soonest, whatever each has left. What is left of that
+ * account is lost at its reset, while one whose week lasts longer keeps its
+ * allowance for later, so the soonest is the one to spend now and the least
+ * goes to waste. Sessions moved in one round spread over them: an account's
+ * wait counts once more for each session already sent there, and the stable
+ * order settles equal waits. An account whose weekly reset time is not known
+ * — none was read, or it has passed — comes after those, the one with the
+ * most left of its tighter window first, an unread allowance as half spent.
+ * An account whose allowance is spent is left out.
  */
 export function rankFailoverCandidates(input: RankCandidatesInput): FailoverCandidate[] {
   const now = input.now ?? new Date();
   const excluded = new Set([...(input.from !== undefined ? [input.from] : []), ...(input.exclude ?? [])]);
   const assigned = input.assigned ?? new Map();
-  const candidates: Array<FailoverCandidate & { score: number }> = [];
+  const candidates: Array<FailoverCandidate & { score: number; wait?: number }> = [];
   for (const account of input.accounts) {
     if (excluded.has(account.providerId) || input.origin !== undefined && account.origin !== input.origin) continue;
     if (input.cooldown(account.providerId) || !input.offers(account.providerId)) continue;
-    const spent = exhaustedWindow(input.quotas?.get(account.providerId));
-    if (spent) continue;
-    const headroom = quotaHeadroom(input.quotas?.get(account.providerId));
+    const quota = input.quotas?.get(account.providerId);
+    if (exhaustedWindow(quota)) continue;
+    const headroom = quotaHeadroom(quota);
+    const sessions = 1 + (assigned.get(account.providerId) ?? 0);
+    const hoursLeft = weeklyHoursLeft(quota, now);
     candidates.push({
       account,
       headroom,
-      score: (headroom ?? 50) / (1 + (assigned.get(account.providerId) ?? 0)),
+      score: (headroom ?? 50) / sessions,
+      ...(hoursLeft !== undefined ? { wait: hoursLeft * sessions } : {}),
     });
   }
-  return candidates.sort((a, b) => b.score - a.score).map(({ account, headroom }) => ({ account, headroom }));
+  return candidates
+    .sort((a, b) => {
+      if (a.wait !== undefined && b.wait !== undefined) return a.wait - b.wait;
+      if (a.wait === b.wait) return b.score - a.score;
+      return a.wait === undefined ? 1 : -1;
+    })
+    .map(({ account, headroom }) => ({ account, headroom }));
 }
 
 /** Accounts that stand in for one another, each group sharing one upstream; groups that could not fail over are left out. */
@@ -380,8 +409,9 @@ export function groupFailoverPools(accounts: readonly FailoverAccount[]): Failov
 
 /**
  * The provider the automatic models are listed under. `auto::GLM-5.4` is
- * GLM-5.4 on whichever account has the most allowance left: the model to
- * pick when it does not matter which account runs the session.
+ * GLM-5.4 on whichever account's weekly allowance returns soonest, the one
+ * to spend now: the model to pick when it does not matter which account runs
+ * the session.
  */
 export const AUTO_PROVIDER_ID = "auto";
 

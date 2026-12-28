@@ -109,7 +109,7 @@ export function FailoverSettingsScreen({ theme }: PluginSurfaceProps) {
               <SettingsCard>
                 <SettingsSwitch
                   label="额度用完自动切换账号"
-                  hint={settings.enabled ? "已开启：切到剩余额度最多的账号，同一轮里接着跑" : "已关闭：额度用尽的会话照常报错，由你手动切换"}
+                  hint={settings.enabled ? "已开启：切到周额度快重置的账号，同一轮里接着跑" : "已关闭：额度用尽的会话照常报错，由你手动切换"}
                   value={settings.enabled}
                   onValueChange={toggle}
                 />

@@ -729,7 +729,7 @@ function automaticModelOf(id: string | undefined): string | undefined {
 const AUTO_MODEL_LABEL = "自动";
 
 /** How Paseo is told what an automatic model is. */
-const AUTO_MODEL_DESCRIPTION = "自动选择账号：新会话用剩余额度最多的账号，之后沿用";
+const AUTO_MODEL_DESCRIPTION = "自动选择账号：新会话用周额度快重置的账号，之后沿用";
 
 /**
  * The automatic model that runs what `id` names where it names it, when the
@@ -3520,9 +3520,10 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
       };
 
       /**
-       * Move a session off account `from` to the plan with the most
-       * allowance left. `reason` and `whatNext` make the timeline notice, as
-       * in `lgxglm 额度已用完（13:50 重置），已切换到 ldlglm/GLM-5.4 继续`. A plan
+       * Move a session off account `from` to the plan whose weekly allowance
+       * returns soonest, the best place to spend what is left of a week.
+       * `reason` and `whatNext` make the timeline notice, as in
+       * `lgxglm 额度已用完（13:50 重置），已切换到 ldlglm/GLM-5.4 继续`. A plan
        * that will not take the selection is passed over. Returns the plan
        * moved to, or nothing when none would or the session left `from`
        * another way meanwhile.
@@ -3807,10 +3808,11 @@ export function createZcodeProvider(options: ZcodeProviderOptions = {}): Provide
 
       /**
        * The account an automatic model is put on when the session is not
-       * kept on one: that with the most allowance left, spent and cooling
-       * accounts left out, `prefer` winning a tie so a session moves for a
-       * reason. When every account is out, the one that returns soonest, so
-       * the session is on it when its allowance does.
+       * kept on one: the one whose weekly allowance returns soonest, after
+       * them the ones with no known reset time, fullest first; spent and
+       * cooling accounts left out, `prefer` winning a tie so a session moves
+       * for a reason. When every account is out, the one that returns
+       * soonest, so the session is on it when its allowance does.
        */
       const chooseAutoAccount = async (
         accounts: readonly FailoverAccount[],

@@ -3917,6 +3917,11 @@ const quotaOf = (fiveHour, weekly = 10) => ({
   fiveHour: { usedPct: fiveHour, resetsAt: RESET_AT },
   weekly: { usedPct: weekly },
 });
+/** The same, from an endpoint that also says when the week ends: `hours` on. */
+const quotaEndingIn = (fiveHour, weekly, hours) => ({
+  fiveHour: { usedPct: fiveHour, resetsAt: RESET_AT },
+  weekly: { usedPct: weekly, resetsAt: new Date(Date.now() + hours * 3_600_000) },
+});
 /** Zhipu's weekly limit as ZCode passes it on, reset time in Beijing time. */
 const WEEKLY_LIMIT = `[1310][Weekly/Monthly Limit Exhausted] 您的 GLM Coding Plan 周额度已用完，将于 ${RESET_AT.toLocaleString("sv-SE", { timeZone: "Asia/Shanghai" }).slice(0, 19)} 后重置`;
 const FIVE_HOUR_LIMIT = "[1308] 您当前使用 GLM Coding Plan 的 5 小时额度已用完";
@@ -4356,7 +4361,7 @@ test("the catalog lists an automatic model ahead of the plans' own, and defaults
   assert.deepEqual(catalog.models[0], {
     id: AUTO,
     label: "自动/GLM-5.3",
-    description: "自动选择账号：新会话用剩余额度最多的账号，之后沿用",
+    description: "自动选择账号：新会话用周额度快重置的账号，之后沿用",
     contextWindowMaxTokens: 1_000_000,
     thinkingOptions: [{ id: "low", label: "low" }, { id: "high", label: "high" }, { id: "max", label: "max" }],
     defaultThinkingOptionId: "max",
@@ -4386,7 +4391,7 @@ test("a session that names no model stays on the model ZCode starts it on when a
   assert.deepEqual(f.noticesOf("paseo-session"), []);
 });
 
-test("a new session on the automatic model runs on the plan with the most left, and Paseo is told the automatic model", async (t) => {
+test("with no plan saying when its week ends, a new session on the automatic model runs on the plan with the most left, and Paseo is told the automatic model", async (t) => {
   const f = await failoverFixture(t);
   await f.open({ model: AUTO });
 
@@ -4399,6 +4404,42 @@ test("a new session on the automatic model runs on the plan with the most left, 
 
   await f.prompt();
   assert.equal(f.sends().at(-1).modelSelection.providerId, PLAN_LGXGLM, "the prompt goes out on the plan chosen");
+});
+
+test("a session goes to the plan whose week ends soonest, though another has more left, and on to the next such plan", async (t) => {
+  // One morning's allowances: binglm nearly untouched, its week lasting seven days yet;
+  // lgxglm a third gone, its week ending tomorrow.
+  const f = await failoverFixture(t, {
+    quotas: {
+      [PLAN_BINGLM]: quotaEndingIn(5, 1, 167.5),
+      [PLAN_LGXGLM]: quotaEndingIn(20, 30, 26.4),
+      [PLAN_LDLGLM]: quotaEndingIn(11, 24, 44.7),
+    },
+  });
+  await f.open({ model: AUTO });
+
+  assert.deepEqual(f.setModels(), [onPlan(PLAN_LGXGLM)], "what is left of lgxglm's week is lost first, so it is spent first");
+  assert.equal(f.config().model, AUTO, "the picker keeps showing the automatic model");
+  assert.deepEqual(f.noticesOf("paseo-session"), ["已自动选择 lgxglm/GLM-5.3"]);
+  assert.deepEqual(f.failover.reads, [[PLAN_BINGLM, PLAN_LGXGLM, PLAN_LDLGLM]], "each plan's allowance is read once to choose");
+
+  // lgxglm's 5-hour window gives out; the rest of its week waits for the window to return.
+  f.failover.quotas[PLAN_LGXGLM] = quotaEndingIn(100, 30, 26.4);
+  await f.prompt();
+  const sessionId = f.zcode();
+  f.sessionEvent({ type: "turn.started", sessionId, turnId: "turn_1", payload: { input: "hello", messageId: "m1" } });
+  f.fail(sessionId, "turn_1", FIVE_HOUR_LIMIT);
+  await flush();
+
+  assert.deepEqual(f.setModels().map((model) => model.providerId), [PLAN_LGXGLM, PLAN_LDLGLM], "onto the plan whose week ends next, not the fullest");
+  assert.equal(f.config().model, AUTO, "Paseo's picker is still told the automatic model");
+  assert.deepEqual(f.noticesOf("paseo-session"), [
+    "已自动选择 lgxglm/GLM-5.3",
+    `lgxglm 额度已用完（${describeResetTime(RESET_AT)}重置），已切换到 ldlglm/GLM-5.3 继续`,
+  ]);
+  assert.deepEqual(f.errors(), []);
+  assert.equal(f.sends().at(-1).content, FAILOVER_RESUME_TEXT);
+  assert.equal(f.sends().at(-1).modelSelection.providerId, PLAN_LDLGLM, "carried on there");
 });
 
 test("a session that names no model starts on the automatic one when what ZCode starts it on has one", async (t) => {

@@ -43,6 +43,13 @@ const used = (fiveHour, weekly, resetsAt = RESET) => ({
   fiveHour: { usedPct: fiveHour, ...(resetsAt ? { resetsAt } : {}) },
   ...(weekly !== undefined ? { weekly: { usedPct: weekly } } : {}),
 });
+/** When a window that closes `hours` from `now` reopens. */
+const endsIn = (hours, now) => new Date(now.getTime() + hours * 3_600_000);
+/** An account's two windows by the share of each that is used, its week ending at `resetsAt`. */
+const usedUntil = (fiveHour, weekly, resetsAt) => ({
+  fiveHour: { usedPct: fiveHour },
+  weekly: { usedPct: weekly, ...(resetsAt ? { resetsAt } : {}) },
+});
 const byId = (accounts) => new Map(accounts.map((account) => [account.providerId, account]));
 const ids = (candidates) => candidates.map((candidate) => candidate.account.providerId);
 
@@ -397,7 +404,72 @@ test("a spent account is left alone until it resets, and a later failure never s
 
 // ---- Choosing where to continue ----
 
-test("a session continues on the plan with the most left of its tighter window", () => {
+test("a session goes to the plan whose weekly allowance returns soonest, whatever each has left", () => {
+  const now = new Date("2026-12-28T03:24:33Z");
+  // What the four plans' quota endpoints said one morning: binglm nearly untouched,
+  // with a week ahead of it; ldczcode a sixth gone, its week ending tomorrow.
+  const quotas = new Map([
+    ["zai-api", usedUntil(5, 1, endsIn(167.5, now))],
+    ["zai-api-2", usedUntil(0, 100, endsIn(26.4, now))],
+    ["zai-api-3", usedUntil(11, 24, endsIn(44.7, now))],
+    ["zai-api-4", usedUntil(1, 16, endsIn(30, now))],
+  ]);
+
+  const ranked = rankFailoverCandidates({ accounts: ACCOUNTS, offers: () => true, cooldown: () => undefined, quotas, now });
+
+  assert.deepEqual(ids(ranked), ["zai-api-4", "zai-api-3", "zai-api"], "soonest week first, the fullest of them last; the spent one left out");
+  assert.deepEqual(ranked.map((candidate) => candidate.headroom), [84, 76, 95], "what each has left is told apart from where it ranks");
+});
+
+test("a weekly reset time that has passed, or that no endpoint gave, leaves a plan to the most left, after the plans whose week is dated", () => {
+  const now = new Date("2026-12-28T03:24:33Z");
+  const quotas = new Map([
+    ["zai-api", usedUntil(5, 1)],
+    ["zai-api-2", usedUntil(0, 40, endsIn(-1, now))],
+    ["zai-api-3", usedUntil(11, 24, endsIn(44.7, now))],
+    ["zai-api-4", usedUntil(1, 16, endsIn(30, now))],
+  ]);
+
+  assert.deepEqual(
+    ids(rankFailoverCandidates({ accounts: ACCOUNTS, offers: () => true, cooldown: () => undefined, quotas, now })),
+    ["zai-api-4", "zai-api-3", "zai-api", "zai-api-2"],
+    "the dated weeks first; then by what is left, a reset time an hour old being no date at all",
+  );
+});
+
+test("plans whose weeks end at the same moment stay in the order given, not by what is left", () => {
+  const now = new Date("2026-12-28T03:24:33Z");
+  const quotas = new Map([
+    ["zai-api", usedUntil(5, 10, endsIn(48, now))],
+    ["zai-api-2", usedUntil(0, 90, endsIn(48, now))],
+  ]);
+  const rank = (accounts) => ids(rankFailoverCandidates({ accounts, offers: () => true, cooldown: () => undefined, quotas, now }));
+
+  assert.deepEqual(rank(ACCOUNTS), ["zai-api", "zai-api-2", "zai-api-3", "zai-api-4"], "the fuller plan does not step ahead of the first");
+  assert.deepEqual(rank([ACCOUNTS[2], ACCOUNTS[1], ACCOUNTS[0], ACCOUNTS[3]]), ["zai-api-2", "zai-api", "zai-api-3", "zai-api-4"]);
+});
+
+test("sessions moved in one round go to the plans whose week ends soonest first, spread over them", () => {
+  const now = new Date("2026-12-28T03:24:33Z");
+  const quotas = new Map([
+    ["zai-api", usedUntil(5, 1, endsIn(167.5, now))],
+    ["zai-api-2", usedUntil(0, 30, endsIn(26.4, now))],
+    ["zai-api-3", usedUntil(11, 24, endsIn(44.7, now))],
+    ["zai-api-4", usedUntil(1, 16, endsIn(30, now))],
+  ]);
+  const rank = (assigned) => ids(rankFailoverCandidates({
+    accounts: ACCOUNTS, offers: () => true, cooldown: () => undefined, quotas, assigned, now,
+  }));
+
+  assert.deepEqual(rank(), ["zai-api-2", "zai-api-4", "zai-api-3", "zai-api"], "in the order their weeks end");
+  assert.deepEqual(rank(new Map([["zai-api-2", 1]])), ["zai-api-4", "zai-api-3", "zai-api-2", "zai-api"], "a second wait of 53 hours comes after ldlglm's 45");
+  assert.deepEqual(rank(new Map([["zai-api-2", 1], ["zai-api-4", 1]])), ["zai-api-3", "zai-api-2", "zai-api-4", "zai-api"], "53 and 60: ldlglm first now, lgxglm before a second session waits 60");
+  assert.deepEqual(rank(new Map([["zai-api-2", 1], ["zai-api-4", 1], ["zai-api-3", 1]])), ["zai-api-2", "zai-api-4", "zai-api-3", "zai-api"], "one session each, and lgxglm's 53 is the shortest wait again");
+  assert.deepEqual(rank(new Map([["zai-api-2", 5]])), ["zai-api-4", "zai-api-3", "zai-api-2", "zai-api"], "five sessions in, its 158 hours are still shorter than binglm's week");
+  assert.deepEqual(rank(new Map([["zai-api-2", 6]])), ["zai-api-4", "zai-api-3", "zai-api", "zai-api-2"], "the seventh would wait longer than for binglm's week to end");
+});
+
+test("with no plan saying when its week ends, a session continues on the plan with the most left of its tighter window", () => {
   const quotas = new Map([
     ["zai-api", used(100, 10)],
     ["zai-api-2", used(80, 30)],
@@ -420,7 +492,7 @@ test("a session continues on the plan with the most left of its tighter window",
   assert.equal(ranked[2].headroom, 20);
 });
 
-test("sessions moved in one round spread over the plans that have room", () => {
+test("with no plan saying when its week ends, sessions moved in one round spread over the plans that have room", () => {
   const quotas = new Map([
     ["zai-api", used(100, 10)],
     ["zai-api-2", used(5)],
