@@ -308,6 +308,13 @@ export interface DispatcherOptions {
         ) => Promise<Array<{ messageId: string; deleted: boolean }>>;
         schedule?: (callback: () => void, delayMs: number) => { clear: () => void };
       };
+  /**
+   * Idle-archive sweep. On by default: the agents of topics nobody has
+   * written to for `autoArchiveHours` are archived in Paseo, so finished
+   * topics do not pile up in the agent list. false disables it (tests that
+   * need no background reads); the delays are injectable.
+   */
+  autoArchiveWatch?: false | { firstDelayMs?: number; intervalMs?: number };
   now?: () => number;
   /** Progress-card PATCH throttle (default 2.5s; tests shrink it). */
   progressIntervalMs?: number;
@@ -525,6 +532,16 @@ const RETRYABLE_REPLY_FAILURE =
 const RATE_LIMIT_REPLY_FAILURE = /429|rate\s*limit|too many requests|频率|限流/i;
 /** First retry is quick; later ones ride out a short DNS/network flap. */
 const DEFAULT_REPLY_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
+/**
+ * How soon after start the idle-archive sweep first runs, and how often after
+ * that. A topic is archived by the hour, so minutes of delay do not matter;
+ * the wait only lets the daemon settle after a restart before it is asked
+ * about every topic agent at once.
+ */
+const ARCHIVE_SWEEP_FIRST_MS = 30_000;
+const ARCHIVE_SWEEP_INTERVAL_MS = 10 * 60_000;
+/** Topic rows the status carries; the settings page shows the newest first. */
+const MAX_STATUS_SESSIONS = 100;
 
 function isRetryableReplyFailure(message: string): boolean {
   return RETRYABLE_REPLY_FAILURE.test(message);
@@ -852,6 +869,9 @@ export function createDispatcher(options: DispatcherOptions) {
     try {
       await currentValues();
       await sessions.recoverPendingTurns();
+      // Then read from Paseo what older mappings never stored: the title each
+      // agent is listed under, and whether it was archived meanwhile.
+      await sessions.backfillSessions();
     } catch (error) {
       log("恢复重启前的轮次失败", error instanceof Error ? error.message : String(error));
     }
@@ -4592,6 +4612,41 @@ export function createDispatcher(options: DispatcherOptions) {
         });
   recallWatcher?.start();
 
+  // The idle-archive sweep. The setting is read on every pass, so a change on
+  // the settings page takes effect without a message to wake the plugin; at 0
+  // nothing is archived. It says nothing in the chat: archiving is Paseo
+  // housekeeping, and the topic hears from the bot when it is written to again.
+  const archiveWatch = options.autoArchiveWatch === undefined ? {} : options.autoArchiveWatch;
+  let archiveTimer: ReturnType<typeof setTimeout> | null = null;
+  async function sweepIdleArchives(): Promise<void> {
+    const idleMs = (await options.readValues()).autoArchiveHours * 3_600_000;
+    if (!(idleMs > 0)) return;
+    const { archived, failed } = await sessions.archiveIdleTopics(idleMs);
+    if (archived.length > 0) {
+      log(
+        `闲置话题自动归档：${archived.length} 个智能体超过 ${idleMs / 3_600_000} 小时没有新消息，已在 Paseo 归档（话题再有消息时自动取消归档）`,
+        archived.join(" "),
+      );
+    }
+    if (failed > 0) log(`闲置话题自动归档：${failed} 个智能体归档失败，下一轮会再试`);
+  }
+  function scheduleArchiveSweep(delayMs: number): void {
+    if (archiveTimer) clearTimeout(archiveTimer);
+    archiveTimer = setTimeout(() => {
+      archiveTimer = null;
+      sweepIdleArchives()
+        .catch((error: unknown) => log("闲置话题自动归档失败", error instanceof Error ? error.message : String(error)))
+        .finally(() => {
+          if (archiveTimer === null && !disposed) {
+            scheduleArchiveSweep(archiveWatch === false ? 0 : archiveWatch.intervalMs ?? ARCHIVE_SWEEP_INTERVAL_MS);
+          }
+        });
+    }, delayMs);
+    archiveTimer.unref?.();
+  }
+  let disposed = false;
+  if (archiveWatch !== false) scheduleArchiveSweep(archiveWatch.firstDelayMs ?? ARCHIVE_SWEEP_FIRST_MS);
+
   return {
     handleMessageEvent,
     handleRecalled,
@@ -4606,7 +4661,12 @@ export function createDispatcher(options: DispatcherOptions) {
     drainOutbox: () => outboxWatcher?.tick() ?? Promise.resolve(),
     runCronTick: () => cron.tick(),
     checkRecalls: () => recallWatcher?.tick() ?? Promise.resolve(0),
+    /** Test hook: one idle-archive pass with the setting as it stands. */
+    sweepIdleArchives,
     dispose: () => {
+      disposed = true;
+      if (archiveTimer) clearTimeout(archiveTimer);
+      archiveTimer = null;
       persistPendingNow();
       outboxWatcher?.stop();
       recallWatcher?.stop();
@@ -4616,22 +4676,26 @@ export function createDispatcher(options: DispatcherOptions) {
       progressByTopic.clear();
       sessions.dispose();
     },
-    status: () => ({
-      sessions: sessions.status(),
-      unmatched: [...unmatchedRecent.values()],
-      botOpenId: cachedBotOpenId,
-      cron: cron.list().map((job) => ({
-        id: job.id,
-        chatId: job.chatId,
-        expression: job.expression,
-        prompt: job.prompt,
-        enabled: job.enabled,
-        nextRunAt: job.nextRunAt,
-        lastRunAt: job.lastRunAt,
-        lastError: job.lastError,
-      })),
-      pendingQuestions: pendingQuestions.size,
-    }),
+    status: () => {
+      const sessionRows = sessions.status();
+      return {
+        sessions: sessionRows.slice(0, MAX_STATUS_SESSIONS),
+        sessionTotal: sessionRows.length,
+        unmatched: [...unmatchedRecent.values()],
+        botOpenId: cachedBotOpenId,
+        cron: cron.list().map((job) => ({
+          id: job.id,
+          chatId: job.chatId,
+          expression: job.expression,
+          prompt: job.prompt,
+          enabled: job.enabled,
+          nextRunAt: job.nextRunAt,
+          lastRunAt: job.lastRunAt,
+          lastError: job.lastError,
+        })),
+        pendingQuestions: pendingQuestions.size,
+      };
+    },
   };
 }
 

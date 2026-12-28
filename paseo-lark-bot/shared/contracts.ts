@@ -168,15 +168,30 @@ export const larkBotStatusRpc = defineRpc({
     /** False after "unbind"; consumers stay stopped until re-enabled. */
     enabled: z.boolean(),
     botOpenId: z.string().nullable(),
+    /**
+     * The newest topic sessions, most recently used first (see `sessionTotal`
+     * for how many there are). This is the table the user reads to find the
+     * agent behind a topic, so it holds archived and restored ones too.
+     */
     sessions: z.array(
       z.object({
         chatId: z.string(),
+        /** The chat's name; empty when no binding named it. */
+        chatName: z.string(),
         topicKey: z.string(),
+        /** The agent's title in Paseo's list; null before the plugin knows it. */
+        title: z.string().nullable(),
         agentId: z.string().nullable(),
         busy: z.boolean(),
         queued: z.number(),
+        /** Epoch ms of the last turn on the agent; 0 when the plugin never ran one. */
+        lastActivityAt: z.number(),
+        /** Paseo has the agent archived; the next message in the topic lifts it. */
+        archived: z.boolean(),
       }),
     ),
+    /** How many topic sessions there are in all; `sessions` may hold fewer. */
+    sessionTotal: z.number(),
     /** Scheduled prompts managed with /cron (read-only on the status page). */
     cron: z.array(
       z.object({

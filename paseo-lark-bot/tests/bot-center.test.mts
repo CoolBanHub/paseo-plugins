@@ -13,6 +13,7 @@ import {
   findBinding,
   findModel,
   findProvider,
+  isGuestSession,
   issueMissingFieldHint,
   knownNames,
   layoutX,
@@ -25,6 +26,10 @@ import {
   readOpenIds,
   readValues,
   removalNotes,
+  sessionState,
+  sessionTitle,
+  shortAgentId,
+  timeAgo,
   workload,
   withBinding,
   withBindingAdded,
@@ -77,6 +82,7 @@ const status = (change: Partial<LarkBotStatus> = {}): LarkBotStatus => ({
   enabled: true,
   botOpenId: "ou_bot",
   sessions: [],
+  sessionTotal: 0,
   cron: [],
   pendingQuestions: 0,
   ...change,
@@ -140,7 +146,17 @@ test("the chat the dialog asks about is the page's, or the one it was opened wit
 });
 
 test("taking a chat away says what it still has going on, and nothing before the status was read", () => {
-  const session = (chatId: string, topicKey: string, busy: boolean) => ({ chatId, topicKey, agentId: null, busy, queued: 0 });
+  const session = (chatId: string, topicKey: string, busy: boolean) => ({
+    chatId,
+    chatName: "",
+    topicKey,
+    title: null,
+    agentId: null,
+    busy,
+    queued: 0,
+    lastActivityAt: 0,
+    archived: false,
+  });
   const job = (id: string, chatId: string) => ({
     id,
     chatId,
@@ -348,15 +364,56 @@ test("the line under the title counts what the bot has going on", () => {
       status({
         pendingQuestions: 3,
         sessions: [
-          { chatId: "oc_a", topicKey: "t1", agentId: null, busy: true, queued: 1 },
-          { chatId: "oc_b", topicKey: "t2", agentId: "a", busy: false, queued: 0 },
-          { chatId: "oc_b", topicKey: "t3", agentId: "b", busy: true, queued: 0 },
+          {
+            chatId: "oc_a", chatName: "", topicKey: "t1", title: null, agentId: null, busy: true, queued: 1,
+            lastActivityAt: 0, archived: false,
+          },
+          {
+            chatId: "oc_b", chatName: "", topicKey: "t2", title: null, agentId: "a", busy: false, queued: 0,
+            lastActivityAt: 0, archived: false,
+          },
+          {
+            chatId: "oc_b", chatName: "", topicKey: "t3", title: null, agentId: "b", busy: true, queued: 0,
+            lastActivityAt: 0, archived: false,
+          },
         ],
       }),
       values,
     ),
     "2 个会话 · 2 个话题处理中 · 3 个问题待回答",
   );
+});
+
+test("a topic row is named by its agent's title, else by the tail of its topic id", () => {
+  assert.equal(sessionTitle({ title: "排查登录异常", topicKey: "om_1" }), "排查登录异常");
+  assert.equal(sessionTitle({ title: "  ", topicKey: "om_x100b7dd5745ba4acddad9baae4a4638" }), "话题 …d9baae4a4638");
+  // A guest session's key is the topic's key with a suffix of its own; the topic is what is named.
+  assert.equal(sessionTitle({ title: null, topicKey: "om_abcdef::guest" }), "话题 …om_abcdef");
+  assert.equal(isGuestSession("om_abcdef::guest"), true);
+  assert.equal(isGuestSession("om_abcdef"), false);
+});
+
+test("how long ago something happened, as the page says it", () => {
+  const now = Date.UTC(2026, 11, 28, 12, 0, 0);
+  assert.equal(timeAgo(0, now), "还没用过");
+  assert.equal(timeAgo(now - 20_000, now), "刚刚");
+  // A clock a little behind is not "in the future".
+  assert.equal(timeAgo(now + 30_000, now), "刚刚");
+  assert.equal(timeAgo(now - 5 * 60_000, now), "5 分钟前");
+  assert.equal(timeAgo(now - 3 * 3_600_000, now), "3 小时前");
+  assert.equal(timeAgo(now - 2 * 86_400_000, now), "2 天前");
+  assert.equal(timeAgo(now - 30 * 86_400_000, now), new Date(now - 30 * 86_400_000).toLocaleDateString());
+});
+
+test("what a topic's agent is doing, or that Paseo has it archived", () => {
+  assert.deepEqual(sessionState({ busy: true, archived: false }), { text: "处理中", tone: "warning" });
+  assert.deepEqual(sessionState({ busy: false, archived: true }), { text: "已归档", tone: "neutral" });
+  assert.deepEqual(sessionState({ busy: false, archived: false }), { text: "空闲", tone: "neutral" });
+});
+
+test("an agent is named by the short form of its id, the one Paseo's own lists show", () => {
+  assert.equal(shortAgentId("45e40894-aaaa-bbbb-cccc-dddddddddddd"), "45e40894");
+  assert.equal(shortAgentId(null), "");
 });
 
 test("where the app in use came from", () => {

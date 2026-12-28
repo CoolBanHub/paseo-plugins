@@ -7,6 +7,7 @@ import { join } from "node:path";
 //   larkBot(place)
 //
 //   <home>/plugin-settings/lark-bot/lark_bot.json   the plugin's saved settings: listening on, two groups bound
+//   <home>/plugin-data/lark-bot/topic-agents.json   three topic sessions, the oldest archived: the topic list
 //   <dir>/bin/lark-cli                              the fake the plugin talks to instead of the real one
 //
 // The fake is first on the instance's PATH, which is where the plugin looks after its own setting
@@ -29,6 +30,17 @@ const ALLOWED = [
   ["ou_fake_lisi", "李四"],
   ["ou_fake_wangwu", "王五"],
 ];
+/**
+ * Topic sessions, as the plugin's topic store keeps them: the topic's chat, the agent's title in
+ * Paseo, the agent id, how many minutes ago the topic was last used, and whether Paseo has the
+ * agent archived. The agents do not exist in the instance: the plugin only lists them, and a
+ * topic used within the day is never swept, so nothing here is archived or dropped mid-tour.
+ */
+const TOPICS = [
+  ["oc_fake_design_review", "查一下为什么打开订单列表这么慢", "0a1b2c3d-0000-4000-8000-000000000001", 5, false],
+  ["oc_fake_design_review", "修复登录页偶发白屏", "0a1b2c3d-0000-4000-8000-000000000002", 3 * 60, false],
+  ["oc_fake_incident_oncall", "清理测试服务器的磁盘", "0a1b2c3d-0000-4000-8000-000000000003", 3 * 24 * 60, true],
+];
 
 export function larkBot(place) {
   const file = join(place.home, "plugin-settings", "lark-bot", "lark_bot.json");
@@ -45,6 +57,22 @@ export function larkBot(place) {
   };
   mkdirSync(join(file, ".."), { recursive: true, mode: 0o700 });
   writeFileSync(file, `${JSON.stringify({ version: 1, values }, null, 2)}\n`, { mode: 0o600 });
+
+  const now = Date.now();
+  const chatNameOf = Object.fromEntries(BINDINGS.map(([chatId, name]) => [chatId, name]));
+  const topics = TOPICS.map(([chatId, title, agentId, minutesAgo, archived], index) => ({
+    topicKey: `om_fake_topic_${index + 1}`,
+    chatId,
+    chatName: chatNameOf[chatId],
+    agentId,
+    title,
+    lastActivityAt: now - minutesAgo * 60_000,
+    lastSeenMessageId: `om_fake_message_${index + 1}`,
+    ...(archived ? { archivedAt: now - 60 * 60_000 } : {}),
+  }));
+  const topicsFile = join(place.home, "plugin-data", "lark-bot", "topic-agents.json");
+  mkdirSync(join(topicsFile, ".."), { recursive: true, mode: 0o700 });
+  writeFileSync(topicsFile, `${JSON.stringify({ version: 1, topics }, null, 2)}\n`, { mode: 0o600 });
 
   mkdirSync(place.bin, { recursive: true });
   const cli = join(place.bin, "lark-cli");

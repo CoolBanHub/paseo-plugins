@@ -154,7 +154,7 @@ export function GlobalSettingsPage({
           <Card title="会话与工作区" hint="智能体会话怎么创建、命名与归属">
             <Toggle
               label="AI 生成会话标题"
-              hint="新话题第一次 @ 时用绑定的模型生成一句可读的标题；失败或超时就用话题文本"
+              hint="会话标题默认直接用话题在群里的文字（太长取开头）；只有话题没有文字时（比如只发了一张图 @ 机器人），才用绑定的模型生成一句标题，失败或超时就叫「新话题」"
               value={values.aiTitle}
               onChange={(aiTitle) => patch({ aiTitle })}
             />
@@ -172,6 +172,15 @@ export function GlobalSettingsPage({
               min={5}
               max={720}
               suffix="分钟"
+            />
+            <SaveNumber
+              label="闲置话题自动归档"
+              hint="话题超过这个小时数没有新消息，就在 Paseo 里归档它的智能体，列表不再越积越多；之后再在话题里 @ 机器人会自动取消归档，沿用原会话。0 表示不自动归档"
+              value={values.autoArchiveHours}
+              onCommit={(autoArchiveHours) => patch({ autoArchiveHours })}
+              min={0}
+              max={720}
+              suffix="小时"
             />
           </Card>
         ) : null}

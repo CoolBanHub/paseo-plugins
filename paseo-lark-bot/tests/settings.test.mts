@@ -253,6 +253,16 @@ describe("chat binding schema", () => {
     assert.equal(botValuesSchema.safeParse({ stuckTurnMinutes: 721 }).success, false);
   });
 
+  it("archives idle topics after a day unless told otherwise, and 0 keeps them", () => {
+    // Settings saved before the setting existed read as a day: that is what the page offers.
+    assert.equal(botValuesSchema.parse({}).autoArchiveHours, 24);
+    assert.equal(botValuesSchema.parse({ autoArchiveHours: 0 }).autoArchiveHours, 0);
+    assert.equal(botValuesSchema.parse({ autoArchiveHours: 720 }).autoArchiveHours, 720);
+    assert.equal(botValuesSchema.safeParse({ autoArchiveHours: -1 }).success, false);
+    assert.equal(botValuesSchema.safeParse({ autoArchiveHours: 721 }).success, false);
+    assert.equal(botValuesSchema.safeParse({ autoArchiveHours: 1.5 }).success, false);
+  });
+
   it("accepts one ack mode at a time and rejects combinations", () => {
     for (const mode of ["reaction", "reaction-done", "text", "off"] as const) {
       assert.equal(botValuesSchema.parse({ ackMode: mode }).ackMode, mode);

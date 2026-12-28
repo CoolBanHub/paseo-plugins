@@ -549,11 +549,19 @@ export const botValuesSchema = z.object({
    */
   stuckTurnMinutes: z.number().int().min(5).max(720).default(120),
   /**
-   * Name new topic sessions with a one-shot AI turn on the chat's bound
-   * provider (adds a short delay to the first reply). On failure, timeout,
-   * or when disabled, the title falls back to the sanitized topic text.
+   * Name a topic session with a one-shot AI turn when the topic has no words
+   * of its own (an @ that is only an image). Every other session is titled
+   * with the topic's own text, whatever this says. On failure or timeout the
+   * session is called 「新话题」.
    */
   aiTitle: z.boolean().default(true),
+  /**
+   * Archive a topic's agent in Paseo once nobody has written to the topic for
+   * this many hours, so finished topics do not pile up in the agent list. The
+   * mapping stays: the next message in the topic lifts the archive and resumes
+   * the same session. 0 keeps every agent where it is.
+   */
+  autoArchiveHours: z.number().int().min(0).max(720).default(24),
   /**
    * Post permission requests to the chat. Off by default: requests are
    * resolved in the Paseo client, and the finished answer still returns to

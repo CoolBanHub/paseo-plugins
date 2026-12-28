@@ -420,9 +420,16 @@ describe("createDispatcher", () => {
     h.dispatch.handleTurnEnded(turnEnded(h.agentId, "第二轮答复"));
     await flush();
     assert.ok(h.replies.some((reply) => reply.messageId === "om_2" && reply.text.includes("第二轮答复")));
-    assert.deepEqual(h.dispatch.status().sessions, [
-      { chatId: "oc_group", topicKey: "om_1", agentId: "agent-1", busy: false, queued: 0 },
-    ]);
+    assert.deepEqual(
+      h.dispatch.status().sessions.map((session) => [
+        session.chatId,
+        session.topicKey,
+        session.agentId,
+        session.busy,
+        session.queued,
+      ]),
+      [["oc_group", "om_1", "agent-1", false, 0]],
+    );
   });
 
   it("sends the AI-rewritten answer when replyRewrite is always", async () => {
@@ -5539,9 +5546,16 @@ describe("recalled messages", () => {
         .map((reply) => [reply.messageId, reply.text, reply.format]),
       [["om_2", RECALLED_QUEUED, "text"]],
     );
-    assert.deepEqual(h.dispatch.status().sessions, [
-      { chatId: "oc_group", topicKey: "om_1", agentId: "agent-1", busy: false, queued: 0 },
-    ]);
+    assert.deepEqual(
+      h.dispatch.status().sessions.map((session) => [
+        session.chatId,
+        session.topicKey,
+        session.agentId,
+        session.busy,
+        session.queued,
+      ]),
+      [["oc_group", "om_1", "agent-1", false, 0]],
+    );
   });
 
   it("posts the queued-recall notice under the topic root when the recalled message takes no replies", async () => {
@@ -5925,9 +5939,16 @@ describe("stopping a turn from the chat", () => {
       "no OnIt receipt is left on a message that will not be answered",
     );
     assert.match(JSON.stringify(h.cardUpdates.at(-1)?.card), /已按要求停止处理/u);
-    assert.deepEqual(h.dispatch.status().sessions, [
-      { chatId: "oc_group", topicKey: "om_1", agentId: "agent-1", busy: false, queued: 0 },
-    ]);
+    assert.deepEqual(
+      h.dispatch.status().sessions.map((session) => [
+        session.chatId,
+        session.topicKey,
+        session.agentId,
+        session.busy,
+        session.queued,
+      ]),
+      [["oc_group", "om_1", "agent-1", false, 0]],
+    );
 
     // A completion the daemon still reports afterwards is nobody's turn.
     h.dispatch.handleTurnEnded(turnEnded(h.agentId, "迟到的回复"));
@@ -6069,7 +6090,13 @@ describe("agents archived in Paseo", () => {
       sentReplies(h).filter(([, text]) => text.includes("已被归档")),
       [["om_1", ARCHIVED_NOTICE, "text"]],
     );
-    assert.deepEqual(h.dispatch.status().sessions, [], "nothing waits for a turn that cannot end");
+    assert.deepEqual(
+      h.dispatch.status().sessions.filter((session) => session.busy || session.queued > 0),
+      [],
+      "nothing waits for a turn that cannot end",
+    );
+    // The topic keeps its archived agent, and the list says so: the next message resumes it.
+    assert.equal(h.dispatch.status().sessions[0]?.archived, true);
 
     // The agent may still report an end; it answers to nobody now.
     h.dispatch.handleTurnEnded(turnEnded(h.agentId, "归档前的最后一句"));
@@ -6358,5 +6385,114 @@ describe("asking for the agent id", () => {
     );
     await flush();
     assert.equal(h.created.length, 1, "not a question about this topic's agent: it is work for the agent");
+  });
+});
+
+describe("idle archive sweep", () => {
+  const HOUR = 3_600_000;
+
+  /** A dispatcher whose topic store maps one topic, idle for two days, to an agent the fake daemon can archive. */
+  function sweepHarness(values: BotValues, extra: Partial<Parameters<typeof createDispatcher>[0]> = {}) {
+    const dir = mkdtempSync(join(tmpdir(), "lark-dispatcher-"));
+    const storePath = join(dir, "topic-agents.json");
+    const lastActivityAt = Date.now() - 48 * HOUR;
+    writeFileSync(
+      storePath,
+      JSON.stringify({
+        version: 1,
+        topics: [{ topicKey: "om_idle", chatId: "oc_group", agentId: "agent-idle", lastActivityAt, lastSeenMessageId: "om_idle" }],
+      }),
+    );
+    const archived: string[] = [];
+    const logs: string[] = [];
+    const paseo: SessionPaseoApi = {
+      agents: {
+        create: async () => {
+          throw new Error("no new session expected");
+        },
+        ref: (id) => ({
+          id,
+          send: async () => {},
+          refresh: async () => ({
+            agent: {
+              id,
+              provider: "claude",
+              cwd: "/tmp/project",
+              model: null,
+              createdAt: new Date(lastActivityAt).toISOString(),
+              updatedAt: new Date(lastActivityAt).toISOString(),
+              lastUserMessageAt: null,
+              status: "closed",
+              capabilities: {
+                supportsStreaming: true,
+                supportsSessionPersistence: true,
+                supportsDynamicModes: false,
+                supportsMcpServers: false,
+                supportsReasoningStream: false,
+                supportsToolInvocations: true,
+              },
+              currentModeId: null,
+              availableModes: [],
+              pendingPermissions: [],
+              persistence: null,
+              title: "查一下为什么这么慢",
+              labels: {},
+            },
+            project: null,
+          }),
+          archive: async () => {
+            archived.push(id);
+            return { archivedAt: new Date().toISOString() };
+          },
+          run: async () => ({ status: "idle", error: null, lastMessage: "ok" }),
+        }),
+      },
+    };
+    const h = makeHarness(values, {
+      paseo,
+      topicStorePath: storePath,
+      autoArchiveWatch: false,
+      log: (message, detail) => logs.push(message + (detail === undefined ? "" : " " + String(detail))),
+      ...extra,
+    });
+    return { ...h, archived, logs, dir };
+  }
+
+  it("archives what the setting calls idle, says so in the log, and keeps the topic listed as archived", async () => {
+    const h = sweepHarness(baseValues());
+    try {
+      await flush();
+      await h.dispatch.sweepIdleArchives();
+      assert.deepEqual(h.archived, ["agent-idle"]);
+      assert.match(h.logs.join("\n"), /闲置话题自动归档：1 个智能体超过 24 小时没有新消息/u);
+      assert.match(h.logs.join("\n"), /agent-idle/u);
+      const status = h.dispatch.status();
+      assert.equal(status.sessionTotal, 1);
+      assert.equal(status.sessions[0]?.archived, true);
+      assert.equal(status.sessions[0]?.agentId, "agent-idle", "the mapping stays, so the topic can resume");
+      assert.equal(status.sessions[0]?.title, "查一下为什么这么慢");
+      // Nothing is posted to the chat: archiving is Paseo housekeeping, not news for the topic.
+      assert.deepEqual(h.replies, []);
+    } finally {
+      h.dispatch.dispose();
+      rmSync(h.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("archives nothing at 0, and follows a change of the setting without a restart", async () => {
+    let values = baseValues({ autoArchiveHours: 0 });
+    const h = sweepHarness(values, { readValues: async () => values });
+    try {
+      await flush();
+      await h.dispatch.sweepIdleArchives();
+      assert.deepEqual(h.archived, [], "off is off");
+      // Raised on the settings page while the plugin runs: the next pass acts on it.
+      values = { ...values, autoArchiveHours: 12 };
+      await h.dispatch.sweepIdleArchives();
+      assert.deepEqual(h.archived, ["agent-idle"]);
+    } finally {
+      h.dispatch.dispose();
+      rmSync(h.dir, { recursive: true, force: true });
+    }
   });
 });

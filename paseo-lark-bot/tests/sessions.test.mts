@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   createSessionRegistry,
   sameDirectory,
+  topicTitleText,
   type SessionAgentHandle,
   type SessionAgentRefreshResult,
   type SessionPaseoApi,
@@ -125,6 +126,9 @@ function makeRefreshResult(
     status?: SessionAgentRefreshResult["agent"]["status"];
     updatedAt?: string;
     archivedAt?: string | null;
+    lastUserMessageAt?: string | null;
+    title?: string | null;
+    pendingPermissions?: unknown[];
   } = {},
 ): SessionAgentRefreshResult {
   const nowIso = new Date().toISOString();
@@ -136,7 +140,7 @@ function makeRefreshResult(
       model: null,
       createdAt: nowIso,
       updatedAt: overrides.updatedAt ?? nowIso,
-      lastUserMessageAt: null,
+      lastUserMessageAt: overrides.lastUserMessageAt ?? null,
       status: overrides.status ?? "idle",
       ...(overrides.archivedAt ? { archivedAt: overrides.archivedAt } : {}),
       capabilities: {
@@ -149,9 +153,9 @@ function makeRefreshResult(
       },
       currentModeId: null,
       availableModes: [],
-      pendingPermissions: [],
+      pendingPermissions: (overrides.pendingPermissions ?? []) as never,
       persistence: null,
-      title: null,
+      title: overrides.title ?? null,
       labels: {},
     },
     project: null,
@@ -1036,7 +1040,7 @@ describe("a turn cut off before it replies", () => {
 });
 
 describe("session titles", () => {
-  it("names new sessions with the AI one-liner when enabled", async () => {
+  it("titles a session with the topic's own words, and spends no naming turn on it", async () => {
     const h = makeHarness({ aiTitle: true });
     h.registry.enqueue(
       "om_1",
@@ -1048,38 +1052,41 @@ describe("session titles", () => {
       "看图",
     );
     await flush();
-    // The one-shot naming session is created first: no prompt, purpose label,
-    // auto-archive, and out of the interactive workspace focus.
+    // Only the topic's own agent: the people in the chat know the topic by its
+    // text, so that is what they look for in Paseo's list.
     assert.equal(h.created.length, 1);
-    assert.equal(h.created[0].prompt, undefined);
-    assert.deepEqual(h.created[0].labels, {
-      "lark-bot-purpose": "title",
-      "lark-bot-chat": "oc_group",
-      "lark-bot-topic": "om_1",
-    });
-    assert.equal(h.created[0].autoArchive, true);
-    assert.equal(h.created[0].background, true);
-    assert.equal(h.runCalls.length, 1);
-    assert.match(h.runCalls[0].text, /看图/);
-    // Once the naming turn answers, the topic session carries the AI title.
-    h.finishRun({ status: "idle", error: null, lastMessage: "“分析图片内容”" });
-    await flush();
-    assert.equal(h.created.length, 2);
-    assert.equal(h.created[1].title, "分析图片内容");
-    assert.equal(h.created[1].prompt, "【话题主题】看图\n\n【本次消息】帮我分析");
+    assert.equal(h.created[0].title, "看图");
+    assert.equal(h.created[0].prompt, "【话题主题】看图\n\n【本次消息】帮我分析");
+    assert.deepEqual(h.created[0].labels, { "lark-bot-chat": "oc_group", "lark-bot-topic": "om_1" });
+    assert.equal(h.runCalls.length, 0);
+    assert.equal(h.registry.status()[0]?.title, "看图");
   });
 
-  it("runs the naming turn inside the topic workspace instead of minting one", async () => {
+  it("titles a topic the @ itself opened with the @'s words, whatever the chat is called", async () => {
+    const h = makeHarness({ aiTitle: true });
+    // No thread root: the @ is the topic's first message. The chat's name is
+    // left out — the workspace already says it.
+    const longNameBinding: ChatBinding = { ...binding, chatName: "电竞需求对接专用讨论群" };
+    h.registry.enqueue("om_1", "oc_group", "om_1", "【话题主题】闲聊\n\n【本次消息】帮我修这个 bug", longNameBinding);
+    await flush();
+    assert.equal(h.created.length, 1);
+    assert.equal(h.created[0].title, "帮我修这个 bug");
+    assert.equal(h.registry.status()[0]?.chatName, "电竞需求对接专用讨论群", "the topic list still names the chat");
+  });
+
+  it("cuts a long topic to its first words, the way the chat's topic list shows it", async () => {
+    const h = makeHarness({ aiTitle: true });
+    const long = "订单列表打开特别慢，要点三四秒才出来，而且下拉刷新的时候整个页面都会卡住不动，安卓和苹果都这样";
+    h.registry.enqueue("om_1", "oc_group", "om_1", `【话题主题】${long}\n\n【本次消息】看一下`, binding, undefined, long);
+    await flush();
+    assert.equal(h.created.length, 1, "a topic with words is never handed to the naming turn");
+    assert.equal(h.created[0].title, `${long.slice(0, 39)}…`);
+  });
+
+  it("names a topic with no words of its own with the AI one-liner, inside the topic workspace", async () => {
     const h = makeHarness({ aiTitle: true, workspaces: { entries: [] } });
-    h.registry.enqueue(
-      "om_1",
-      "oc_group",
-      "om_1",
-      "【话题主题】看图\n\n【本次消息】帮我分析",
-      binding,
-      undefined,
-      "看图",
-    );
+    // An @ that is only an image: nothing in the chat names the topic.
+    h.registry.enqueue("om_1", "oc_group", "om_1", "【话题主题】[图片]\n\n【本次消息】", binding, undefined, "[图片]");
     await flush();
     // Only the shared 飞书任务 workspace exists; the naming session rides in it.
     assert.equal(h.wsCreated.length, 1);
@@ -1093,78 +1100,59 @@ describe("session titles", () => {
       "lark-bot-topic": "om_1",
     });
     assert.equal(h.created.length, 0);
+    assert.equal(h.runCalls.length, 1);
+    assert.match(h.runCalls[0].text, /图片/);
 
     h.finishRun({ status: "idle", error: null, lastMessage: "“分析图片内容”" });
     await flush();
     assert.equal(h.wsAgentCreates.length, 2);
     assert.equal(h.wsAgentCreates[1].title, "分析图片内容");
-    assert.equal(h.wsAgentCreates[1].prompt, "【话题主题】看图\n\n【本次消息】帮我分析");
+    assert.equal(h.wsAgentCreates[1].prompt, "【话题主题】[图片]\n\n【本次消息】");
     assert.equal(h.registry.workspaceForTopic("om_1")?.id, "ws-new");
   });
 
-  it("skips the naming helper when its workspace is unavailable", async () => {
-    const h = makeHarness({ aiTitle: true, workspaces: { entries: [], failCreate: true } });
-    h.registry.enqueue(
-      "om_1",
-      "oc_group",
-      "om_1",
-      "【话题主题】看图\n\n【本次消息】帮我分析",
-      binding,
-      undefined,
-      "看图",
-    );
-    await flush();
-    // No standalone naming create: that would mint an extra workspace on 0.15+.
-    assert.equal(h.wsAgentCreates.length, 0);
-    assert.equal(h.created.length, 1);
-    assert.equal(h.created[0].title, "看图");
-    assert.equal(h.created[0].background, undefined);
-  });
-
-  it("falls back to the sanitized topic text when the naming turn fails", async () => {
+  it("calls a wordless topic 「新话题」 when the naming turn fails", async () => {
     const h = makeHarness({ aiTitle: true });
-    h.registry.enqueue(
-      "om_1",
-      "oc_group",
-      "om_1",
-      "【话题主题】[图片]\n\n【本次消息】看下这张图",
-      binding,
-      undefined,
-      "[图片]",
-    );
+    h.registry.enqueue("om_1", "oc_group", "om_1", "【话题主题】[图片]\n\n【本次消息】", binding, undefined, "[图片]");
     await flush();
     h.finishRun({ status: "error", error: "provider down", lastMessage: null });
     await flush();
     assert.equal(h.created.length, 2);
-    assert.equal(h.created[1].title, "[图片]");
+    assert.equal(h.created[1].title, "新话题");
   });
 
-  it("skips the naming turn and clips the instruction when disabled", async () => {
+  it("skips the naming helper when its workspace is unavailable", async () => {
+    const h = makeHarness({ aiTitle: true, workspaces: { entries: [], failCreate: true } });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "【话题主题】[图片]\n\n【本次消息】", binding, undefined, "[图片]");
+    await flush();
+    // No standalone naming create: that would mint an extra workspace on 0.15+.
+    assert.equal(h.wsAgentCreates.length, 0);
+    assert.equal(h.created.length, 1);
+    assert.equal(h.created[0].title, "新话题");
+    assert.equal(h.created[0].background, undefined);
+  });
+
+  it("does without the naming turn when it is off", async () => {
     const h = makeHarness();
-    h.registry.enqueue("om_1", "oc_group", "om_1", "【话题主题】闲聊\n\n【本次消息】帮我修这个 bug", binding);
+    h.registry.enqueue("om_1", "oc_group", "om_1", "【话题主题】[图片]\n\n【本次消息】", binding, undefined, "[图片]");
     await flush();
     assert.equal(h.created.length, 1);
-    assert.equal(h.runCalls.length, 0);
-    assert.equal(h.created[0].title, "帮我修这个 bug");
+    assert.equal(h.created[0].title, "新话题");
   });
 
-  it("leaves the chat name out of the title so the task description gets full width", async () => {
-    const h = makeHarness({ aiTitle: true });
-    const longNameBinding: ChatBinding = { ...binding, chatName: "电竞需求对接专用讨论群" };
-    h.registry.enqueue(
-      "om_1",
-      "oc_group",
-      "om_1",
-      "【话题主题】算账\n\n【本次消息】计算 1-100 求和",
-      longNameBinding,
-      undefined,
-      "算账",
-    );
-    await flush();
-    h.finishRun({ status: "idle", error: null, lastMessage: "计算 1-100 求和并输出汇总" });
-    await flush();
-    assert.equal(h.created.length, 2);
-    assert.equal(h.created[1].title, "计算 1-100 求和并输出汇总");
+  it("reads a message's words for a title: its start, and nothing when it only names attachments", () => {
+    assert.equal(topicTitleText(null), null);
+    assert.equal(topicTitleText(""), null);
+    assert.equal(topicTitleText("  "), null);
+    assert.equal(topicTitleText("[图片]"), null);
+    assert.equal(topicTitleText("[图片] [文件]"), null);
+    assert.equal(topicTitleText("[图片] 这个设计稿帮我看看"), "[图片] 这个设计稿帮我看看");
+    // Several lines read as one, and lark-cli's pre-rendered image syntax is noise next to the words.
+    assert.equal(topicTitleText("第一行\n第二行"), "第一行 第二行");
+    assert.equal(topicTitleText("看这个 ![Image](img_v2_abc) 哪里不对"), "看这个 [图片] 哪里不对");
+    const long = "一二三四五六七八九十".repeat(5);
+    assert.equal(topicTitleText(long), `${long.slice(0, 39)}…`);
+    assert.equal(topicTitleText("一二三四五六七八九十".repeat(4)), "一二三四五六七八九十".repeat(4));
   });
 });
 
@@ -2231,13 +2219,14 @@ describe("topic agent store", () => {
     const dir = mkdtempSync(join(tmpdir(), "lark-sessions-"));
     const storePath = join(dir, "topic-agents.json");
     try {
+      const storedAt = Date.now();
       writeFileSync(storePath, JSON.stringify({
         version: 1,
         topics: [{
           topicKey: "om_1",
           chatId: "oc_group",
           agentId: "agent-gone",
-          lastActivityAt: Date.now(),
+          lastActivityAt: storedAt,
           lastSeenMessageId: "om_prev",
         }],
       }));
@@ -2272,7 +2261,19 @@ describe("topic agent store", () => {
         topicStoreDebounceMs: 10,
         callbacks: { onReply: () => {}, onNotice: () => {} },
       });
-      assert.equal(registry.status().length, 0, "restored topics are not live status rows");
+      // A restored mapping is a row of the topic list before it is ever used:
+      // the list is where the user looks for the agent behind a topic.
+      assert.deepEqual(registry.status(), [{
+        chatId: "oc_group",
+        chatName: "",
+        topicKey: "om_1",
+        title: null,
+        agentId: "agent-gone",
+        busy: false,
+        queued: 0,
+        lastActivityAt: storedAt,
+        archived: false,
+      }]);
       assert.equal(registry.targetForAgent("agent-gone"), "om_prev", "permission notices keep a reply target");
       registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
       await flush();
@@ -3553,6 +3554,390 @@ describe("agents archived in Paseo", () => {
       await flush();
       assert.equal(created, 1);
       assert.equal(registry.ownsAgent("agent-new"), true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("idle archive", () => {
+  const HOUR = 3_600_000;
+  const DAY = 24 * HOUR;
+  const NOW = Date.UTC(2026, 11, 28, 12, 0, 0);
+  const iso = (ms: number) => new Date(ms).toISOString();
+
+  /** One agent as the fake daemon keeps it. */
+  interface FakeAgent {
+    title: string | null;
+    status: SessionAgentRefreshResult["agent"]["status"];
+    updatedAt: string;
+    lastUserMessageAt: string | null;
+    archivedAt: string | null;
+    pendingPermissions: unknown[];
+    /** refresh() answers null, as the daemon does for an agent that was deleted. */
+    gone?: boolean;
+    /** archive() rejects with this. */
+    archiveError?: string;
+  }
+
+  interface Stored {
+    topicKey: string;
+    agentId: string;
+    lastActivityAt: number;
+    chatName?: string;
+    title?: string;
+    archivedAt?: number;
+    /** A turn that was in flight when the plugin stopped; the topic is restored busy. */
+    pendingTurn?: { target: string | null; startedAt: number };
+  }
+
+  interface IdleHarness {
+    registry: ReturnType<typeof createSessionRegistry>;
+    agents: Map<string, FakeAgent>;
+    /** Agents whose archive() the fake daemon was asked for. */
+    archived: string[];
+    refreshed: string[];
+    logs: string[];
+    unarchived: { chatId: string; topicKey: string; messageId: string; agentId: string }[];
+    runs: string[];
+    /** What the topic store holds right now. */
+    stored(): Array<Record<string, unknown>>;
+  }
+
+  function makeIdleHarness(
+    stored: Stored[],
+    agents: Record<string, Partial<FakeAgent>>,
+    options: { archive?: boolean; reload?: boolean } = {},
+  ): IdleHarness {
+    const dir = mkdtempSync(join(tmpdir(), "lark-sessions-"));
+    const storePath = join(dir, "topic-agents.json");
+    writeFileSync(
+      storePath,
+      JSON.stringify({
+        version: 1,
+        topics: stored.map((entry) => ({ chatId: "oc_group", ...entry })),
+      }),
+    );
+    const fake = new Map<string, FakeAgent>();
+    for (const [id, agent] of Object.entries(agents)) {
+      fake.set(id, {
+        title: null,
+        status: "closed",
+        updatedAt: iso(NOW - 30 * HOUR),
+        lastUserMessageAt: null,
+        archivedAt: null,
+        pendingPermissions: [],
+        ...agent,
+      });
+    }
+    const archived: string[] = [];
+    const refreshed: string[] = [];
+    const logs: string[] = [];
+    const unarchived: IdleHarness["unarchived"] = [];
+    const runs: string[] = [];
+    const snapshotOf = (id: string): SessionAgentRefreshResult =>
+      makeRefreshResult({
+        id,
+        status: fake.get(id)?.status,
+        updatedAt: fake.get(id)?.updatedAt,
+        lastUserMessageAt: fake.get(id)?.lastUserMessageAt,
+        archivedAt: fake.get(id)?.archivedAt,
+        title: fake.get(id)?.title,
+        pendingPermissions: fake.get(id)?.pendingPermissions,
+      });
+    const handleFor = (id: string): SessionAgentHandle => ({
+      id,
+      send: async () => {},
+      get archivedAt(): string | null {
+        return fake.get(id)?.archivedAt ?? null;
+      },
+      refresh: async () => {
+        refreshed.push(id);
+        return fake.get(id)?.gone ? null : snapshotOf(id);
+      },
+      ...(options.reload === false
+        ? {}
+        : {
+            reload: async () => {
+              const agent = fake.get(id)!;
+              agent.archivedAt = null;
+              agent.gone = false;
+              return snapshotOf(id);
+            },
+          }),
+      ...(options.archive === false
+        ? {}
+        : {
+            archive: async () => {
+              const agent = fake.get(id);
+              if (agent?.archiveError) throw new Error(agent.archiveError);
+              if (agent) agent.archivedAt = iso(NOW);
+              archived.push(id);
+              return { archivedAt: iso(NOW) };
+            },
+          }),
+      run: async (text) => {
+        runs.push(text);
+        return { status: "idle", error: null, lastMessage: "接着上次的说" };
+      },
+    });
+    const registry = createSessionRegistry({
+      paseo: {
+        agents: {
+          ref: (id) => {
+            if (!fake.has(id)) throw new Error("unexpected ref " + id);
+            return handleFor(id);
+          },
+          create: async () => {
+            throw new Error("a new session is not expected here");
+          },
+        },
+      },
+      getAiTitle: () => false,
+      now: () => NOW,
+      topicStorePath: storePath,
+      topicStoreDebounceMs: 10,
+      callbacks: {
+        onReply: () => {},
+        onNotice: () => {},
+        onAgentUnarchived: (chatId, topicKey, messageId, agentId) =>
+          unarchived.push({ chatId, topicKey, messageId, agentId }),
+        log: (message) => logs.push(message),
+      },
+    });
+    return {
+      registry,
+      agents: fake,
+      archived,
+      refreshed,
+      logs,
+      unarchived,
+      runs,
+      stored: () => (JSON.parse(readFileSync(storePath, "utf8")) as { topics: Array<Record<string, unknown>> }).topics,
+    };
+  }
+
+  it("archives the agent of a topic nobody has written to, and the next message resumes it", async () => {
+    const h = makeIdleHarness(
+      [{ topicKey: "om_a", agentId: "agent-a", lastActivityAt: NOW - 30 * HOUR }],
+      { "agent-a": { title: "排查登录异常" } },
+    );
+    assert.deepEqual(await h.registry.archiveIdleTopics(DAY), { archived: ["agent-a"], failed: 0 });
+    // The mapping outlives the archive: that is what lets the topic resume.
+    assert.equal(h.registry.agentIdForTopic("om_a"), "agent-a");
+    assert.deepEqual(h.registry.status(), [
+      {
+        chatId: "oc_group",
+        chatName: "",
+        topicKey: "om_a",
+        title: "排查登录异常",
+        agentId: "agent-a",
+        busy: false,
+        queued: 0,
+        lastActivityAt: NOW - 30 * HOUR,
+        archived: true,
+      },
+    ]);
+    // Written down, so the next start knows not to ask Paseo about it again.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal((h.stored()[0] as { archivedAt?: number }).archivedAt, NOW);
+    assert.equal((h.stored()[0] as { title?: string }).title, "排查登录异常");
+    // An archived agent is not archived twice.
+    assert.deepEqual(await h.registry.archiveIdleTopics(DAY), { archived: [], failed: 0 });
+    assert.deepEqual(h.archived, ["agent-a"]);
+    assert.match(h.logs.join("\n"), /idle for 24h/u);
+
+    // The topic is written to again: the archive is lifted, the same session answers.
+    h.registry.enqueue("om_a", "oc_group", "om_m1", "接着上次的", binding);
+    await flush();
+    assert.deepEqual(h.runs, ["接着上次的"]);
+    assert.deepEqual(h.unarchived, [{ chatId: "oc_group", topicKey: "om_a", messageId: "om_m1", agentId: "agent-a" }]);
+    assert.equal(h.registry.status()[0]?.archived, false);
+    assert.equal(h.agents.get("agent-a")?.archivedAt, null);
+  });
+
+  it("leaves alone every topic that is not idle", async () => {
+    const h = makeIdleHarness(
+      [
+        { topicKey: "om_recent", agentId: "agent-recent", lastActivityAt: NOW - 2 * HOUR },
+        { topicKey: "om_archived", agentId: "agent-archived", lastActivityAt: NOW - 40 * HOUR, archivedAt: NOW - DAY },
+        {
+          topicKey: "om_pending",
+          agentId: "agent-pending",
+          lastActivityAt: NOW - 40 * HOUR,
+          pendingTurn: { target: "om_old", startedAt: NOW - 3 * HOUR },
+        },
+        { topicKey: "om_running", agentId: "agent-running", lastActivityAt: NOW - 30 * HOUR },
+        { topicKey: "om_permission", agentId: "agent-permission", lastActivityAt: NOW - 30 * HOUR },
+        { topicKey: "om_in_paseo", agentId: "agent-in-paseo", lastActivityAt: NOW - 30 * HOUR },
+        { topicKey: "om_paseo_msg", agentId: "agent-paseo-msg", lastActivityAt: NOW - 30 * HOUR },
+      ],
+      {
+        "agent-running": { status: "running" },
+        "agent-permission": { pendingPermissions: [{ id: "p1" }] },
+        // Used from Paseo since: the plugin's own clock does not know, Paseo's does.
+        "agent-in-paseo": { updatedAt: iso(NOW - HOUR) },
+        "agent-paseo-msg": { lastUserMessageAt: iso(NOW - 30 * 60_000) },
+      },
+    );
+    assert.deepEqual(await h.registry.archiveIdleTopics(DAY), { archived: [], failed: 0 });
+    assert.deepEqual(h.archived, []);
+    // The first three are settled by the plugin's own bookkeeping, without asking Paseo.
+    assert.deepEqual([...h.refreshed].sort(), ["agent-in-paseo", "agent-paseo-msg", "agent-permission", "agent-running"]);
+    for (const [topicKey, agentId] of [
+      ["om_recent", "agent-recent"],
+      ["om_archived", "agent-archived"],
+      ["om_pending", "agent-pending"],
+      ["om_running", "agent-running"],
+      ["om_permission", "agent-permission"],
+      ["om_in_paseo", "agent-in-paseo"],
+      ["om_paseo_msg", "agent-paseo-msg"],
+    ]) {
+      assert.equal(h.registry.agentIdForTopic(topicKey), agentId);
+    }
+  });
+
+  it("notes an archive Paseo already made, and drops a mapping whose agent is gone", async () => {
+    const h = makeIdleHarness(
+      [
+        { topicKey: "om_arch", agentId: "agent-arch", lastActivityAt: NOW - 30 * HOUR },
+        { topicKey: "om_gone", agentId: "agent-gone", lastActivityAt: NOW - 30 * HOUR, chatName: "测试群" },
+      ],
+      { "agent-arch": { archivedAt: iso(NOW - HOUR), title: "改按钮颜色" }, "agent-gone": { gone: true } },
+    );
+    assert.deepEqual(await h.registry.archiveIdleTopics(DAY), { archived: [], failed: 0 });
+    assert.deepEqual(h.archived, []);
+    const rows = h.registry.status();
+    assert.deepEqual(rows.map((row) => [row.topicKey, row.archived, row.title]), [["om_arch", true, "改按钮颜色"]]);
+    // Nothing is left to resume: the next message starts a session there, as it would have anyway.
+    assert.equal(h.registry.agentIdForTopic("om_gone"), null);
+    assert.equal(h.registry.ownsAgent("agent-gone"), false);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.deepEqual(h.stored().map((entry) => entry.topicKey), ["om_arch"]);
+    assert.equal((h.stored()[0] as { archivedAt?: number }).archivedAt, NOW - HOUR);
+  });
+
+  it("counts an archive Paseo refuses, keeps the topic, and tries again next time", async () => {
+    const h = makeIdleHarness([{ topicKey: "om_a", agentId: "agent-a", lastActivityAt: NOW - 30 * HOUR }], {
+      "agent-a": { archiveError: "daemon busy" },
+    });
+    assert.deepEqual(await h.registry.archiveIdleTopics(DAY), { archived: [], failed: 1 });
+    assert.equal(h.registry.agentIdForTopic("om_a"), "agent-a");
+    assert.equal(h.registry.status()[0]?.archived, false);
+    assert.match(h.logs.join("\n"), /could not be archived: daemon busy/u);
+    h.agents.get("agent-a")!.archiveError = undefined;
+    assert.deepEqual(await h.registry.archiveIdleTopics(DAY), { archived: ["agent-a"], failed: 0 });
+  });
+
+  it("does nothing while the setting is off, or when the host cannot archive", async () => {
+    const h = makeIdleHarness([{ topicKey: "om_a", agentId: "agent-a", lastActivityAt: NOW - 30 * HOUR }], { "agent-a": {} });
+    assert.deepEqual(await h.registry.archiveIdleTopics(0), { archived: [], failed: 0 });
+    assert.deepEqual(h.refreshed, [], "nothing is read from Paseo either");
+
+    const old = makeIdleHarness([{ topicKey: "om_a", agentId: "agent-a", lastActivityAt: NOW - 30 * HOUR }], { "agent-a": {} }, { archive: false });
+    assert.deepEqual(await old.registry.archiveIdleTopics(DAY), { archived: [], failed: 0 });
+    assert.equal(old.registry.agentIdForTopic("om_a"), "agent-a");
+  });
+
+  it("learns titles and archive states from Paseo at start, for the topic list", async () => {
+    const h = makeIdleHarness(
+      [
+        { topicKey: "om_fresh", agentId: "agent-fresh", lastActivityAt: NOW - HOUR, chatName: "产品测试群" },
+        { topicKey: "om_arch", agentId: "agent-arch", lastActivityAt: NOW - 3 * DAY },
+        { topicKey: "om_known", agentId: "agent-known", lastActivityAt: NOW - HOUR, title: "已经知道的名字" },
+      ],
+      {
+        "agent-fresh": { title: "整理需求清单", updatedAt: iso(NOW - HOUR) },
+        "agent-arch": { archivedAt: iso(NOW - 2 * DAY), title: "修白屏" },
+        "agent-known": { title: "Paseo 里的名字不会被用来盖掉已存的" },
+      },
+    );
+    await h.registry.backfillSessions();
+    assert.deepEqual(
+      h.registry.status().map((row) => [row.topicKey, row.chatName, row.title, row.archived]),
+      [
+        ["om_fresh", "产品测试群", "整理需求清单", false],
+        ["om_known", "", "已经知道的名字", false],
+        ["om_arch", "", "修白屏", true],
+      ],
+    );
+    assert.deepEqual([...h.refreshed].sort(), ["agent-arch", "agent-fresh"]);
+    // Once per process.
+    await h.registry.backfillSessions();
+    assert.equal(h.refreshed.length, 2);
+  });
+
+  it("lists the topics a chat is named for, newest first, with what a new session is called", async () => {
+    const h = makeIdleHarness(
+      [
+        { topicKey: "om_old", agentId: "agent-old", lastActivityAt: NOW - 3 * DAY, chatName: "运维群", title: "重启服务" },
+        { topicKey: "om_new", agentId: "agent-new", lastActivityAt: NOW - HOUR, chatName: "运维群", title: "查磁盘" },
+      ],
+      { "agent-old": {}, "agent-new": {} },
+    );
+    assert.deepEqual(
+      h.registry.status().map((row) => [row.chatName, row.title]),
+      [
+        ["运维群", "查磁盘"],
+        ["运维群", "重启服务"],
+      ],
+    );
+  });
+});
+
+describe("archive notes", () => {
+  const NOW = Date.UTC(2026, 11, 28, 12, 0, 0);
+
+  it("forgets a stored archive once Paseo says the agent is not archived anymore", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lark-sessions-"));
+    const storePath = join(dir, "topic-agents.json");
+    try {
+      // Archived (by hand or by the sweep) when the plugin stopped; lifted by hand in Paseo since.
+      writeFileSync(
+        storePath,
+        JSON.stringify({
+          version: 1,
+          topics: [{ topicKey: "om_1", chatId: "oc_group", agentId: "agent-1", lastActivityAt: NOW - 3_600_000, archivedAt: NOW - 7_200_000 }],
+        }),
+      );
+      const reloads: string[] = [];
+      const unarchived: string[] = [];
+      const registry = createSessionRegistry({
+        paseo: {
+          agents: {
+            create: async () => {
+              throw new Error("the stored agent is resumed, not replaced");
+            },
+            ref: () => ({
+              id: "agent-1",
+              send: async () => {},
+              refresh: async () => makeRefreshResult({ id: "agent-1" }),
+              reload: async () => {
+                reloads.push("reloaded");
+                return makeRefreshResult({ id: "agent-1" });
+              },
+              run: async () => ({ status: "idle", error: null, lastMessage: "接着上次的说" }),
+            }),
+          },
+        },
+        now: () => NOW,
+        topicStorePath: storePath,
+        topicStoreDebounceMs: 10,
+        callbacks: {
+          onReply: () => {},
+          onNotice: () => {},
+          onAgentUnarchived: (_chatId, _topicKey, _messageId, agentId) => unarchived.push(agentId),
+        },
+      });
+      assert.equal(registry.status()[0]?.archived, true, "as far as the store knew");
+      registry.enqueue("om_1", "oc_group", "om_2", "接着上次的", binding);
+      await flush();
+      // Paseo never had it archived when asked: nothing to lift, nothing to announce.
+      assert.deepEqual(reloads, []);
+      assert.deepEqual(unarchived, []);
+      assert.equal(registry.status()[0]?.archived, false);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal("archivedAt" in (JSON.parse(readFileSync(storePath, "utf8")) as { topics: Array<Record<string, unknown>> }).topics[0]!, false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

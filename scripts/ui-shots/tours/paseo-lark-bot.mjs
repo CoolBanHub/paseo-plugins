@@ -47,5 +47,6 @@ export default {
     { name: "credentials", title: "应用凭证", run: "await press('应用凭证', 2500);" },
     { name: "global", title: "全局设置", run: "await press('全局设置', 2000);" },
     { name: "global-limits", title: "全局设置：安全与限制", run: "await press('全局设置', 2000); await press('安全与限制', 1500);" },
+    { name: "global-session", title: "全局设置：会话与工作区", run: "await press('全局设置', 2000); await press('会话', 1500);" },
   ],
 };

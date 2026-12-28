@@ -445,6 +445,54 @@ export function workload(status: LarkBotStatus | null, values: Pick<BotValues, "
   return parts.join(" · ");
 }
 
+// Topic sessions
+
+/** One row of 「话题会话」, as the status carries it. */
+export type TopicSession = LarkBotStatus["sessions"][number];
+
+/** Rows shown before 「显示全部」; the rest wait behind it. */
+export const TOPIC_ROWS = 20;
+
+/** A guest collaboration session rides under the topic's key with this suffix. */
+const GUEST_SUFFIX = "::guest";
+
+/** True for the read-only session a `/collab open` guest gets in a topic. */
+export function isGuestSession(topicKey: string): boolean {
+  return topicKey.endsWith(GUEST_SUFFIX);
+}
+
+/** The first characters of an agent id, the short form Paseo's own lists show. */
+export function shortAgentId(agentId: string | null): string {
+  return agentId ? agentId.slice(0, 8) : "";
+}
+
+/** What a topic is called on its row: the agent's title in Paseo, else the tail of its topic id. */
+export function sessionTitle(session: Pick<TopicSession, "title" | "topicKey">): string {
+  const title = session.title?.trim();
+  if (title) return title;
+  const root = isGuestSession(session.topicKey) ? session.topicKey.slice(0, -GUEST_SUFFIX.length) : session.topicKey;
+  return `话题 …${root.slice(-12)}`;
+}
+
+/** How long ago something happened, in the words the page uses. */
+export function timeAgo(at: number, now = Date.now()): string {
+  if (!at) return "还没用过";
+  const minutes = Math.floor(Math.max(0, now - at) / 60_000);
+  if (minutes < 1) return "刚刚";
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  const days = Math.floor(hours / 24);
+  return days < 7 ? `${days} 天前` : new Date(at).toLocaleDateString();
+}
+
+/** The tag on a topic's row: what its agent is doing, or that Paseo has it archived. */
+export function sessionState(session: Pick<TopicSession, "archived" | "busy">): { text: string; tone: Tone } {
+  if (session.busy) return { text: "处理中", tone: "warning" };
+  if (session.archived) return { text: "已归档", tone: "neutral" };
+  return { text: "空闲", tone: "neutral" };
+}
+
 // Issue tracking
 
 /** Columns the plugin creates itself on first use; no need to add them by hand. */

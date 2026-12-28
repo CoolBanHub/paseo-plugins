@@ -13,10 +13,13 @@ const TITLE_TARGET_CHARS = 40;
 const TITLE_MAX_CHARS = 60;
 
 /**
- * One-shot agent turn that names a Feishu topic session. It runs on the
- * chat's bound provider so no extra model configuration is needed. Any
- * failure — provider error, timeout, empty answer — resolves to null so the
- * caller can fall back to the sanitized topic text.
+ * One-shot agent turn that names a Feishu topic session which has no words of
+ * its own — an @ that is only an image or a file, so nothing in the chat names
+ * the topic. Every other topic is titled with its own text (see
+ * topicTitleText) and never gets here. It runs on the chat's bound provider so
+ * no extra model configuration is needed. Any failure — provider error,
+ * timeout, empty answer — resolves to null so the caller can fall back to a
+ * placeholder.
  *
  * The naming session carries the "lark-bot-purpose": "title" label (and
  * autoArchive) so companion plugins such as paseo-lark-notify can skip its

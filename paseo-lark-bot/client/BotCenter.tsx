@@ -51,9 +51,15 @@ import {
   errorMessage,
   findBinding,
   findProvider,
+  isGuestSession,
   layoutX,
   newBinding,
   permissionLabel,
+  sessionState,
+  sessionTitle,
+  shortAgentId,
+  timeAgo,
+  TOPIC_ROWS,
   workload,
   withBinding,
   withBindingAdded,
@@ -93,14 +99,18 @@ const CHATS_STALE_MS = 60_000;
 const chipOf = (chatId: string) => `binding:${chatId}`;
 
 export function BotCenterSurface(props: PluginSurfaceProps) {
+  // Older hosts hand a screen no navigation: the topic list then shows agent
+  // ids without the button that opens them in Paseo.
+  const navigation = props.navigation;
+  const openAgent = navigation ? (agentId: string) => navigation.openAgent({ agentId }) : undefined;
   return (
     <KitProvider theme={props.theme}>
-      <BotCenter />
+      <BotCenter openAgent={openAgent} />
     </KitProvider>
   );
 }
 
-function BotCenter() {
+function BotCenter({ openAgent }: { openAgent?: (agentId: string) => void }) {
   const c = useKit();
   const toast = useToast();
   const settings = useBotSettings();
@@ -521,6 +531,7 @@ function BotCenter() {
           onOpen={(chatId) => setPage({ kind: "binding", chatId })}
           onCredentials={() => setPage({ kind: "credentials" })}
           onGlobal={() => setPage({ kind: "global" })}
+          openAgent={openAgent}
         />
       </View>
     );
@@ -682,6 +693,7 @@ function OverviewPage({
   onRemove,
   onCredentials,
   onGlobal,
+  openAgent,
 }: {
   values: BotValues;
   providers: LarkBotProviderInfo[];
@@ -699,12 +711,13 @@ function OverviewPage({
   onRemove(binding: ChatBinding): void;
   onCredentials(): void;
   onGlobal(): void;
+  /** Shows an agent in Paseo; absent on hosts that give a screen no navigation. */
+  openAgent?(agentId: string): void;
 }) {
   const c = useKit();
   const consumer = status ? consumerLabel(status) : null;
   const card = status ? cardConsumerLabel(status.cardConsumerState) : null;
   const unread = statusError ? "读取失败" : "正在读取…";
-  const nameOf = (chatId: string) => findBinding(values, chatId)?.chatName || chatId;
   return (
     <ScrollView contentContainerStyle={{ padding: 12, paddingBottom: 24, gap: 16 }}>
       {statusError ? (
@@ -786,27 +799,7 @@ function OverviewPage({
         <CodeFact label="机器人身份" value={status ? status.botOpenId ?? "尚未读取" : unread} />
       </Card>
 
-      <Card
-        title={status ? `话题会话（${status.sessions.length}）` : "话题会话"}
-        hint="群聊里一个话题一个智能体会话；显示当前映射的会话和排队情况"
-      >
-        {status === null ? (
-          <Text style={{ ...type.body, color: c.muted }}>{unread}</Text>
-        ) : status.sessions.length === 0 ? (
-          <Text style={{ ...type.body, color: c.muted }}>现在没有进行中的话题会话。</Text>
-        ) : (
-          status.sessions.map((session) => (
-            <View key={`${session.chatId}:${session.topicKey}`} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Text numberOfLines={1} style={{ ...type.body, color: c.text, flexShrink: 1 }}>
-                {nameOf(session.chatId)}
-                <Text style={{ ...type.small, ...mono, color: c.muted }}> · 话题 …{session.topicKey.slice(-12)}</Text>
-              </Text>
-              <Tag label={session.busy ? "处理中" : "空闲"} tone={session.busy ? "warning" : "neutral"} />
-              {session.queued > 0 ? <Tag label={`排队 ${session.queued}`} tone="warning" /> : null}
-            </View>
-          ))
-        )}
-      </Card>
+      <TopicSessionsCard status={status} unread={unread} openAgent={openAgent} />
 
       <Card
         title={status ? `定时任务（${status.cron.length}）` : "定时任务"}
@@ -847,6 +840,87 @@ function OverviewPage({
         )}
       </Card>
     </ScrollView>
+  );
+}
+
+/**
+ * Which agent sits behind which topic. Paseo lists an agent by its title, and
+ * from there nothing leads back to the topic it answers; this table is where
+ * the two meet, newest first, archived ones included — the agent is still
+ * there and comes back on the topic's next message. The button at the end of
+ * a row opens that agent in Paseo.
+ */
+function TopicSessionsCard({
+  status,
+  unread,
+  openAgent,
+}: {
+  status: LarkBotStatus | null;
+  /** What the card says while the status cannot be read. */
+  unread: string;
+  /** Absent on hosts that give a screen no navigation. */
+  openAgent?: (agentId: string) => void;
+}) {
+  const c = useKit();
+  const [expanded, setExpanded] = useState(false);
+  // The status refreshes every few seconds; the choice to see all stays.
+  const rows = status ? (expanded ? status.sessions : status.sessions.slice(0, TOPIC_ROWS)) : [];
+  const hidden = status ? status.sessionTotal - rows.length : 0;
+  return (
+    <Card
+      title={status ? `话题会话（${status.sessionTotal}）` : "话题会话"}
+      hint="群聊里一个话题对应一个智能体会话，最近用过的排在前面；已归档的智能体在话题里有新消息时会自动恢复"
+    >
+      {status === null ? (
+        <Text style={{ ...type.body, color: c.muted }}>{unread}</Text>
+      ) : status.sessions.length === 0 ? (
+        <Text style={{ ...type.body, color: c.muted }}>现在没有话题会话。群里 @ 机器人之后，这里会列出每个话题和它的智能体。</Text>
+      ) : (
+        <View style={{ gap: 10 }}>
+          {rows.map((session) => {
+            const title = sessionTitle(session);
+            const state = sessionState(session);
+            const agentId = session.agentId;
+            return (
+              <View key={`${session.chatId}:${session.topicKey}`} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                  <Text numberOfLines={1} style={{ ...type.body, color: c.text }}>
+                    <Text style={{ fontWeight: "500" }}>{session.chatName || session.chatId}</Text>
+                    {" · "}{title}
+                  </Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                    {isGuestSession(session.topicKey) ? <Tag label="访客" /> : null}
+                    <Tag label={state.text} tone={state.tone} />
+                    {session.queued > 0 ? <Tag label={`排队 ${session.queued}`} tone="warning" /> : null}
+                    <Text numberOfLines={1} style={{ ...type.small, ...mono, ...nums, color: c.muted }}>
+                      智能体 {shortAgentId(agentId)} · {timeAgo(session.lastActivityAt)}
+                    </Text>
+                  </View>
+                </View>
+                {openAgent && agentId ? (
+                  <IconButton
+                    icon="ExternalLink"
+                    label={`在 Paseo 中打开「${title}」的智能体`}
+                    onPress={() => openAgent(agentId)}
+                  />
+                ) : null}
+              </View>
+            );
+          })}
+          {hidden > 0 || expanded ? (
+            <Button
+              size="sm"
+              tone="ghost"
+              label={expanded ? "只看最近的" : `显示更多（还有 ${hidden} 个）`}
+              onPress={() => setExpanded((value) => !value)}
+            />
+          ) : null}
+          {expanded && hidden > 0 ? (
+            <Text style={{ ...type.small, color: c.muted }}>更早的 {hidden} 个话题没有列出。</Text>
+          ) : null}
+        </View>
+      )}
+    </Card>
   );
 }
 

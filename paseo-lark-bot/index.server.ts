@@ -722,6 +722,7 @@ export default function contribute(server: PluginServerContext) {
       enabled: values.enabled,
       botOpenId: status?.botOpenId ?? null,
       sessions: status?.sessions ?? [],
+      sessionTotal: status?.sessionTotal ?? 0,
       cron: status?.cron ?? [],
       pendingQuestions: status?.pendingQuestions ?? 0,
     };

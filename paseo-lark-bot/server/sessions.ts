@@ -352,6 +352,12 @@ export interface SessionAgentHandle {
    */
   reload?: SdkAgentHandle["reload"];
   /**
+   * Optional archive, what the Paseo client's 「归档」 sends. The agent and its
+   * history stay; it only leaves the lists until reload() lifts the archive.
+   * Older hosts omit it, and topics then keep their agents where they are.
+   */
+  archive?(): Promise<{ archivedAt: string }>;
+  /**
    * Optional permission answer. dsh's ask_user_question arrives as a synthetic
    * permission request; the answer map is passed through `updatedInput`.
    * Older hosts omit it, in which case the question stays in Paseo.
@@ -507,11 +513,19 @@ export interface SessionProviderSnapshot {
 
 export interface ChatSessionStatus {
   chatId: string;
+  /** The chat's name as its binding last gave it; empty when none did. */
+  chatName: string;
   /** Thread root message id (om_…) the session serves. */
   topicKey: string;
+  /** What Paseo's agent list shows for the agent; null until it is known. */
+  title: string | null;
   agentId: string | null;
   busy: boolean;
   queued: number;
+  /** When the last turn on the agent ended (or started, while one runs). */
+  lastActivityAt: number;
+  /** True while Paseo has the agent archived, as far as the plugin has seen. */
+  archived: boolean;
 }
 
 /** One turn of the source message's timeline, as delivered by turn_ended. */
@@ -544,6 +558,8 @@ interface QueueItem {
 
 interface TopicState {
   chatId: string;
+  /** The chat's display name, from the binding that last drove the topic. */
+  chatName: string;
   agentId: string | null;
   handle: SessionAgentHandle | null;
   /**
@@ -556,6 +572,13 @@ interface TopicState {
    * mapping stored before this was recorded whose agent could not be asked.
    */
   cwd: string | null;
+  /** The agent's title, as Paseo's agent list shows it; null until known. */
+  title: string | null;
+  /**
+   * When Paseo archived the agent (by hand, or the idle sweep); null while it
+   * is not. The mapping outlives the archive: the next message resumes it.
+   */
+  archivedAt: number | null;
   /** FIFO of trigger message ids awaiting a thread reply. */
   pendingTargets: string[];
   queue: QueueItem[];
@@ -697,6 +720,11 @@ interface StoredTopic {
   cwd?: string;
   /** Set while a turn is in flight; recovered on the next plugin startup. */
   pendingTurn?: StoredPendingTurn;
+  /** The chat's name and the agent's title, for the settings page's topic list. */
+  chatName?: string;
+  title?: string;
+  /** Epoch ms when Paseo archived the agent; absent while it is not archived. */
+  archivedAt?: number;
 }
 
 /** Validate a persisted pending-turn marker; malformed entries are ignored. */
@@ -740,6 +768,46 @@ function isArchived(
   snapshot: SessionAgentRefreshResult | null,
 ): boolean {
   return snapshot ? Boolean(snapshot.agent?.archivedAt) : Boolean(handle.archivedAt);
+}
+
+/** When the agent's snapshot was archived, as epoch ms; null when it was not. */
+function snapshotArchivedMs(snapshot: SessionAgentRefreshResult): number | null {
+  const ms = Date.parse(String(snapshot.agent?.archivedAt ?? ""));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** When someone last wrote to the agent in Paseo itself, which the plugin does not see. */
+function snapshotUserMessageMs(snapshot: SessionAgentRefreshResult): number | null {
+  const raw = snapshot.agent?.lastUserMessageAt;
+  const ms = typeof raw === "string" ? Date.parse(raw) : NaN;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** True while something in Paseo still waits on the agent or its user. */
+function snapshotBusy(snapshot: SessionAgentRefreshResult): boolean {
+  const agent = snapshot.agent;
+  if (!agent) return true;
+  if (agent.activeTurn) return true;
+  if (Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length > 0) return true;
+  return Boolean(agent.backgroundWork?.runningCount);
+}
+
+/**
+ * Longest topic text kept as a title. Beyond it the first words stand in for
+ * the whole, the way the chat's own topic list shows a topic.
+ */
+const TITLE_TOPIC_CHARS = 40;
+
+/**
+ * A message's own words as a title: the start of its text, cut to its first
+ * words. Null when it has no words — only an image or a file, which are
+ * placeholders here — for then nothing in the chat names the topic.
+ */
+export function topicTitleText(text: string | null | undefined): string | null {
+  if (!text) return null;
+  const flat = sanitizeTopicText(text);
+  if (!flat.replace(/\[[^\]]*\]/g, "").trim()) return null;
+  return flat.length > TITLE_TOPIC_CHARS ? `${flat.slice(0, TITLE_TOPIC_CHARS - 1)}…` : flat;
 }
 
 const RUN_TIMEOUT_MS = 10 * 60_000;
@@ -794,11 +862,8 @@ const MAX_QUEUE_PER_TOPIC = 20;
 const QUEUED_NOTICE = "当前话题还在处理上一条消息，这条已排队，会在本轮结束后自动处理。";
 /** Bound topic state for long-running daemons. */
 const MAX_TOPICS = 500;
-/**
- * Clip for the fallback (non-AI) session title snippet. Matches the AI title
- * clip so both title paths read the same length.
- */
-const TITLE_FALLBACK_SNIPPET = 60;
+/** Agent reads in flight at once while the topic list learns titles and archive states. */
+const PROBE_CONCURRENCY = 4;
 
 export interface SessionCallbacks {
   /**
@@ -1084,10 +1149,13 @@ export function createSessionRegistry(options: {
   function freshTopicState(chatId: string): TopicState {
     return {
       chatId,
+      chatName: "",
       agentId: null,
       handle: null,
       workspace: null,
       cwd: null,
+      title: null,
+      archivedAt: null,
       pendingTargets: [],
       queue: [],
       busy: false,
@@ -1144,6 +1212,10 @@ export function createSessionRegistry(options: {
           if (topics.has(topicKey)) continue;
           const state = freshTopicState(chatId);
           state.agentId = agentId;
+          state.chatName = typeof record.chatName === "string" ? record.chatName : "";
+          state.title = typeof record.title === "string" && record.title ? record.title : null;
+          state.archivedAt =
+            typeof record.archivedAt === "number" && Number.isFinite(record.archivedAt) ? record.archivedAt : null;
           state.lastActivityAt = typeof record.lastActivityAt === "number" ? record.lastActivityAt : 0;
           state.lastSeenMessageId =
             typeof record.lastSeenMessageId === "string" && record.lastSeenMessageId
@@ -1190,6 +1262,9 @@ export function createSessionRegistry(options: {
           ...(Object.keys(state.overrides).length > 0 ? { overrides: state.overrides } : {}),
           ...(state.cwd ? { cwd: state.cwd } : {}),
           ...(state.pendingTurn ? { pendingTurn: state.pendingTurn } : {}),
+          ...(state.chatName ? { chatName: state.chatName } : {}),
+          ...(state.title ? { title: state.title } : {}),
+          ...(state.archivedAt !== null ? { archivedAt: state.archivedAt } : {}),
         });
       }
       // Keep in-flight markers when the store hits its cap: they cannot be
@@ -1271,6 +1346,13 @@ export function createSessionRegistry(options: {
     // lastActivityAt stays at the previous turn's end here so status ordering
     // reflects completed activity; drain() refreshes it once a turn starts.
     state.lastSeenMessageId = messageId;
+    // The chat's name travels with the topic: the title of a new session and
+    // the topic list both need it, also once the binding itself is gone.
+    const chatName = binding.chatName.trim();
+    if (chatName && chatName !== state.chatName) {
+      state.chatName = chatName;
+      scheduleTopicStoreSave();
+    }
     // Probe a long-running turn before the queue-full rejection so a full
     // backlog cannot pin a hung turn forever. The probe checks the real agent
     // status first; elapsed time alone never rebuilds. A permission wait is
@@ -1589,16 +1671,48 @@ export function createSessionRegistry(options: {
     state.stuckTimer = timer;
   }
 
-  function resetTopic(topicKey: string): void {
-    const state = topics.get(topicKey);
-    if (!state) return;
+  /**
+   * Drop the agent a topic points at. The topic keeps its chat, overrides and
+   * reply target; the next turn starts a fresh session, with a fresh title.
+   */
+  function forgetAgent(state: TopicState): void {
     detachTimeline(state);
-    state.turnUsage = null;
     if (state.agentId) agentToTopic.delete(state.agentId);
     state.agentId = null;
     state.handle = null;
     state.workspace = null;
     state.cwd = null;
+    state.title = null;
+    state.archivedAt = null;
+  }
+
+  /**
+   * Keep what a snapshot says of a topic's agent for the topic list: the title
+   * Paseo shows it under (mappings stored before titles were kept have none),
+   * and an archive the plugin did not see happen. True when it changed
+   * something, which is then saved.
+   */
+  function noteSnapshot(state: TopicState, snapshot: SessionAgentRefreshResult | null | undefined): boolean {
+    const agent = snapshot?.agent;
+    if (!agent) return false;
+    let changed = false;
+    if (!state.title && typeof agent.title === "string" && agent.title.trim()) {
+      state.title = agent.title;
+      changed = true;
+    }
+    if (agent.archivedAt && state.archivedAt === null) {
+      state.archivedAt = snapshotArchivedMs(snapshot!) ?? now();
+      changed = true;
+    }
+    if (changed) scheduleTopicStoreSave();
+    return changed;
+  }
+
+  function resetTopic(topicKey: string): void {
+    const state = topics.get(topicKey);
+    if (!state) return;
+    forgetAgent(state);
+    state.turnUsage = null;
     // The old turn is abandoned: its pending targets must not be consumed by
     // the next turn. Keep the queue itself so newly arrived messages survive.
     state.pendingTargets = [];
@@ -1848,12 +1962,7 @@ export function createSessionRegistry(options: {
       options.callbacks.log?.(
         `topic ${topicKey} ${workspaceGone ? "workspace" : "stored agent"} unavailable, rebuilding and retrying once: ${message.slice(0, 200)}`,
       );
-      detachTimeline(state);
-      if (state.agentId) agentToTopic.delete(state.agentId);
-      state.agentId = null;
-      state.handle = null;
-      state.workspace = null;
-      state.cwd = null;
+      forgetAgent(state);
       // The rebuilt session must not land in the archived workspace again.
       forgetWorkspace(item, resolveCwd(effectiveBinding(item.binding, state.overrides).cwd));
       // The new agent gets a fresh retry budget.
@@ -1950,15 +2059,12 @@ export function createSessionRegistry(options: {
   }
 
   /**
-   * Fallback snippet when AI titling is off or the naming turn fails: the
-   * sanitized thread-root text, else the current instruction extracted from
-   * the assembled prompt.
+   * The words of the @ itself, out of the assembled prompt: for a topic the @
+   * opened (the @ is the topic's first message) they are the topic's text.
    */
-  function fallbackTitleText(item: QueueItem): string {
-    if (item.topicRootText) return sanitizeTopicText(item.topicRootText, TITLE_FALLBACK_SNIPPET);
+  function instructionOf(item: QueueItem): string {
     const marker = item.prompt.indexOf("【本次消息】");
-    const instruction = marker >= 0 ? item.prompt.slice(marker + "【本次消息】".length) : item.prompt;
-    return sanitizeTopicText(instruction, TITLE_FALLBACK_SNIPPET);
+    return marker >= 0 ? item.prompt.slice(marker + "【本次消息】".length) : item.prompt;
   }
 
   /** Subscribe the progress card to the agent's live timeline. */
@@ -2022,9 +2128,12 @@ export function createSessionRegistry(options: {
   }
 
   /**
-   * Prefer an AI one-line title; anything less becomes the sanitized text.
-   * The title is the bare task description: the shared workspace is already
-   * named "飞书任务", so a per-session "飞书" marker would only eat width.
+   * The title is the topic's own words: the text that opened the topic in the
+   * chat — its first message, or the @ that started it — cut to its first
+   * words. That is what the people in the chat know the topic by, and what
+   * they scan Paseo's agent list for; the chat's name is left out of it, as
+   * the workspace already says it. Only a topic with no words of its own (an @
+   * that is just an image) is named by the one-shot AI turn.
    */
   async function resolveTitle(
     topicKey: string,
@@ -2034,6 +2143,8 @@ export function createSessionRegistry(options: {
     workspace: SessionWorkspaceHandle | null,
   ): Promise<string> {
     const state = stateFor(topicKey, "");
+    const own = topicTitleText(item.topicRootText) ?? topicTitleText(instructionOf(item));
+    if (own) return own;
     if (getAiTitle()) {
       const generated = await generateTopicTitle({
         paseo: options.paseo,
@@ -2047,7 +2158,7 @@ export function createSessionRegistry(options: {
       });
       if (generated) return generated;
     }
-    return fallbackTitleText(item) || "新话题";
+    return "新话题";
   }
 
   /**
@@ -2095,7 +2206,9 @@ export function createSessionRegistry(options: {
             (error instanceof Error ? error.message : String(error)),
         );
       }
-      let alive = restored !== null;
+      // An archive read before the restart counts too: without a snapshot to
+      // say otherwise the agent is treated as archived and reopened below.
+      let alive = restored !== null && state.archivedAt === null;
       let snapshot: SessionAgentRefreshResult | null | undefined;
       if (restored?.refresh) {
         try {
@@ -2104,12 +2217,16 @@ export function createSessionRegistry(options: {
         } catch (error) {
           // A transient refetch failure must not discard a live mapping; let
           // run() decide and recover there if the agent is really gone.
+          alive = state.archivedAt === null;
           options.callbacks.log?.(
             `topic ${topicKey} stored agent ${storedId} refresh failed: ` +
               (error instanceof Error ? error.message : String(error)),
           );
         }
       }
+      // The topic list shows what Paseo says here: the title its agent list
+      // carries, and an archive made while the plugin was not looking.
+      noteSnapshot(state, snapshot);
       // Archived is not gone. Reopening the session lifts the archive, and
       // the topic keeps this agent: its history, and its place in Paseo's
       // agent list where the user looked for it and found nothing.
@@ -2117,6 +2234,12 @@ export function createSessionRegistry(options: {
       if (!alive && restored) {
         unarchived = await unarchiveAgent(topicKey, restored);
         alive = unarchived;
+      }
+      // Alive means Paseo does not have it archived — also when the archive was
+      // lifted by hand while the plugin was not running.
+      if (alive && state.archivedAt !== null) {
+        state.archivedAt = null;
+        scheduleTopicStoreSave();
       }
       if (alive && restored) {
         state.handle = restored;
@@ -2134,11 +2257,7 @@ export function createSessionRegistry(options: {
         options.callbacks.log?.(
           `topic ${topicKey} stored agent ${storedId} is gone or stays archived; creating a new session`,
         );
-        agentToTopic.delete(storedId);
-        state.agentId = null;
-        state.handle = null;
-        state.workspace = null;
-        state.cwd = null;
+        forgetAgent(state);
       }
     }
     if (state.handle && state.cwd && !sameDirectory(state.cwd, cwd)) moveSession(topicKey, item, state, cwd);
@@ -2171,6 +2290,10 @@ export function createSessionRegistry(options: {
         memberDirectory = null;
       }
     }
+    const title = guestTurn
+      ? `协作访客 · ${(item.topicRootText?.trim() || item.prompt.trim() || "话题").slice(0, 20)}`
+      : await resolveTitle(topicKey, item, provider, cwd, workspace);
+    // The title is what the user finds an agent by in Paseo's list.
     const agentOptions = {
       config: providerCreateConfig(
         provider,
@@ -2183,9 +2306,7 @@ export function createSessionRegistry(options: {
         options.getLarkCliPath?.() ?? null,
         guestTurn,
       ),
-      title: guestTurn
-        ? `协作访客 · ${(item.topicRootText?.trim() || item.prompt.trim() || "话题").slice(0, 20)}`
-        : await resolveTitle(topicKey, item, provider, cwd, workspace),
+      title,
       labels: {
         "lark-bot-chat": state.chatId,
         "lark-bot-topic": topicKey,
@@ -2202,6 +2323,8 @@ export function createSessionRegistry(options: {
     state.handle = handle;
     state.workspace = workspace;
     state.cwd = cwd;
+    state.title = title;
+    state.archivedAt = null;
     attachTimeline(topicKey, state, handle);
     scheduleTopicStoreSave();
     return { handle, created: true };
@@ -2227,12 +2350,7 @@ export function createSessionRegistry(options: {
         `本会话绑定的工作目录已从 \`${previous}\` 改为 \`${cwd}\`，已在新目录重建会话：之前轮次的上下文不再延续，聊天记录仍会带上。`,
       );
     }
-    detachTimeline(state);
-    if (state.agentId) agentToTopic.delete(state.agentId);
-    state.agentId = null;
-    state.handle = null;
-    state.workspace = null;
-    state.cwd = null;
+    forgetAgent(state);
     state.lastRunText = null;
     // The new session gets a fresh retry budget.
     state.turnRetries = 0;
@@ -2655,6 +2773,8 @@ export function createSessionRegistry(options: {
     detachTimeline(state);
     // An archived agent has no live session left to run on.
     state.handle = null;
+    // Remembered so the topic list can say so, and the idle sweep skips it.
+    state.archivedAt = now();
     const dropped = state.queue.map((item) => item.messageId);
     state.queue = [];
     if (!state.busy) {
@@ -2730,18 +2850,181 @@ export function createSessionRegistry(options: {
     return result;
   }
 
+  /** What one idle-archive sweep did. */
+  interface ArchiveSweep {
+    /** Agents archived, in no particular order. */
+    archived: string[];
+    /** Agents whose archive Paseo refused; they are tried again next sweep. */
+    failed: number;
+  }
+
+  /**
+   * Read a topic's agent from Paseo and keep what the snapshot says of it
+   * (title, archive) for the topic list. Undefined when there is nothing to
+   * read or it could not be read: nothing may be decided on that. The handle
+   * is not kept; ensureAgent() attaches one with everything a turn needs.
+   */
+  async function readAgent(
+    topicKey: string,
+    state: TopicState,
+  ): Promise<{ handle: SessionAgentHandle; snapshot: SessionAgentRefreshResult | null } | undefined> {
+    const agentId = state.agentId;
+    if (!agentId) return undefined;
+    let handle: SessionAgentHandle;
+    try {
+      handle = state.handle ?? options.paseo.agents.ref(agentId);
+    } catch (error) {
+      options.callbacks.log?.(
+        `topic ${topicKey} agent ${agentId} could not be referenced: ` +
+          (error instanceof Error ? error.message : String(error)),
+      );
+      return undefined;
+    }
+    if (!handle.refresh) return undefined;
+    try {
+      const snapshot = await handle.refresh();
+      if (disposed || state.agentId !== agentId) return undefined;
+      noteSnapshot(state, snapshot);
+      return { handle, snapshot };
+    } catch (error) {
+      options.callbacks.log?.(
+        `topic ${topicKey} agent ${agentId} could not be read: ` +
+          (error instanceof Error ? error.message : String(error)),
+      );
+      return undefined;
+    }
+  }
+
+  /** Run `visit` on the topics `matches`, a few at a time, and wait for all. */
+  async function probeEach(
+    matches: (state: TopicState) => boolean,
+    visit: (topicKey: string, state: TopicState) => Promise<void>,
+  ): Promise<void> {
+    const targets = [...topics.entries()].filter(([, state]) => matches(state));
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < targets.length && !disposed) {
+        const [topicKey, state] = targets[next++]!;
+        await visit(topicKey, state);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, targets.length) }, () => worker()));
+  }
+
+  let backfillStarted = false;
+
+  /**
+   * Mappings stored before titles were kept have none: ask Paseo for the
+   * title its agent list shows, and whether the agent was archived meanwhile.
+   * Runs once per process; a topic in a turn is left for the turn to finish.
+   */
+  async function backfillSessions(): Promise<void> {
+    if (backfillStarted || disposed) return;
+    backfillStarted = true;
+    await probeEach((state) => state.agentId !== null && state.title === null && !state.busy, (topicKey, state) =>
+      readAgent(topicKey, state).then(() => undefined),
+    );
+  }
+
+  /** A topic whose agent no turn, queue or archive holds, idle for `idleMs` by the plugin's own clock. */
+  function idleCandidate(state: TopicState, idleMs: number, at: number): boolean {
+    return (
+      state.agentId !== null &&
+      state.archivedAt === null &&
+      !state.busy &&
+      state.queue.length === 0 &&
+      state.pendingTurn === null &&
+      at - state.lastActivityAt >= idleMs
+    );
+  }
+
+  let sweeping: Promise<ArchiveSweep> | null = null;
+
+  /**
+   * Archive the agents of topics nobody has written to for `idleMs`, so
+   * Paseo's agent list does not fill up with finished topics. Idle means no
+   * turn of this plugin since then and, as far as Paseo reports, no message
+   * typed into the agent in Paseo either. A topic with a turn running or
+   * waiting, an agent that is busy or waiting on its user, and one that
+   * cannot be read are left alone. The mapping stays: the next message in the
+   * topic lifts the archive and resumes the same session.
+   */
+  function archiveIdleTopics(idleMs: number): Promise<ArchiveSweep> {
+    if (sweeping) return sweeping;
+    if (disposed || !(idleMs > 0)) return Promise.resolve({ archived: [], failed: 0 });
+    sweeping = (async (): Promise<ArchiveSweep> => {
+      const archived: string[] = [];
+      let failed = 0;
+      const hours = Math.round((idleMs / 3_600_000) * 10) / 10;
+      await probeEach(
+        (state) => idleCandidate(state, idleMs, now()),
+        async (topicKey, state) => {
+          const agentId = state.agentId!;
+          const read = await readAgent(topicKey, state);
+          if (!read || state.agentId !== agentId) return;
+          if (read.snapshot === null) {
+            // Deleted in Paseo: nothing is left to resume, and the next message
+            // would start a session there anyway. Drop the dead mapping now.
+            options.callbacks.log?.(`topic ${topicKey} agent ${agentId} is gone; dropping the mapping`);
+            forgetAgent(state);
+            scheduleTopicStoreSave();
+            return;
+          }
+          if (state.archivedAt !== null) return;
+          const status = snapshotStatus(read.snapshot);
+          if (!status || RUNNING_STATUS.test(status) || snapshotBusy(read.snapshot)) return;
+          const lastActive = Math.max(
+            state.lastActivityAt,
+            snapshotTimestamp(read.snapshot) ?? 0,
+            snapshotUserMessageMs(read.snapshot) ?? 0,
+          );
+          if (now() - lastActive < idleMs) return;
+          // A message may have arrived while the agent was being read.
+          if (disposed || !idleCandidate(state, idleMs, now()) || !read.handle.archive) return;
+          try {
+            await read.handle.archive();
+          } catch (error) {
+            failed += 1;
+            options.callbacks.log?.(
+              `topic ${topicKey} agent ${agentId} could not be archived: ` +
+                (error instanceof Error ? error.message : String(error)),
+            );
+            return;
+          }
+          // Keeps the mapping (and notes the archive); a turn cannot be running here.
+          releaseArchivedTurn(topicKey, state);
+          archived.push(agentId);
+          options.callbacks.log?.(
+            `topic ${topicKey} agent ${agentId} archived: idle for ${hours}h（闲置话题自动归档）`,
+          );
+        },
+      );
+      return { archived, failed };
+    })().finally(() => {
+      sweeping = null;
+    });
+    return sweeping;
+  }
+
   function status(): ChatSessionStatus[] {
     return [...topics.entries()]
-      // Restored-but-unused mappings are not live topics: listing all of them
-      // after a restart would flood the status panel (up to MAX_TOPICS rows).
-      .filter(([, state]) => state.handle !== null || state.busy || state.queue.length > 0)
+      // Every topic that maps an agent is a row, archived ones included: this
+      // list is where the user looks for the agent behind a topic. A topic
+      // with neither an agent nor a turn is not a session yet.
+      .filter(([, state]) => state.agentId !== null || state.busy || state.queue.length > 0)
       .map(([topicKey, state]) => ({
         chatId: state.chatId,
+        chatName: state.chatName,
         topicKey,
+        title: state.title,
         agentId: state.agentId,
         busy: state.busy,
         queued: state.queue.length,
-      }));
+        lastActivityAt: state.lastActivityAt,
+        archived: state.archivedAt !== null,
+      }))
+      // Most recently used first: that is the topic being looked for.
+      .sort((a, b) => b.lastActivityAt - a.lastActivityAt);
   }
 
   /**
@@ -2774,6 +3057,8 @@ export function createSessionRegistry(options: {
     enqueue,
     handleTurnEnded,
     recoverPendingTurns,
+    backfillSessions,
+    archiveIdleTopics,
     ownsAgent,
     chatIdForAgent,
     topicKeyForAgent,
