@@ -246,9 +246,15 @@ export function BranchPane({
             <Tip label="拉取并快进">
               <IconButton icon="Download" label="拉取并快进" size={actionSize} iconSize={m.icon} disabled={busy !== null} onPress={onPull} />
             </Tip>
-            <Tip label="推送当前分支">
-              <IconButton icon="Upload" label="推送当前分支" size={actionSize} iconSize={m.icon} disabled={busy !== null} onPress={() => onPush(false)} />
-            </Tip>
+            {busy === "push" ? (
+              <View style={{ width: actionSize, height: actionSize, alignItems: "center", justifyContent: "center" }}>
+                <ActivityIndicator size="small" color={c.muted} />
+              </View>
+            ) : (
+              <Tip label="推送当前分支">
+                <IconButton icon="Upload" label="推送当前分支" size={actionSize} iconSize={m.icon} disabled={busy !== null} onPress={() => onPush(false)} />
+              </Tip>
+            )}
             <Tip label="刷新">
               <IconButton icon="RotateCw" label="刷新" size={actionSize} iconSize={m.icon} disabled={busy !== null} onPress={onRefresh} />
             </Tip>

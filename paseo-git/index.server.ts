@@ -16,7 +16,6 @@ import {
   gitMerge,
   gitPaths,
   gitPull,
-  gitPush,
   gitRecentMessages,
   gitRebase,
   gitRepos,
@@ -44,6 +43,7 @@ import {
 } from "./server/git-ops";
 import { runGit } from "./server/git-runner";
 import { proxyEnvFromValues } from "./server/proxy-env";
+import { PushJobs } from "./server/push-jobs";
 import { gitProxySettings } from "./shared/settings";
 import {
   gitBranchCreateRpc,
@@ -63,6 +63,7 @@ import {
   gitPathsRpc,
   gitPullRpc,
   gitPushRpc,
+  gitPushStateRpc,
   gitRecentMessagesRpc,
   gitRebaseRpc,
   gitReposRpc,
@@ -102,6 +103,8 @@ export default function contribute(server: PluginServerContext) {
   const unsubscribe = settings.subscribe(applyState);
 
   const run: GitRun = (args, cwd, timeoutMs) => runGit(args, cwd, timeoutMs, proxyEnv);
+  // A push runs on in the background — a pre-push hook may take minutes — and is asked about.
+  const pushJobs = new PushJobs(run);
 
   server.handle(gitReposRpc, ({ workspacePath }) => gitRepos(run, workspacePath));
   server.handle(gitStatusRpc, ({ repoPath }) => gitStatus(run, repoPath));
@@ -136,9 +139,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(gitWorktreePruneRpc, ({ repoPath }) => gitWorktreePrune(run, repoPath));
   server.handle(gitFetchRpc, ({ repoPath }) => gitFetch(run, repoPath));
   server.handle(gitPullRpc, ({ repoPath, strategy }) => gitPull(run, repoPath, strategy));
-  server.handle(gitPushRpc, ({ repoPath, setUpstream, force }) =>
-    gitPush(run, repoPath, setUpstream, force),
-  );
+  server.handle(gitPushRpc, ({ repoPath, setUpstream, force }) => pushJobs.start(repoPath, setUpstream, force));
+  server.handle(gitPushStateRpc, ({ repoPath }) => pushJobs.state(repoPath));
 
   // Working tree / staging / commit panel.
   server.handle(gitChangesRpc, ({ repoPath }) => gitChanges(run, repoPath));

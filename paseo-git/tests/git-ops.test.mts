@@ -2180,6 +2180,8 @@ const stopped = (stderr: string, command: string) =>
 
 /** 一个字都没打印就被停下的推送，在面板嘴里是什么。 */
 const TIMED_OUT = "连不上远端仓库：等了 120 秒没有回应，已中止；多半是网络或代理的问题，不是密钥或权限问题，检查网络或代理后重试";
+/** 推送的上限长些：它还要等仓库的推送前钩子（PUSH_TIMEOUT_MS，五分钟）。 */
+const PUSH_TIMED_OUT = "连不上远端仓库：等了 300 秒没有回应，已中止；多半是网络或代理的问题，不是密钥或权限问题，检查网络或代理后重试";
 
 /** 只有联网的命令失败（runChecked 先给参数带上 -c 全局选项），其余照常跑；失败成什么样由 `failed` 说。 */
 const failingRemotes = (failed: (command: string) => never): GitRun =>
@@ -2197,7 +2199,7 @@ test("远端收下连接却一直不回应、到超时被停下时报连不上�
     const pushed = await gitPush(stalled, repo.root, false);
     assert.equal(pushed.ok, false);
     assert.equal(pushed.rejected, null);
-    assert.equal(pushed.error, TIMED_OUT);
+    assert.equal(pushed.error, PUSH_TIMED_OUT);
     // 推送前的钩子跑到一半被停下：它说过的话比超时更说明情况
     const hooking = failingRemotes(() => {
       throw stopped("Running tests…\n.. 40 passed\n", "push");
@@ -2238,8 +2240,8 @@ test("真的等不到回应：获取、拉取、推送在超时后报连不上�
     // 上次 fetch 之后两边各有新提交：本地记着的远端既领先又落后
     await git(clone, "fetch", "-q", "origin");
     await git(clone, "remote", "set-url", "origin", `http://127.0.0.1:${(silence.address() as AddressInfo).port}/x.git`);
-    // 超时从 120 秒缩到 1 秒，不然这项测试要等上两分钟；提示里说的是插件自己的上限，不随这里缩
-    const impatient: GitRun = async (args, cwd, timeoutMs) => testRun(args, cwd, timeoutMs === 120_000 ? 1000 : timeoutMs);
+    // 超时从 120 秒（推送 300 秒）缩到 1 秒，不然这项测试要等上两分钟；提示里说的是插件自己的上限，不随这里缩
+    const impatient: GitRun = async (args, cwd, timeoutMs) => testRun(args, cwd, timeoutMs === 120_000 || timeoutMs === 300_000 ? 1000 : timeoutMs);
     const said = TIMED_OUT;
     assert.equal((await gitFetch(impatient, clone)).error, said);
     for (const strategy of [undefined, "rebase", "merge"] as const) {
@@ -2248,7 +2250,7 @@ test("真的等不到回应：获取、拉取、推送在超时后报连不上�
       assert.equal(pulled.diverged, null, "没 fetch 到，本地记着的差距说明不了这次失败");
       assert.equal(pulled.error, said);
     }
-    assert.equal((await gitPush(impatient, clone, false)).error, said);
+    assert.equal((await gitPush(impatient, clone, false)).error, PUSH_TIMED_OUT);
     // git 自己报了连不上的，同样不拿分叉解释
     const offline = failingRemotes(() => {
       throw Object.assign(new Error("exit 128"), { stderr: `${VIA_PROXY}\n` });

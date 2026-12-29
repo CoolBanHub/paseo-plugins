@@ -28,6 +28,8 @@ import type {
   LogResult,
   PathsResult,
   PullStrategy,
+  PushResult,
+  PushState,
   RawError,
   RecentMessagesResult,
   RepoCandidate,
@@ -59,6 +61,8 @@ export type {
   LogResult,
   PathsResult,
   PullStrategy,
+  PushResult,
+  PushState,
   RawError,
   RecentMessagesResult,
   RepoCandidate,
@@ -1835,12 +1839,12 @@ async function autostashParked(run: GitRun, root: string, kind: "merge" | "rebas
   );
 }
 
-export interface PushResult extends ActionResult {
-  /** True when the push was refused only because the branch has no upstream. */
-  needsUpstream: boolean;
-  /** Set when the remote refused the push because it holds commits the branch lacks. */
-  rejected: BranchGap | null;
-}
+/**
+ * How long a push may take. Fetches and pulls get two minutes; a push also waits for the
+ * repository's pre-push hook, which may check every plugin the push changes — minutes.
+ * The panel waits a little longer than this (`PUSH_GIVE_UP_MS`), so it is git that says.
+ */
+export const PUSH_TIMEOUT_MS = 300_000;
 
 /** One toast-sized line, counted before pushing so the number survives the update. */
 export function formatPushSummary(upstream: string, commits: number): string {
@@ -1930,7 +1934,7 @@ export async function gitPush(run: GitRun, cwd: string, setUpstream: boolean, fo
       if (!setUpstream) {
         return { ok: false, error: `分支 ${branch} 没有上游分支`, message: null, needsUpstream: true, rejected: null };
       }
-      await runChecked(run, ["push", "-u", "origin", ...(force ? ["--force-with-lease"] : []), branch], root, 120_000);
+      await runChecked(run, ["push", "-u", "origin", ...(force ? ["--force-with-lease"] : []), branch], root, PUSH_TIMEOUT_MS);
       return {
         ok: true,
         error: null,
@@ -1942,7 +1946,7 @@ export async function gitPush(run: GitRun, cwd: string, setUpstream: boolean, fo
     const commits = await countCommits(run, root, `${upstream}..HEAD`);
     const pushArgs = ["push"];
     if (force) pushArgs.push("--force-with-lease");
-    await runChecked(run, pushArgs, root, 120_000);
+    await runChecked(run, pushArgs, root, PUSH_TIMEOUT_MS);
     return {
       ok: true,
       error: null,

@@ -36,6 +36,7 @@ import {
   gitMergeRpc,
   gitPullRpc,
   gitPushRpc,
+  gitPushStateRpc,
   gitRebaseRpc,
   gitReposRpc,
   gitResetRpc,
@@ -58,6 +59,8 @@ import type {
   CommitDetail,
   CommitSummary,
   LogResult,
+  PushResult,
+  PushState,
   SequenceState,
   StatusResult,
   TagsResult,
@@ -66,6 +69,12 @@ import type {
 
 const PAGE_SIZE = 300;
 const AUTO_REFRESH_MS = 45_000;
+/** How often a push going on in the background is asked about. */
+const PUSH_POLL_MS = 1_000;
+/** A push gone on this long is said to be: a pre-push hook is checking the repository, and the wait is not a hang. */
+const PUSH_SLOW_MS = 3_000;
+/** The panel stops waiting for a push here; the daemon stops one itself a little before (PUSH_TIMEOUT_MS, five minutes). */
+const PUSH_GIVE_UP_MS = 330_000;
 /** Below this the branch pane folds into a modal of its own. */
 const NARROW_WIDTH = 640;
 /** Below this the commit list also drops the author column. */
@@ -89,6 +98,7 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
   const fetchRpc = useRpc(gitFetchRpc);
   const pullRpc = useRpc(gitPullRpc);
   const pushRpc = useRpc(gitPushRpc);
+  const pushStateRpc = useRpc(gitPushStateRpc);
   const tagsRpc = useRpc(gitTagsRpc);
   const tagCreateRpc = useRpc(gitTagCreateRpc);
   const tagDeleteManyRpc = useRpc(gitTagDeleteManyRpc);
@@ -423,30 +433,71 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
     }
   }, [afterMutation, pullRpc, refresh, toast]);
 
-  /** Push and report; a refused push opens the integrate dialog instead. */
+  /**
+   * Waits for a push that is going on in the background, asking the daemon how it is until it
+   * has ended; how it came out, or null when the panel moved to another repository while
+   * waiting. A push takes as long as the repository's pre-push hook does — minutes, where that
+   * hook checks every plugin the push changes — so it is not waited for in one call.
+   */
+  const awaitPush = useCallback(
+    async (repoPath: string, started: PushState): Promise<PushResult | null> => {
+      const since = started.startedAt ?? Date.now();
+      let state = started;
+      let said = false;
+      while (state.running) {
+        // The panel may have moved to another repository while the push was going.
+        if (repoPathRef.current !== repoPath) return null;
+        if (Date.now() - since > PUSH_GIVE_UP_MS) {
+          return { ok: false, error: "推送等了五分多钟还没有结果，不再等了；稍后刷新看远端有没有收到", message: null, needsUpstream: false, rejected: null };
+        }
+        if (!said && Date.now() - since > PUSH_SLOW_MS) {
+          said = true;
+          toast.show("推送在后台进行：先跑本机的推送前检查，可能要一两分钟，完成后会提示", { variant: "info" });
+        }
+        await new Promise((resolve) => setTimeout(resolve, PUSH_POLL_MS));
+        state = await pushStateRpc({ repoPath });
+      }
+      return state.result ?? { ok: false, error: "推送结束了，却没有结果", message: null, needsUpstream: false, rejected: null };
+    },
+    [pushStateRpc, toast],
+  );
+
+  /** Reports how a push came out — a summary, the upstream dialog, or the integrate dialog — and refreshes after one that went. */
+  const settlePush = useCallback(
+    (result: PushResult) => {
+      if (result.ok) {
+        setPushSetupBranch(null);
+        toast.show(result.message ?? "推送完成", { variant: "success" });
+        afterMutation();
+      } else if (result.needsUpstream) {
+        setPushSetupBranch(status?.currentBranch ?? "");
+      } else if (result.rejected) {
+        setIntegrate({ gap: result.rejected, pushAfter: true });
+        void refresh({ quiet: true }); // the daemon fetched to measure the gap
+      } else {
+        toast.error(result.error ?? "推送失败");
+      }
+    },
+    [afterMutation, refresh, status, toast],
+  );
+  const settlePushRef = useRef(settlePush);
+  settlePushRef.current = settlePush;
+  const awaitPushRef = useRef(awaitPush);
+  awaitPushRef.current = awaitPush;
+
+  /** Starts a push and reports how it came out once it has ended; a refused push opens the integrate dialog instead. */
   const pushNow = useCallback(
     async (setUpstream: boolean) => {
       const repoPath = repoPathRef.current;
       if (!repoPath) return;
       try {
-        const result = await pushRpc({ repoPath, setUpstream });
-        if (result.ok) {
-          setPushSetupBranch(null);
-          toast.show(result.message ?? "推送完成", { variant: "success" });
-          afterMutation();
-        } else if (result.needsUpstream) {
-          setPushSetupBranch(status?.currentBranch ?? "");
-        } else if (result.rejected) {
-          setIntegrate({ gap: result.rejected, pushAfter: true });
-          void refresh({ quiet: true }); // the daemon fetched to measure the gap
-        } else {
-          toast.error(result.error ?? "推送失败");
-        }
+        const result = await awaitPush(repoPath, await pushRpc({ repoPath, setUpstream }));
+        if (result !== null) settlePush(result);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
       }
     },
-    [afterMutation, pushRpc, refresh, status, toast],
+    [awaitPush, pushRpc, settlePush, toast],
   );
 
   const onPush = useCallback(
@@ -460,6 +511,35 @@ export function GitPanel({ theme, workspaceId, layout }: PluginWorkspacePanelPro
     },
     [pushNow],
   );
+
+  // A push still going from before — the panel was closed while a pre-push hook ran — is
+  // picked up when the panel opens on its repository, and reported as if started here.
+  useEffect(() => {
+    if (!repoPath) return;
+    let cancelled = false;
+    let setBusyHere = false;
+    void (async () => {
+      try {
+        const state = await pushStateRpc({ repoPath });
+        if (cancelled || !state.running || repoPathRef.current !== repoPath) return;
+        setBusyHere = true;
+        setBusy("push");
+        const result = await awaitPushRef.current(repoPath, state);
+        if (cancelled) return;
+        setBusyHere = false;
+        setBusy(null);
+        if (result !== null) settlePushRef.current(result);
+      } catch {
+        // Nothing to report: the next refresh shows where the repository stands.
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (setBusyHere) setBusy(null);
+    };
+    // awaitPush and settlePush change with the panel's state; the ones at the time do the waiting and the reporting.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repoPath, pushStateRpc]);
 
   /** Close the drift with a rebase or a merge, then push if a refused push was waiting for it. */
   const onIntegrate = useCallback(

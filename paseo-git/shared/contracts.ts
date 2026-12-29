@@ -411,6 +411,22 @@ export const gitPullRpc = defineRpc({
   }),
 });
 
+/** How a push came out, once it has ended. */
+const pushResult = gitError.extend({
+  message: z.string().nullable(),
+  /** True when the push was refused only because the branch has no upstream. */
+  needsUpstream: z.boolean().default(false),
+  /** Set when the remote refused the push because it holds commits the branch lacks. */
+  rejected: branchGap.nullable().default(null),
+});
+
+/** A repository's push as the daemon has it: still going, or how it came out. */
+const pushState = z.object({
+  running: z.boolean(),
+  startedAt: z.number().nullable(),
+  result: pushResult.nullable(),
+});
+
 export const gitPushRpc = defineRpc({
   name: "git.push",
   input: repoInput.extend({
@@ -419,13 +435,17 @@ export const gitPushRpc = defineRpc({
     /** --force-with-lease after the user confirms. */
     force: z.boolean().default(false),
   }),
-  output: gitError.extend({
-    message: z.string().nullable(),
-    /** True when the push was refused only because the branch has no upstream. */
-    needsUpstream: z.boolean().default(false),
-    /** Set when the remote refused the push because it holds commits the branch lacks. */
-    rejected: branchGap.nullable().default(null),
-  }),
+  // The push goes on in the background — a pre-push hook may take minutes, longer than a call
+  // into the daemon may wait — so this answers at once with it still running; git.push.state
+  // says how it is going, and how it came out once it has ended. A push asked for while one
+  // is going joins that one.
+  output: pushState,
+});
+
+export const gitPushStateRpc = defineRpc({
+  name: "git.push.state",
+  input: repoInput,
+  output: pushState,
 });
 
 // ---------------------------------------------------------------------------

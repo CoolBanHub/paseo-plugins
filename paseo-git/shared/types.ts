@@ -210,6 +210,28 @@ export interface BranchGap {
   pullRebase: boolean;
 }
 
+/** How a push came out, once it has ended. */
+export interface PushResult extends ActionResult {
+  /** True when the push was refused only because the branch has no upstream. */
+  needsUpstream: boolean;
+  /** Set when the remote refused the push because it holds commits the branch lacks. */
+  rejected: BranchGap | null;
+}
+
+/**
+ * A repository's push as the daemon has it. A push goes on in the background — a pre-push
+ * hook may take minutes, longer than a call into the daemon may wait — so starting one
+ * answers this at once, and asking about it answers it until the push has ended.
+ */
+export interface PushState {
+  /** The push is still going; its result is not in yet. */
+  running: boolean;
+  /** When the push started, in milliseconds since the epoch; null when this daemon started none. */
+  startedAt: number | null;
+  /** How the push came out, once it has ended; null while it runs and when none was started. */
+  result: PushResult | null;
+}
+
 export interface PathsResult extends RawError {
   dir: string;
   dirs: string[];

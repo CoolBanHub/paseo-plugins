@@ -74,7 +74,7 @@ merge/rebase/cherry-pick banners.
   提交信息（放不下就换行，最多三行）；手机上是抽屉（见「手机布局」）。
 - **状态头** — 仓库名、当前分支与上游领先/落后、改动计数（点击切到
   改动 Tab）；fetch（`--prune`）、pull（`--ff-only`）、push、手动刷新；
-  每 45 秒静默刷新。拉取/推送只提示一行摘要。
+  每 45 秒静默刷新。拉取/推送只提示一行摘要（推送在后台进行，见「推送」）。
 - **拉取** — 「拉取并快进」与分支菜单的「更新（拉取）」都是
   `git pull --ff-only`。未提交的改动与远端改到同一文件时 git 会拒绝移动
   分支，插件加 `--autostash` 重试：改动先自动贮藏、快进后合并回来（改动
@@ -98,6 +98,13 @@ merge/rebase/cherry-pick banners.
   （收起的改动在继续或中止后恢复）；整合完成但恢复这些改动时冲突，改动
   保留在贮藏并提示，同样不推送。默认选中项跟随仓库的 `pull.rebase` /
   `branch.<name>.rebase` 配置（未配置时为合并）。
+- **推送** — 推送在后台进行：仓库的推送前钩子可能要跑几分钟（比如逐个
+  检查改到的插件），比面板一次调用等得住的时间长，所以面板不等它，而是
+  每秒问一次进度，结束后再提示一行摘要。推送期间推送按钮转圈，超过三秒
+  先提示一句「推送在后台进行」。同一仓库同时只跑一个推送，推送进行中再点
+  会并入正在跑的那个；关掉面板再打开，还在跑的推送会接上并照常提示结果。
+  推送超过五分半钟仍没有结果就不再等（服务端到五分钟会停下 git），提示
+  稍后刷新查看远端。
 
 ### 改动 Tab（IDEA 提交流程）
 
@@ -174,9 +181,10 @@ merge/rebase/cherry-pick banners.
   时，不弹 git 那句「请确认有正确的访问权限」：提示先说「连不上远端
   仓库」和是哪里不通（解析不了主机名、连接被拒绝或超时、SSH 握手前就
   断开、代理连不上、传输中断），再说明这是网络或代理的问题，与密钥权限
-  无关。远端收下了连接却一直不回应、到超时（获取/拉取/推送 120 秒，读
-  远端标签 30 秒）才被停下时也一样，只是说「多半是」：推送前的钩子
-  一个字不输出地跑过 120 秒也是这个样子。钩子有输出时显示钩子的输出。
+  无关。远端收下了连接却一直不回应、到超时（获取/拉取 120 秒，推送 5 分钟
+  ——它还要等推送前钩子——读远端标签 30 秒）才被停下时也一样，只是说
+  「多半是」：推送前的钩子一个字不输出地跑过 5 分钟也是这个样子。钩子有
+  输出时显示钩子的输出。
   密钥被拒（`Permission denied`）、仓库不存在、HTTP 状态码、证书
   不受信任仍显示 git 原文。
 
@@ -217,6 +225,18 @@ merge/rebase/cherry-pick banners.
   because git still exits 0 when restoring the autostash conflicts, the
   unmerged paths decide whether the pull really finished. The integrate
   dialog's wording is `client/integrate.ts` (pure, tested).
+- A push goes on in the background (`server/push-jobs.ts`): a pre-push hook
+  may take minutes, longer than a call into the daemon may wait, so
+  `git.push` answers at once with the push still running, and
+  `git.push.state` says how it is going and, once it has ended, how it came
+  out. The panel asks every second until then, the push button turning, and
+  says so once a push has gone on for three seconds; it reports the outcome
+  as one call would have, and picks a push still going back up when the
+  panel opens on its repository. One push to a repository at a time — one
+  asked for while another is going joins it — and what is kept is this
+  daemon's own: a push from a terminal, or one started before the plugin was
+  reloaded, is not seen. The push gets five minutes (`PUSH_TIMEOUT_MS`)
+  where a fetch or a pull gets two; the panel stops waiting a little after.
 - What each worktree is doing is read next to its entry in `gitWorktrees`:
   three git processes per worktree, eight worktrees at a time —
   `status --porcelain=v2 --branch` in its folder for the changes it has not
@@ -252,10 +272,11 @@ merge/rebase/cherry-pick banners.
   the keys for a dropped connection. Only the transport's own lines count
   (`ssh:`, curl's `unable to access`, `nc` refusing to dial a proxy); an
   access refusal keeps git's words. A remote command (`fetch`, `pull`, `push`,
-  `ls-remote`) that the timeout stopped — execFile's error carries `killed`
-  — having printed nothing is said the same way in `runChecked` (`remoteWhy`
-  keeps the cause for a sentence that names the remote itself), with 多半
-  rather than 是: a silent pre-push hook looks no different.
+  `ls-remote`) that the timeout stopped — two minutes; five for a push, which
+  also waits for the repository's pre-push hook — execFile's error carries
+  `killed` — having printed nothing is said the same way in `runChecked`
+  (`remoteWhy` keeps the cause for a sentence that names the remote itself),
+  with 多半 rather than 是: a silent pre-push hook looks no different.
 - Committing checked files stages them first, which would resolve a
   conflicted file whatever it holds and bypass git's own "unmerged files"
   refusal. So, like 继续, the commit refuses files that are unmerged and
