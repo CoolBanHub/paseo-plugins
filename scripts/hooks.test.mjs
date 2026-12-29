@@ -191,7 +191,7 @@ function recorder() {
   };
 }
 
-test("推送前跑什么：改到的插件跑 typecheck 和 test，根目录的检查也跑；没碰插件的推送什么都不跑", (t) => {
+test("推送前跑什么：改到的插件跑 typecheck 和 test，根目录的检查也跑；没碰插件的推送什么都不跑", async (t) => {
   const root = tree(t);
   const { ran, run } = recorder();
   const line = (commit, had) => `refs/heads/main ${commit} refs/heads/main ${had}`;
@@ -200,17 +200,38 @@ test("推送前跑什么：改到的插件跑 typecheck 和 test，根目录的�
     const base = fakeGit({ head, remoteMain: null, holds });
     return (args) => (args[0] === "diff" ? `${files.join("\0")}\0` : base(args));
   };
-  assert.equal(prePush(root, line("b2", "b1"), { read: readFor("b2", ["paseo-a/a.txt"]), run, log: () => {}, warn: () => {} }), 0);
+  assert.equal(await prePush(root, line("b2", "b1"), { read: readFor("b2", ["paseo-a/a.txt"]), run, log: () => {}, warn: () => {} }), 0);
   assert.deepEqual(ran, [
     ...rootChecks(root).map(([command, args]) => [command, ...args].join(" ") + ` @${root}`),
     ...PLUGIN_CHECKS.map(([command, args]) => [command, ...args].join(" ") + ` @${join(root, "paseo-a")}`),
   ]);
   ran.length = 0;
-  assert.equal(prePush(root, line("b3", "b2"), { read: readFor("b3", ["docs/x.md"]), run, log: () => {}, warn: () => {} }), 0);
+  assert.equal(await prePush(root, line("b3", "b2"), { read: readFor("b3", ["docs/x.md"]), run, log: () => {}, warn: () => {} }), 0);
   assert.deepEqual(ran, []);
 });
 
-test("要推送的那个提交里新增的插件，工作树里还没有它的目录：照样认出来，照样查", (t) => {
+test("改到几个插件就几个同时查，一次最多核数那么多；每个插件自己的 typecheck 和 test 还是有先有后的", async (t) => {
+  const root = tree(t);
+  const { ran, run } = recorder();
+  // Both plugins are what the push brings: counted from the empty tree, as for a branch the remote does not have.
+  const read = fakeGit({ head: "b1", remoteMain: null, holds: { [NONE]: [], b1: ["README.md", "paseo-a/a.txt", "paseo-b/b.txt"] } });
+  const line = `refs/heads/main b1 refs/heads/main ${NONE}`;
+  /** What the plugins' checks did, in the order they started. */
+  const started = () =>
+    ran
+      .map((entry) => [entry.endsWith("paseo-a") ? "paseo-a" : entry.endsWith("paseo-b") ? "paseo-b" : null, entry.includes("typecheck") ? "typecheck" : "test"])
+      .filter(([plugin]) => plugin !== null)
+      .map(([plugin, check]) => `${plugin} ${check}`);
+  // Room for both: every plugin's typecheck starts before any plugin's test does — none waits for another.
+  assert.equal(await prePush(root, line, { read, run, atOnce: () => 8, log: () => {}, warn: () => {} }), 0);
+  assert.deepEqual(started(), ["paseo-a typecheck", "paseo-b typecheck", "paseo-a test", "paseo-b test"]);
+  // Room for one: a plugin is done with before the next begins.
+  ran.length = 0;
+  assert.equal(await prePush(root, line, { read, run, atOnce: () => 1, log: () => {}, warn: () => {} }), 0);
+  assert.deepEqual(started(), ["paseo-a typecheck", "paseo-a test", "paseo-b typecheck", "paseo-b test"]);
+});
+
+test("要推送的那个提交里新增的插件，工作树里还没有它的目录：照样认出来，照样查", async (t) => {
   const root = tree(t);
   const copy = tree(t);
   const { ran, run } = recorder();
@@ -219,23 +240,23 @@ test("要推送的那个提交里新增的插件，工作树里还没有它的�
   const read = fakeGit({ head: "b1", remoteMain: null, holds, plugins: { b1: ["paseo-a", "paseo-b"], b2: ["paseo-a", "paseo-b", "paseo-new"] } });
   const line = "refs/heads/main b2 refs/heads/main b1";
   assert.deepEqual(pushPlans(line, { read }).map(({ plugins, shared }) => ({ plugins, shared })), [{ plugins: ["paseo-new"], shared: true }]);
-  assert.equal(prePush(root, line, { read, run, copy: () => copy, install: () => true, remove: () => {}, log: () => {}, warn: () => {} }), 0);
+  assert.equal(await prePush(root, line, { read, run, copy: () => copy, install: () => true, remove: () => {}, log: () => {}, warn: () => {} }), 0);
   assert.ok(ran.some((entry) => entry === "npm test @" + join(copy, "paseo-new")), ran.join("\n"));
   assert.ok(!ran.some((entry) => entry.endsWith(join(copy, "paseo-a"))), ran.join("\n"));
 });
 
-test("工作树不是要推送的那个提交、有没提交的改动、没装依赖：有一样就对不上，把那个提交导出到临时目录来查，查完删掉；都满足才在原地查", (t) => {
+test("工作树不是要推送的那个提交、有没提交的改动、没装依赖：有一样就对不上，把那个提交导出到临时目录来查，查完删掉；都满足才在原地查", async (t) => {
   const holds = { [EMPTY_TREE]: [], b1: ["README.md", "paseo-a/a.txt"], b2: ["README.md", "paseo-a/a.txt"] };
   const line = (commit, had) => `refs/heads/main ${commit} refs/heads/main ${had}`;
 
   /** One push of b2, with the working tree as described. Says what became of the copy, what was said, and where each check ran. */
-  const attempt = ({ head, status, dependencies, installs = true, outcome = () => ({ code: 0, out: "", seconds: 0 }) }) => {
+  const attempt = async ({ head, status, dependencies, installs = true, outcome = () => ({ code: 0, out: "", seconds: 0 }) }) => {
     const root = tree(t, { dependencies });
     const copy = tree(t);
     const calls = [];
     const said = [];
     const ran = [];
-    const failed = prePush(root, line("b2", NONE), {
+    const failed = await prePush(root, line("b2", NONE), {
       read: fakeGit({ head, status, remoteMain: null, known: ["b1", "b2"], holds }),
       run: (command, args, cwd) => {
         ran.push([command, ...args].join(" ") + ` @${cwd}`);
@@ -259,25 +280,25 @@ test("工作树不是要推送的那个提交、有没提交的改动、没装�
   const exported = ["copy b2", "install paseo-a in the copy", "remove the copy"];
 
   // The working tree is another commit, and has an uncommitted change, and has no dependencies: all three are said.
-  const all = attempt({ head: "b1", status: " M paseo-a/a.txt\n", dependencies: false });
+  const all = await attempt({ head: "b1", status: " M paseo-a/a.txt\n", dependencies: false });
   assert.equal(all.failed, 0);
   assert.deepEqual(all.calls, exported);
   assert.equal(why(all), "工作树里有没提交的改动，工作树不是这个提交，有的插件还没装依赖");
   assert.ok(all.ran.every((entry) => entry.endsWith(`@${all.copy}`) || entry.includes(`@${join(all.copy, "scripts")}`) || entry.endsWith(`@${join(all.copy, "paseo-a")}`)), all.ran.join("\n"));
 
   // Each one on its own is enough.
-  const otherCommit = attempt({ head: "b1", status: "", dependencies: true });
+  const otherCommit = await attempt({ head: "b1", status: "", dependencies: true });
   assert.deepEqual(otherCommit.calls, exported);
   assert.equal(why(otherCommit), "工作树不是这个提交");
-  const dirty = attempt({ head: "b2", status: " M paseo-a/a.txt\n", dependencies: true });
+  const dirty = await attempt({ head: "b2", status: " M paseo-a/a.txt\n", dependencies: true });
   assert.deepEqual(dirty.calls, exported);
   assert.equal(why(dirty), "工作树里有没提交的改动");
-  const noDependencies = attempt({ head: "b2", status: "", dependencies: false });
+  const noDependencies = await attempt({ head: "b2", status: "", dependencies: false });
   assert.deepEqual(noDependencies.calls, exported);
   assert.equal(why(noDependencies), "有的插件还没装依赖");
 
   // The working tree is the commit, clean, with the dependencies: checked where it is, nothing copied.
-  const inPlace = attempt({ head: "b2", status: "", dependencies: true });
+  const inPlace = await attempt({ head: "b2", status: "", dependencies: true });
   assert.equal(inPlace.failed, 0);
   assert.deepEqual(inPlace.calls, []);
   assert.equal(why(inPlace), undefined);
@@ -290,7 +311,7 @@ test("工作树不是要推送的那个提交、有没提交的改动、没装�
   );
 
   // When the dependencies cannot be installed, that plugin is not checked at all: it is said, and it counts.
-  const notInstalled = attempt({ head: "b2", status: "", dependencies: false, installs: false });
+  const notInstalled = await attempt({ head: "b2", status: "", dependencies: false, installs: false });
   assert.deepEqual(notInstalled.calls, exported);
   assert.equal(notInstalled.failed, 1);
   assert.equal(notInstalled.ran.length, rootChecks(notInstalled.copy).length);
@@ -301,12 +322,12 @@ test("工作树不是要推送的那个提交、有没提交的改动、没装�
 
   // A check that fails is said with its output, and counts.
   let broken;
-  const failing = attempt({ head: "b2", status: "", dependencies: true, outcome: (command, args) => (args.includes("test") ? { code: 1, out: "not ok 1 - it broke", seconds: 0 } : { code: 0, out: "", seconds: 0 }) });
+  const failing = await attempt({ head: "b2", status: "", dependencies: true, outcome: (command, args) => (args.includes("test") ? { code: 1, out: "not ok 1 - it broke", seconds: 0 } : { code: 0, out: "", seconds: 0 }) });
   assert.equal(failing.failed, 1);
   assert.ok(failing.said.some((text) => text.includes("✗ paseo-a：npm test 没通过") && text.includes("not ok 1 - it broke")), failing.said.join("\n"));
   assert.match(failing.said.at(-1), /^pre-push：推送被本机的推送前检查拦下了.*\n {2}- paseo-a：npm test\n/);
   assert.ok(failing.said.at(-1).includes(`只想重跑检查、不推送：echo "refs/heads/main b2 refs/heads/main ${NONE}" | node scripts/hooks.mjs pre-push`), failing.said.join("\n"));
-  const twice = attempt({ head: "b2", status: "", dependencies: true, outcome: () => ({ code: 2, out: "no", seconds: 0 }) });
+  const twice = await attempt({ head: "b2", status: "", dependencies: true, outcome: () => ({ code: 2, out: "no", seconds: 0 }) });
   assert.equal(twice.failed, rootChecks(twice.root).length + PLUGIN_CHECKS.length);
   // Every check that failed is in the verdict, the root ones by where they run.
   assert.equal(twice.said.at(-1).split("\n").filter((line) => line.startsWith("  - ")).length, rootChecks(twice.root).length + PLUGIN_CHECKS.length);

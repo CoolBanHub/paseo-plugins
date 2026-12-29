@@ -1,6 +1,6 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,7 +10,9 @@ import { fileURLToPath } from "node:url";
 //   pre-commit   (a second)   conflict markers this commit adds to a file
 //                             a lock file that points at a mirror instead of the npm registry
 //   pre-push                  for each plugin the push changes: npm run typecheck, npm test
-//                             and the root checks, whenever a plugin, scripts/ or ui-kit/ changed
+//                             and the root checks, whenever a plugin, scripts/ or ui-kit/ changed;
+//                             the plugins are checked at once, so it takes the longest one, not
+//                             the sum of them
 //
 // What the push changes is what differs between what the remote branch has and the commit pushed
 // to it, not what the commits in between did.
@@ -97,17 +99,28 @@ export const PLUGIN_CHECKS = [
 const NONE = /^0+$/;
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-/** What a command said, and how it came out. Its output is kept, not shown: shown when it failed, whole. */
+/**
+ * What a command said, and how it came out, once it has ended. Its output is kept, not shown:
+ * shown when it failed, whole. Both streams are kept as they came, in the order they came in.
+ */
 export function runCommand(command, args, cwd) {
   const started = Date.now();
-  const done = spawnSync(command, args, {
-    cwd,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    maxBuffer: 256 * 1024 * 1024,
-    env: { ...process.env, CI: "1", FORCE_COLOR: "0", NO_UPDATE_NOTIFIER: "1" },
+  return new Promise((done) => {
+    const child = spawn(command, args, {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, CI: "1", FORCE_COLOR: "0", NO_UPDATE_NOTIFIER: "1" },
+    });
+    let out = "";
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding("utf8");
+      stream.on("data", (chunk) => (out += chunk));
+    }
+    // Closed comes last, after the output and after an error too — a command that is not there
+    // to run is closed with no exit code, which is a failure with only the error to read.
+    child.on("error", (error) => (out += error.message));
+    child.on("close", (code) => done({ code: code ?? 1, out, seconds: Math.round((Date.now() - started) / 1000) }));
   });
-  return { code: done.status ?? 1, out: `${done.stdout ?? ""}${done.stderr ?? ""}`, seconds: Math.round((Date.now() - started) / 1000) };
 }
 
 /** What git says; throws with what it said when it refuses. */
@@ -186,12 +199,14 @@ const last = (out, lines = 40) => out.trim().split("\n").slice(-lines).join("\n"
  * that is exactly the commit being pushed, clean, with the dependencies of every plugin it names;
  * otherwise on a copy of the commit, made outside the checkout and thrown away after. So what is
  * checked is never something else than what is pushed, and nothing is skipped for want of a
- * dependency. Answers how many checks failed.
+ * dependency. The root checks go first; the plugins are then checked at once, as many as there
+ * are cores for, each one in CI's order — so how long it takes is the longest plugin's. Answers
+ * how many checks failed, once they all have ended.
  *
  * The lines as it goes are `log`'s. What a tool that ran git reads when the push did not go — it
  * keeps stderr, a few lines of it — is `warn`'s: that checks are being run, and the verdict.
  */
-export function prePush(root, text, { read = (args) => git(root, args), isPlugin, run = runCommand, copy = exportCommit, install = npmCi, remove = (dir) => rmSync(dir, { recursive: true, force: true }), log = console.log, warn = console.error } = {}) {
+export async function prePush(root, text, { read = (args) => git(root, args), isPlugin, run = runCommand, copy = exportCommit, install = npmCi, remove = (dir) => rmSync(dir, { recursive: true, force: true }), atOnce = availableParallelism, log = console.log, warn = console.error } = {}) {
   const plans = pushPlans(text, { read, isPlugin }).filter((plan) => plan.shared);
   if (!plans.length) {
     log("这次推送没碰插件，也没碰仓库自己的文件：不用跑什么。");
@@ -214,18 +229,24 @@ export function prePush(root, text, { read = (args) => git(root, args), isPlugin
         const why = [clean ? "" : "工作树里有没提交的改动", plan.commit === head ? "" : "工作树不是这个提交", installed ? "" : "有的插件还没装依赖"].filter(Boolean).join("，");
         log(`  要推送的提交（${plan.commit.slice(0, 7)}）导出一份到临时目录来查：${why}`);
         for (const plugin of plan.plugins) {
-          if (install(join(where, plugin))) continue;
+          if (await install(join(where, plugin))) continue;
           checked.splice(checked.indexOf(plugin), 1);
           failed += 1;
           failedChecks.push(`${plugin}：npm ci`);
           log(`  ✗ ${plugin}：npm ci 没通过，依赖装不上，这个插件的检查没有做`);
         }
       }
-      log(plan.plugins.length ? `  改到的插件：${plan.plugins.join("、")}；根目录的检查也跑` : "  没碰插件，只跑根目录的检查");
-      for (const check of rootChecks(where)) failed += one(check, where, "", run, log, failedChecks);
-      for (const plugin of checked) {
-        for (const check of PLUGIN_CHECKS) failed += one(check, join(where, plugin), plugin, run, log, failedChecks);
-      }
+      log(plan.plugins.length ? `  改到的插件：${plan.plugins.join("、")}；先跑根目录的检查，再各插件同时跑` : "  没碰插件，只跑根目录的检查");
+      for (const check of rootChecks(where)) failed += await one(check, where, "", run, log, failedChecks);
+      // As many plugins at once as there are cores for; each one's checks one after the other, as CI runs them.
+      const queue = [...checked];
+      await Promise.all(
+        Array.from({ length: Math.min(queue.length, Math.max(1, atOnce())) }, async () => {
+          for (let plugin; (plugin = queue.shift()) !== undefined; ) {
+            for (const check of PLUGIN_CHECKS) failed += await one(check, join(where, plugin), plugin, run, log, failedChecks);
+          }
+        }),
+      );
     } finally {
       if (!inPlace) remove(where);
     }
@@ -236,9 +257,9 @@ export function prePush(root, text, { read = (args) => git(root, args), isPlugin
 }
 
 /** Runs one check and says how it came out; answers 1 when it failed, and names it in `failed` then. */
-function one([command, args], cwd, plugin, run, log, failed) {
+async function one([command, args], cwd, plugin, run, log, failed) {
   const label = `${plugin ? `${plugin}：` : "根目录："}${[command, ...args].join(" ")}`;
-  const done = run(command, args, cwd);
+  const done = await run(command, args, cwd);
   if (done.code === 0) {
     log(`  ✓ ${label}${done.seconds ? `（${done.seconds} 秒）` : ""}`);
     return 0;
@@ -276,9 +297,9 @@ function exportCommit(commit) {
 }
 
 /** Installs a plugin's locked dependencies where it has any; answers whether that went. */
-function npmCi(directory) {
+async function npmCi(directory) {
   if (!existsSync(join(directory, "package-lock.json"))) return true;
-  const done = runCommand("npm", ["ci", "--prefer-offline", "--no-audit", "--no-fund"], directory);
+  const done = await runCommand("npm", ["ci", "--prefer-offline", "--no-audit", "--no-fund"], directory);
   if (done.code !== 0) console.log(last(done.out));
   return done.code === 0;
 }
