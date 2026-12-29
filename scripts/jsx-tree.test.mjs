@@ -129,6 +129,32 @@ test("标签前后的代码不被看错：除号、正则、字符串、模板�
   assert.match(view.props, /ids\.length < 3 \? 1 : 2/);
 });
 
+test("标签名后面给了类型的也读得平：那段类型不算属性，嵌套的、带 => 的、带字符串的都对得上", () => {
+  const source = [
+    "const page = (",
+    "  <>",
+    "    <SettingsSelect<DshSource>",
+    '      label="优先使用"',
+    "      onValueChange={prefer}",
+    "    />",
+    "    <Picker<Record<string, number[]>> options={many} />",
+    "    <Grid<(item: Item) => string> render={cell} />",
+    '    <Choice<"a" | "b"> value={one} />',
+    "    <Select<DshSource> value={now}>",
+    "      {label ? <Text>{label}</Text> : null}",
+    "    </Select>",
+    "  </>",
+    ");",
+  ].join("\n");
+  const tree = jsxTree(source);
+  assert.equal(tree.understood, true);
+  assert.deepEqual(tree.elements.map((element) => element.name), ["", "SettingsSelect", "Picker", "Grid", "Choice", "Select", "Text"]);
+  const [select] = named(tree, "SettingsSelect");
+  assert.equal(select.line, 3);
+  assert.equal(select.props, ["", '      label="优先使用"', "      onValueChange={prefer}", "    "].join("\n"));
+  assert.deepEqual(outline(named(tree, "Select")[0].children), [{ choice: [["<Text>"], []] }]);
+});
+
 test("读不平的文件说出来：哪里、为什么；对不上、没闭合、字符串没收尾", () => {
   const mismatch = jsxTree("const a = (\n  <View>\n    <Text>x</Text>\n  </Card>\n);\n");
   assert.equal(mismatch.understood, false);

@@ -128,6 +128,30 @@ export function jsxTree(source, { slots = [] } = {}) {
   /** Whether a tag opens at `at`: a `<` where no value just ended, with a name or `>` after it. */
   const tagStarts = (at) => source[at] === "<" && !afterValue && /[A-Za-z_$>]/.test(source[at + 1] ?? "");
 
+  /**
+   * After the type a tag's name may be given, `<Select<T>…`: what is in the `<…>` is a type — nested, an
+   * arrow's `=>`, a string — and not where the props start. `at` itself when there is none.
+   */
+  const afterTypeArgs = (at) => {
+    if (source[at] !== "<") return at;
+    let depth = 1;
+    let index = at + 1;
+    while (index < source.length) {
+      if (outOf(index)) return index;
+      const char = source[index];
+      if (char === "<") depth += 1;
+      else if (char === ">") {
+        depth -= 1;
+        if (depth === 0) return index + 1;
+      } else if (char === "=" && source[index + 1] === ">") index += 1;
+      else if (char === '"' || char === "'" || char === "`") index = stringEnd(index) - 1;
+      else if (char === "/" && (source[index + 1] === "/" || source[index + 1] === "*")) index = commentEnd(index) - 1;
+      index += 1;
+    }
+    giveUp(at, "类型参数没有闭合");
+    return index;
+  };
+
   /** The element that starts at `at`, as `{ element, end }`. `{ skip }` when the `<` is not a tag after all, and null when the element does not come out even. */
   const element = (at) => {
     const fragment = source[at + 1] === ">";
@@ -138,6 +162,7 @@ export function jsxTree(source, { slots = [] } = {}) {
     const made = { name, line: lineOf(at), props: "", children: [], slots: {} };
     elements.push(made);
     let index = fragment ? at + 2 : at + 1 + name.length;
+    index = afterTypeArgs(index);
     const propsStart = index;
     let selfClosing = false;
     afterValue = false;
