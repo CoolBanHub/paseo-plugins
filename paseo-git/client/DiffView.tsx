@@ -4,6 +4,7 @@ import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { useRpc } from "@getpaseo/plugin/client";
 import { gitDiffRpc } from "../shared/contracts";
 import { basename } from "./format";
+import { parseUnifiedDiff, type DiffLine } from "./diff";
 import { STATUS_COLORS, statusText } from "./colors";
 import { IconButton, Notice, alpha, mono, nums, radius, type, useKit } from "./kit";
 import { Dialog, useMetrics } from "./parts";
@@ -14,41 +15,6 @@ import type { DiffResult } from "../shared/types";
  * so the panel renders the patch itself (IDEA's diff minus the side-by-side).
  * The dialog hugs the patch: a two-line change gets two lines, not a window.
  */
-
-type DiffLine =
-  | { kind: "hunk"; text: string }
-  | { kind: "add"; text: string; newLine: number }
-  | { kind: "del"; text: string; oldLine: number }
-  | { kind: "context"; text: string; oldLine: number; newLine: number };
-
-export function parseUnifiedDiff(text: string): DiffLine[] {
-  const lines: DiffLine[] = [];
-  let oldLine = 0;
-  let newLine = 0;
-  for (const raw of text.split("\n")) {
-    if (raw.startsWith("@@")) {
-      const match = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
-      if (match) {
-        oldLine = Number.parseInt(match[1] ?? "0", 10);
-        newLine = Number.parseInt(match[2] ?? "0", 10);
-      }
-      lines.push({ kind: "hunk", text: raw });
-      continue;
-    }
-    if (raw.startsWith("diff --git") || raw.startsWith("index ") || raw.startsWith("--- ") || raw.startsWith("+++ ") || raw.startsWith("\\ No newline")) {
-      continue;
-    }
-    if (raw.startsWith("+")) {
-      lines.push({ kind: "add", text: raw.slice(1), newLine: newLine++ });
-    } else if (raw.startsWith("-")) {
-      lines.push({ kind: "del", text: raw.slice(1), oldLine: oldLine++ });
-    } else {
-      const body = raw.startsWith(" ") ? raw.slice(1) : raw;
-      lines.push({ kind: "context", text: body, oldLine: oldLine++, newLine: newLine++ });
-    }
-  }
-  return lines;
-}
 
 export interface DiffRequest {
   mode: "worktree" | "staged" | "head" | "commit" | "stash";
