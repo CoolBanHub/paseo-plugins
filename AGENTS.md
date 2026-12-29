@@ -31,11 +31,11 @@
 - 一个提交只涉及一个插件目录，提交信息以目录名作前缀：`paseo-dsh: …`、`paseo-git: …`、`paseo-zcode: …`。
 - 跨插件或纯文档（README / AGENTS / OVERVIEW）改动用 `docs: …` 等合适的前缀。
 - 不把无关文件混进提交；不动任务范围之外的插件代码。
-- 仓库带 git 钩子（`.githooks/`，逻辑在 `scripts/hooks.mjs`），要用 `git config core.hooksPath .githooks` 启用：提交前拦下新加的合并冲突标记和指向国内镜像的锁文件，推送前对改到的插件跑 `npm run typecheck`、`npm test` 和根目录检查，没通过就不推。确实要跳过这一次：`SKIP_GIT_HOOKS=1`。
+- 仓库带 git 钩子（`.githooks/`，逻辑在 `scripts/hooks.mjs`），要用 `git config core.hooksPath .githooks` 启用：提交前拦下新加的合并冲突标记和指向国内镜像的锁文件，确实要跳过这一次：`SKIP_GIT_HOOKS=1`。推送前不自动检查：该跑的检查由写代码的人在推送前自己跑完（见「验证」），CI 在推送后兜底。
 
 ## 验证
 
-- 合并前必须在对应插件目录内运行并确保通过：
+- 合并前、推送前必须在对应插件目录内运行并确保通过（推送前没有钩子代劳）：
 
   ```bash
   npm test

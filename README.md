@@ -65,13 +65,9 @@ npm run typecheck # TypeScript 检查
 git config core.hooksPath .githooks
 ```
 
-启用后，提交前会拦下这次提交新加的合并冲突标记和指向国内镜像地址的 `package-lock.json`；推送前对这次推送改到的插件跑 `npm run typecheck` 和 `npm test`，改到 `scripts/` 或 `ui-kit/` 时再跑根目录的检查，有一项没通过推送就不进行。改动的范围按远端现有的内容和推送后的内容比：已有的分支从远端那个分支现有的提交算起，新分支从它和 `origin/main` 的共同祖先算起，所以远端的 `main` 落后很多时，推一个新分支会把落后的那部分一起查。查的始终是要推送的那个提交：工作树正好是它、没有未提交的改动、依赖都装了，就在原地查；否则把它导出到临时目录，装好依赖再查，查完删掉。确实要跳过这一次用 `SKIP_GIT_HOOKS=1`；想不推送先试一遍推送前的检查：
+启用后，提交前会拦下这次提交新加的合并冲突标记和指向国内镜像地址的 `package-lock.json`，不到一秒；确实要跳过这一次用 `SKIP_GIT_HOOKS=1`。推送前不自动检查（以前会，一次推送碰到多个插件要等一两分钟，已去掉）：该跑的 `npm run typecheck`、`npm test` 和根目录检查由写代码的人在推送前自己跑完，CI 在推送后兜底。
 
-```bash
-echo "refs/heads/main $(git rev-parse HEAD) refs/heads/main $(git rev-parse origin/main)" | node scripts/hooks.mjs pre-push
-```
-
-检查做什么在 `scripts/hooks.mjs` 开头的注释里。没启用钩子时，推送前照样要自己把该跑的检查跑完。
+检查做什么在 `scripts/hooks.mjs` 开头的注释里。
 
 修改插件后，在 Paseo 中执行 `paseo plugin reload <插件ID>` 重新加载：
 
