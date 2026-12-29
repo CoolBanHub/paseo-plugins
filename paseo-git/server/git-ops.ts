@@ -1609,6 +1609,11 @@ async function headOrNull(run: GitRun, cwd: string): Promise<string | null> {
   }
 }
 
+/** The empty tree in the repository's own hash: what an unborn HEAD stands for. */
+async function emptyTree(run: GitRun, cwd: string): Promise<string> {
+  return (await runChecked(run, ["hash-object", "-t", "tree", "/dev/null"], cwd)).trim();
+}
+
 export interface PullResult extends ActionResult {
   /**
    * True when a merge/rebase pull stopped on conflicts — a paused sequence, or
@@ -2192,7 +2197,9 @@ export async function gitDiff(
   } else if (mode === "staged") {
     args = ["diff", "--no-color", "-M", "--cached", "--", path];
   } else if (mode === "head") {
-    args = ["diff", "--no-color", "-M", "HEAD", "--", path];
+    // Until the first commit there is no HEAD for git to resolve; it stands for an empty tree then.
+    const head = (await headOrNull(run, rootInfo.root)) ?? (await emptyTree(run, rootInfo.root));
+    args = ["diff", "--no-color", "-M", head, "--", path];
   } else if (mode === "commit") {
     if (!/^[0-9a-fA-F]{4,40}$/.test(ref)) return failed("无效的提交哈希");
     // --format= keeps the patch, drops the commit header; --first-parent

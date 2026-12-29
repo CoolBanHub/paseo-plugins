@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -243,6 +244,39 @@ test("gitDiff 四种模式取到对应补丁", async () => {
     const truncated = await gitDiff(testRun, repo.root, "head", "", "hello.txt", 3);
     assert.equal(truncated.truncated, true);
   });
+});
+
+test("gitDiff 在还没有提交的仓库里以空树为基准，不向 git 要 HEAD", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-git-unborn-"));
+  try {
+    await git(root, "init", "--initial-branch=main");
+    await writeFile(join(root, "AGENTS.md"), "# 规范\n", "utf8");
+    await writeFile(join(root, "staged.txt"), "第一行\n第二行\n", "utf8");
+    await git(root, "add", "staged.txt");
+    await writeFile(join(root, "staged.txt"), "第一行\n第二行\n第三行\n", "utf8");
+
+    // 未跟踪文件在 HEAD 与索引里都没有：空差异，同有提交的仓库。
+    const untracked = await gitDiff(testRun, root, "head", "", "AGENTS.md", 2000);
+    assert.equal(untracked.ok, true, untracked.error ?? "");
+    assert.equal(untracked.text, "");
+
+    // 已暂存的文件对空树就是工作区里的整份内容，不是 git 的一句报错。
+    const staged = await gitDiff(testRun, root, "head", "", "staged.txt", 2000);
+    assert.equal(staged.ok, true, staged.error ?? "");
+    assert.match(staged.text, /^\+第一行$/m);
+    assert.match(staged.text, /^\+第三行$/m);
+
+    // 其余模式照旧。
+    const stagedOnly = await gitDiff(testRun, root, "staged", "", "staged.txt", 2000);
+    assert.equal(stagedOnly.ok, true, stagedOnly.error ?? "");
+    assert.match(stagedOnly.text, /^\+第一行$/m);
+    assert.doesNotMatch(stagedOnly.text, /^\+第三行$/m);
+    const worktree = await gitDiff(testRun, root, "worktree", "", "staged.txt", 2000);
+    assert.equal(worktree.ok, true, worktree.error ?? "");
+    assert.match(worktree.text, /^\+第三行$/m);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("贮藏：push / list / apply / drop", async () => {

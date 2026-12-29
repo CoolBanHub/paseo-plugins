@@ -455,7 +455,7 @@ operations, changes parsing (double status/conflicts/
 rename -z order), stage/unstage round-trips, checked-files commit via
 `commit --only`, stash push/list/apply/drop (incl. pathspec), merge/rebase/
 cherry-pick conflict flows with continue/abort, reset/revert/rollback,
-diff modes with truncation, author/committer identity parsing with
+diff modes with truncation (also against a HEAD still unborn), author/committer identity parsing with
 same-name grouping, the graph lane + IDEA segment models for both the
 desktop and the phone geometry, status ahead/behind counts (behind stays
 non-negative although git prints it signed), repository discovery under a
