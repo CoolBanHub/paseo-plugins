@@ -236,8 +236,10 @@ local ZCode sessions are listed in Paseo's session picker.
 
 ## Requirements
 
-- macOS with the ZCode desktop app installed at
-  `/Applications/ZCode.app` (or set `ZCODE_CLI_PATH` to a `zcode.cjs`).
+- macOS (Apple Silicon or Intel) with the ZCode desktop app installed at
+  `/Applications/ZCode.app` (or set `ZCODE_CLI_PATH` to a `zcode.cjs`). The
+  built-in provider config is looked up under the app's cache directory for
+  the running architecture (`darwin-aarch64` or `darwin-x86_64`).
 - The ZCode CLI must be signed in (`zcode login`) — the app-server shares the
   desktop app's session store. This login is not used as a model credential:
   coding plans must be connected with an API key (see Accounts).

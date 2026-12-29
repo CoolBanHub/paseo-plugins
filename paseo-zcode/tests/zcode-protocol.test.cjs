@@ -1,5 +1,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const test = require("node:test");
 const ts = require("typescript");
 
@@ -10,7 +12,7 @@ require.extensions[".ts"] = (module, filename) => {
   module._compile(compiled.outputText, filename);
 };
 
-const { ZcodeProtocolClient } = require("../server/zcode-protocol.ts");
+const { ZcodeProtocolClient, resolveBuiltinProviderConfig } = require("../server/zcode-protocol.ts");
 
 function clientWithReplies() {
   const client = new ZcodeProtocolClient({
@@ -99,5 +101,39 @@ test("handleStdout ignores null and non-object JSON lines without throwing", () 
   });
   assert.equal(events.length, 0);
   assert.equal(logs.filter((l) => l.includes("unparseable line")).length, 4);
+});
+
+test("built-in provider config is found in the arm64 and the Intel cache layout", () => {
+  // The desktop app caches under darwin-aarch64 on Apple Silicon and
+  // darwin-x86_64 on Intel. CI runs on Linux, where the lookup is off by
+  // design, so the platform is pinned to darwin as well.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-protocol-home-"));
+  const saved = {
+    home: process.env.HOME,
+    arch: Object.getOwnPropertyDescriptor(process, "arch"),
+    platform: Object.getOwnPropertyDescriptor(process, "platform"),
+    env: process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE,
+  };
+  delete process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE;
+  process.env.HOME = home;
+  Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+  try {
+    for (const [arch, dir] of [["arm64", "darwin-aarch64"], ["x64", "darwin-x86_64"]]) {
+      const file = path.join(
+        home, ".zcode", "v2", "runtime", "provider", dir, "4.2.1", "endpoint-abc", "zcode-builtin.json",
+      );
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "{}");
+      Object.defineProperty(process, "arch", { value: arch, configurable: true });
+      assert.equal(resolveBuiltinProviderConfig(), file);
+    }
+  } finally {
+    Object.defineProperty(process, "arch", saved.arch);
+    Object.defineProperty(process, "platform", saved.platform);
+    process.env.HOME = saved.home;
+    if (saved.env === undefined) delete process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE;
+    else process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = saved.env;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 

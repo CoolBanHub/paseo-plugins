@@ -66,7 +66,8 @@ export function resolveNodePath(): string {
  */
 export function resolveBuiltinProviderConfig(): string | undefined {
   if (process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE) return process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE;
-  const platform = process.platform === "darwin" && process.arch === "arm64" ? "darwin-aarch64" : undefined;
+  const arch = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : undefined;
+  const platform = process.platform === "darwin" && arch ? `darwin-${arch}` : undefined;
   if (!platform) return undefined;
   const root = join(homedir(), ".zcode", "v2", "runtime", "provider", platform);
   try {
