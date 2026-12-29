@@ -200,13 +200,13 @@ test("推送前跑什么：改到的插件跑 typecheck 和 test，根目录的�
     const base = fakeGit({ head, remoteMain: null, holds });
     return (args) => (args[0] === "diff" ? `${files.join("\0")}\0` : base(args));
   };
-  assert.equal(prePush(root, line("b2", "b1"), { read: readFor("b2", ["paseo-a/a.txt"]), run, log: () => {} }), 0);
+  assert.equal(prePush(root, line("b2", "b1"), { read: readFor("b2", ["paseo-a/a.txt"]), run, log: () => {}, warn: () => {} }), 0);
   assert.deepEqual(ran, [
     ...rootChecks(root).map(([command, args]) => [command, ...args].join(" ") + ` @${root}`),
     ...PLUGIN_CHECKS.map(([command, args]) => [command, ...args].join(" ") + ` @${join(root, "paseo-a")}`),
   ]);
   ran.length = 0;
-  assert.equal(prePush(root, line("b3", "b2"), { read: readFor("b3", ["docs/x.md"]), run, log: () => {} }), 0);
+  assert.equal(prePush(root, line("b3", "b2"), { read: readFor("b3", ["docs/x.md"]), run, log: () => {}, warn: () => {} }), 0);
   assert.deepEqual(ran, []);
 });
 
@@ -219,7 +219,7 @@ test("要推送的那个提交里新增的插件，工作树里还没有它的�
   const read = fakeGit({ head: "b1", remoteMain: null, holds, plugins: { b1: ["paseo-a", "paseo-b"], b2: ["paseo-a", "paseo-b", "paseo-new"] } });
   const line = "refs/heads/main b2 refs/heads/main b1";
   assert.deepEqual(pushPlans(line, { read }).map(({ plugins, shared }) => ({ plugins, shared })), [{ plugins: ["paseo-new"], shared: true }]);
-  assert.equal(prePush(root, line, { read, run, copy: () => copy, install: () => true, remove: () => {}, log: () => {} }), 0);
+  assert.equal(prePush(root, line, { read, run, copy: () => copy, install: () => true, remove: () => {}, log: () => {}, warn: () => {} }), 0);
   assert.ok(ran.some((entry) => entry === "npm test @" + join(copy, "paseo-new")), ran.join("\n"));
   assert.ok(!ran.some((entry) => entry.endsWith(join(copy, "paseo-a"))), ran.join("\n"));
 });
@@ -251,6 +251,7 @@ test("工作树不是要推送的那个提交、有没提交的改动、没装�
       },
       remove: (dir) => calls.push(dir === copy ? "remove the copy" : `remove somewhere else: ${dir}`),
       log: (text) => said.push(text),
+      warn: (text) => said.push(text),
     });
     return { failed, calls, said, ran, root, copy };
   };
@@ -280,6 +281,9 @@ test("工作树不是要推送的那个提交、有没提交的改动、没装�
   assert.equal(inPlace.failed, 0);
   assert.deepEqual(inPlace.calls, []);
   assert.equal(why(inPlace), undefined);
+  // Said first, on stderr — what a tool that ran git keeps when the push did not go — that checks are being run; and last that they passed.
+  assert.equal(inPlace.said[0], "pre-push：推送前先在本机把检查跑一遍（和 CI 同一套），通常要一两分钟，不是在连网，请等它跑完。");
+  assert.equal(inPlace.said.at(-1), "pre-push：检查都过了，接着推送。");
   assert.deepEqual(
     inPlace.ran.map((entry) => entry.split(" @")[1]),
     [inPlace.root, inPlace.root, inPlace.root, inPlace.root, join(inPlace.root, "paseo-a"), join(inPlace.root, "paseo-a")],
@@ -292,14 +296,21 @@ test("工作树不是要推送的那个提交、有没提交的改动、没装�
   assert.equal(notInstalled.ran.length, rootChecks(notInstalled.copy).length);
   assert.ok(notInstalled.ran.every((entry) => entry.endsWith(`@${notInstalled.copy}`)), notInstalled.ran.join("\n"));
   assert.ok(notInstalled.said.includes("  ✗ paseo-a：npm ci 没通过，依赖装不上，这个插件的检查没有做"), notInstalled.said.join("\n"));
+  // The verdict on stderr names the check from the top: a tool shows its first lines.
+  assert.match(notInstalled.said.at(-1), /^pre-push：推送被本机的推送前检查拦下了，还没有推到远端，不是网络问题。没通过的检查：\n {2}- paseo-a：npm ci\n/);
 
   // A check that fails is said with its output, and counts.
   let broken;
   const failing = attempt({ head: "b2", status: "", dependencies: true, outcome: (command, args) => (args.includes("test") ? { code: 1, out: "not ok 1 - it broke", seconds: 0 } : { code: 0, out: "", seconds: 0 }) });
   assert.equal(failing.failed, 1);
   assert.ok(failing.said.some((text) => text.includes("✗ paseo-a：npm test 没通过") && text.includes("not ok 1 - it broke")), failing.said.join("\n"));
+  assert.match(failing.said.at(-1), /^pre-push：推送被本机的推送前检查拦下了.*\n {2}- paseo-a：npm test\n/);
+  assert.ok(failing.said.at(-1).includes(`只想重跑检查、不推送：echo "refs/heads/main b2 refs/heads/main ${NONE}" | node scripts/hooks.mjs pre-push`), failing.said.join("\n"));
   const twice = attempt({ head: "b2", status: "", dependencies: true, outcome: () => ({ code: 2, out: "no", seconds: 0 }) });
   assert.equal(twice.failed, rootChecks(twice.root).length + PLUGIN_CHECKS.length);
+  // Every check that failed is in the verdict, the root ones by where they run.
+  assert.equal(twice.said.at(-1).split("\n").filter((line) => line.startsWith("  - ")).length, rootChecks(twice.root).length + PLUGIN_CHECKS.length);
+  assert.ok(twice.said.at(-1).includes("  - 根目录：node scripts/check-metadata.mjs") && twice.said.at(-1).includes("  - paseo-a：npm test"), twice.said.join("\n"));
 });
 
 // ---- the hooks, as git runs them ----------------------------------------------------------------
@@ -405,6 +416,7 @@ test("钩子在真的 git 里：提交前拦冲突标记和镜像地址，推送
   assert.match(done.out, /✗ src\/merge\.ts 里还有合并冲突标记：<<<<<<< HEAD/);
   assert.match(done.out, /里还有合并冲突标记：>>>>>>> branch/);
   assert.match(done.out, /SKIP_GIT_HOOKS=1 git commit/);
+  assert.match(done.out, /pre-commit：提交被本机的提交前检查拦下了，没有提交成/);
   assert.equal(r.git(["rev-parse", "--short", "HEAD"]).trim(), r.git(["rev-parse", "--short", "origin/main"]).trim(), "the commit was not made");
 
   r.put("src/merge.ts", "const a = 1;\n");
@@ -465,7 +477,10 @@ test("钩子在真的 git 里：提交前拦冲突标记和镜像地址，推送
   done = r.tryGit(["push", "origin", "main"]);
   assert.notEqual(done.code, 0);
   assert.match(done.out, /✗ paseo-b：npm test 没通过/);
-  assert.match(done.out, /pre-push：1 项没通过，推送没有进行/);
+  // What git's stderr holds: the verdict, from the top, then the ways on.
+  assert.match(done.out, /pre-push：推送被本机的推送前检查拦下了，还没有推到远端，不是网络问题。没通过的检查：\n {2}- paseo-b：npm test\n/);
+  assert.match(done.out, /SKIP_GIT_HOOKS=1 git push/);
+  assert.match(done.out, /只想重跑检查、不推送：echo "refs\/heads\/main [0-9a-f]{40} refs\/heads\/main [0-9a-f]{40}" \| node scripts\/hooks\.mjs pre-push/);
   assert.equal(r.git(["rev-parse", "main"], remote).trim(), before);
 
   // ---- pre-push: what is checked is the pushed commit, not the working tree
@@ -518,7 +533,7 @@ test("钩子在真的 git 里：提交前拦冲突标记和镜像地址，推送
   done = r.tryGit(["push", "origin", "main"]);
   assert.notEqual(done.code, 0);
   assert.match(done.out, /✗ paseo-a：npm ci 没通过，依赖装不上，这个插件的检查没有做/);
-  assert.match(done.out, /pre-push：1 项没通过，推送没有进行/);
+  assert.match(done.out, /pre-push：推送被本机的推送前检查拦下了，还没有推到远端，不是网络问题。没通过的检查：\n {2}- paseo-a：npm ci\n/);
   assert.doesNotMatch(done.out, /paseo-a：npm (run typecheck|test)/);
   assert.equal(r.git(["rev-parse", "main"], remote).trim(), r.git(["rev-parse", "HEAD~1"]).trim());
   rmSync(join(r.repo, "paseo-a", "package-lock.json"));

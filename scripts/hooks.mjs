@@ -182,19 +182,26 @@ export function pushPlans(text, { read, isPlugin }) {
 const last = (out, lines = 40) => out.trim().split("\n").slice(-lines).join("\n");
 
 /**
- * Runs the plans. A plan is run in the working tree when that is exactly the commit being pushed,
- * clean, with the dependencies of every plugin it names; otherwise on a copy of the commit, made
- * outside the checkout and thrown away after. So what is checked is never something else than
- * what is pushed, and nothing is skipped for want of a dependency. Answers how many checks failed.
+ * Runs the plans, and says at the end how they came out. A plan is run in the working tree when
+ * that is exactly the commit being pushed, clean, with the dependencies of every plugin it names;
+ * otherwise on a copy of the commit, made outside the checkout and thrown away after. So what is
+ * checked is never something else than what is pushed, and nothing is skipped for want of a
+ * dependency. Answers how many checks failed.
+ *
+ * The lines as it goes are `log`'s. What a tool that ran git reads when the push did not go — it
+ * keeps stderr, a few lines of it — is `warn`'s: that checks are being run, and the verdict.
  */
-export function prePush(root, text, { read = (args) => git(root, args), isPlugin, run = runCommand, copy = exportCommit, install = npmCi, remove = (dir) => rmSync(dir, { recursive: true, force: true }), log = console.log } = {}) {
+export function prePush(root, text, { read = (args) => git(root, args), isPlugin, run = runCommand, copy = exportCommit, install = npmCi, remove = (dir) => rmSync(dir, { recursive: true, force: true }), log = console.log, warn = console.error } = {}) {
   const plans = pushPlans(text, { read, isPlugin }).filter((plan) => plan.shared);
   if (!plans.length) {
     log("这次推送没碰插件，也没碰仓库自己的文件：不用跑什么。");
     return 0;
   }
+  warn("pre-push：推送前先在本机把检查跑一遍（和 CI 同一套），通常要一两分钟，不是在连网，请等它跑完。");
   const head = read(["rev-parse", "HEAD"]).trim();
   const clean = read(["status", "--porcelain"]).trim() === "";
+  /** The checks that did not pass, each as its line named it. */
+  const failedChecks = [];
   let failed = 0;
   for (const plan of plans) {
     const installed = plan.plugins.every((plugin) => existsSync(join(root, plugin, "node_modules")));
@@ -210,31 +217,53 @@ export function prePush(root, text, { read = (args) => git(root, args), isPlugin
           if (install(join(where, plugin))) continue;
           checked.splice(checked.indexOf(plugin), 1);
           failed += 1;
+          failedChecks.push(`${plugin}：npm ci`);
           log(`  ✗ ${plugin}：npm ci 没通过，依赖装不上，这个插件的检查没有做`);
         }
       }
       log(plan.plugins.length ? `  改到的插件：${plan.plugins.join("、")}；根目录的检查也跑` : "  没碰插件，只跑根目录的检查");
-      for (const check of rootChecks(where)) failed += one(check, where, "", run, log);
+      for (const check of rootChecks(where)) failed += one(check, where, "", run, log, failedChecks);
       for (const plugin of checked) {
-        for (const check of PLUGIN_CHECKS) failed += one(check, join(where, plugin), plugin, run, log);
+        for (const check of PLUGIN_CHECKS) failed += one(check, join(where, plugin), plugin, run, log, failedChecks);
       }
     } finally {
       if (!inPlace) remove(where);
     }
   }
+  if (failed) warn(heldBack(failedChecks, text));
+  else log("pre-push：检查都过了，接着推送。");
   return failed;
 }
 
-/** Runs one check and says how it came out; answers 1 when it failed. */
-function one([command, args], cwd, plugin, run, log) {
-  const label = `${plugin ? `${plugin}：` : ""}${[command, ...args].join(" ")}`;
+/** Runs one check and says how it came out; answers 1 when it failed, and names it in `failed` then. */
+function one([command, args], cwd, plugin, run, log, failed) {
+  const label = `${plugin ? `${plugin}：` : "根目录："}${[command, ...args].join(" ")}`;
   const done = run(command, args, cwd);
   if (done.code === 0) {
     log(`  ✓ ${label}${done.seconds ? `（${done.seconds} 秒）` : ""}`);
     return 0;
   }
   log(`  ✗ ${label} 没通过（退出码 ${done.code}）：\n${last(done.out)}`);
+  failed.push(label);
   return 1;
+}
+
+/**
+ * What is said on stderr at the end when checks failed, from the top: that it is the check on
+ * this machine that holds the push back — not the remote, not the network — and which checks
+ * those are. A tool that ran git shows the first few lines, so they are the ones that matter;
+ * what follows is the ways on: fix and push again, skip the checks for this one push, or run
+ * them again without pushing.
+ */
+function heldBack(failedChecks, text) {
+  const push = pushesIn(text)[0];
+  return [
+    "pre-push：推送被本机的推送前检查拦下了，还没有推到远端，不是网络问题。没通过的检查：",
+    ...failedChecks.map((label) => `  - ${label}`),
+    "改好以后再推就行；在终端里 git push 能看到每项检查的完整输出。",
+    "确实要跳过检查、就推这一次（CI 跑的是同一套检查，推上去也会红）：SKIP_GIT_HOOKS=1 git push …",
+    `只想重跑检查、不推送：echo "${push.local} ${push.commit} ${push.remote} ${push.had}" | node scripts/hooks.mjs pre-push`,
+  ].join("\n");
 }
 
 /** A copy of what a commit holds, outside the checkout. */
@@ -261,7 +290,7 @@ function nodeNotice(root) {
   if (!existsSync(join(root, ".node-version"))) return;
   const pinned = readFileSync(join(root, ".node-version"), "utf8").trim();
   if (process.versions.node.split(".")[0] !== pinned.split(".")[0]) {
-    console.log(`（现在用的 Node 是 ${process.versions.node}，这个仓库固定的是 ${pinned}：结果可能和 CI 不一样）`);
+    console.log(`（提醒：现在用的 Node 是 ${process.versions.node}，这个仓库固定用 ${pinned}（见 .node-version）：检查结果可能和 CI 不一样，建议切到 ${pinned} 再跑。）`);
   }
 }
 
@@ -279,7 +308,7 @@ export async function main(argv, { stdin = process.stdin } = {}) {
   const [hook] = argv;
   if (!["pre-commit", "pre-push"].includes(hook)) throw new Error("用法：node scripts/hooks.mjs pre-commit | pre-push（由 .githooks/ 里的钩子调用）");
   if (process.env.SKIP_GIT_HOOKS === "1") {
-    console.log(`（SKIP_GIT_HOOKS=1：没有做 ${hook} 的检查）`);
+    console.log(`（SKIP_GIT_HOOKS=1：没有做 ${hook} 的检查。CI 跑的是同一套检查。）`);
     return 0;
   }
   const root = git(".", ["rev-parse", "--show-toplevel"]).trim();
@@ -287,15 +316,13 @@ export async function main(argv, { stdin = process.stdin } = {}) {
   if (hook === "pre-commit") {
     const problems = stagedProblems(root);
     for (const problem of problems) console.log(`✗ ${problem}`);
-    if (problems.length) console.log(`pre-commit：${problems.length} 处问题，提交没有做成。确实要这样提交：SKIP_GIT_HOOKS=1 git commit …`);
+    if (problems.length) console.log(`pre-commit：提交被本机的提交前检查拦下了，没有提交成。确实要这样提交：SKIP_GIT_HOOKS=1 git commit …`);
     return problems.length ? 1 : 0;
   }
   if (stdin.isTTY) {
     throw new Error("pre-push 由 git 推送时调用。想先自己试一遍：\n  echo \"refs/heads/main $(git rev-parse HEAD) refs/heads/main $(git rev-parse origin/main)\" | node scripts/hooks.mjs pre-push");
   }
-  const failed = prePush(root, await allOf(stdin));
-  console.log(failed ? `pre-push：${failed} 项没通过，推送没有进行。确实要推：SKIP_GIT_HOOKS=1 git push …` : "pre-push：都没问题");
-  return failed ? 1 : 0;
+  return prePush(root, await allOf(stdin));
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
