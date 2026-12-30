@@ -1,0 +1,5 @@
+{
+  "id": "agent-badges",
+  "name": "Agent 状态徽章",
+  "requirements": { "paseo": ">=0.18.2" }
+}
