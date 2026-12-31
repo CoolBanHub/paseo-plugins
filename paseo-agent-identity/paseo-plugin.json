@@ -1,0 +1,5 @@
+{
+  "id": "agent-identity",
+  "name": "Agent 身份（whoami）",
+  "requirements": { "paseo": ">=0.18.2" }
+}
