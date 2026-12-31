@@ -227,6 +227,7 @@ rl.on("line", (line) => {
         agentInfo: {
           name: "mock-dsh",
           version: `${process.env.DSH_AGENT_PRESET ?? "unset"}|${process.argv.slice(2).join(" ")}`,
+          _meta: { paseoAgentId: process.env.PASEO_AGENT_ID ?? null },
         },
         agentCapabilities: { sessionCapabilities: { close: {}, list: {}, resume: {} } },
         authMethods: [],

@@ -174,12 +174,12 @@ async function answerBridgeCommand(line: string, text: string): Promise<boolean>
   return answered !== undefined;
 }
 
-async function openConnection(options?: { mode?: string; log?: (message: string, detail?: unknown) => void }) {
+async function openConnection(options?: { mode?: string; env?: Record<string, string>; log?: (message: string, detail?: unknown) => void }) {
   const permissionRequests: Array<Record<string, unknown>> = [];
   const sessionUpdates: Array<Record<string, unknown>> = [];
   const stream = await createDshConnector(
     options?.log ?? noLog,
-    options ? () => ({ cwd: "/tmp", mode: options.mode }) : undefined,
+    options ? () => ({ cwd: "/tmp", mode: options.mode, env: options.env }) : undefined,
   )();
   const client = {
     requestPermission: async (request: Record<string, unknown>) => {
@@ -1528,7 +1528,7 @@ test("session-open mode and model context survives async provider dispatch", asy
     sessionId: "session",
     config: {
       cwd: "/workspace/project-a",
-      env: {},
+      env: { PASEO_AGENT_ID: "agent-123" },
       mcpServers: {},
       settings: {},
       persist: true,
@@ -1543,6 +1543,7 @@ test("session-open mode and model context survives async provider dispatch", asy
     model: '["qwen4","qwen4"]',
     settings: {},
     paseoSessionId: "session",
+    env: { PASEO_AGENT_ID: "agent-123" },
   });
 });
 
@@ -1583,7 +1584,26 @@ test("session-open context reads providerOptions ahead of the deprecated setting
     model: undefined,
     settings: { paseo_dsh_permission_preset: "read-only", legacy_only: "kept" },
     paseoSessionId: "session",
+    env: {},
   });
+});
+
+test("Paseo's launch env reaches the dsh process under the plugin's own DSH_* variables", async () => {
+  const launched = await openConnection({
+    mode: "standard",
+    env: { PASEO_AGENT_ID: "agent-123", PASEO_WORKSPACE_ID: "workspace-456", DSH_AGENT_PRESET: "hijacked" },
+  });
+  try {
+    const initialized = await launched.connection.initialize({
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: "test", version: "1" },
+    });
+    assert.equal(initialized.agentInfo?._meta?.paseoAgentId, "agent-123");
+    assert.match(initialized.agentInfo?.version ?? "", /^standard\|/);
+  } finally {
+    await launched.stream.writable.close();
+  }
 });
 
 test("catalog cache key changes when either profile changes", async (t) => {

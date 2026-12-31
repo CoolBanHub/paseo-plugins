@@ -2436,7 +2436,9 @@ export function createDshConnector(
     writeFileSync(ptcEventFile, "", { mode: 0o600 });
     writeFileSync(eventFile, "", { mode: 0o600 });
     writeFileSync(receiptFile, "", { mode: 0o600 });
-    const env = { ...process.env };
+    // Paseo's launch env (the agent's PASEO_AGENT_ID, hook and `paseo run --env` overlays)
+    // rides on top of the daemon env; the DSH_* assignments below stay the plugin's own.
+    const env = { ...process.env, ...launchContext?.env };
     env.DSH_AGENT_PRESET = initialMode;
     env.DSH_PERMISSION_CONTROL_FILE = permissionControlFile;
     env.DSH_PERMISSION_CATALOG_FILE = permissionCatalogFile;

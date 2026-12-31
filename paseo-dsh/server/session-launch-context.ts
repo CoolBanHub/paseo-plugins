@@ -9,6 +9,8 @@ export interface DshSessionLaunchContext {
   settings?: Readonly<Record<string, unknown>>;
   /** The Paseo session being opened, for what the provider keeps per session. */
   paseoSessionId?: string;
+  /** Paseo's launch env: the agent's identity vars, hook and `paseo run --env` overlays. */
+  env?: Readonly<Record<string, string>>;
 }
 
 const launchContext = new AsyncLocalStorage<DshSessionLaunchContext>();
@@ -42,6 +44,7 @@ export function withDshSessionLaunchContext(provider: ProviderRegistration): Pro
               model: input.config.model,
               settings: { ...settings, ...providerOptions },
               paseoSessionId: input.sessionId,
+              env: input.config.env,
             },
             () => connection.send(input),
           );

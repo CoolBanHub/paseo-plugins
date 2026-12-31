@@ -145,6 +145,14 @@ run, for example) fails with `dsh working directory no longer exists:
 is logged as `dsh acp error`. Before, the spawn error went unheard and took
 the plugin process down with every running dsh session.
 
+The dsh process inherits the plugin process's environment with Paseo's
+launch env for the session on top: the `PASEO_AGENT_ID`, `PASEO_AGENT_CWD`
+and `PASEO_WORKSPACE_ID` Paseo gives every agent, plus what `paseo run
+--env` and other plugins' `agent.open.before` hooks add. The plugin's own
+`DSH_*` variables are assigned last, so a launch env value cannot replace
+them. Before, the launch env was dropped, and a dsh agent could not read
+its own Paseo agent ID.
+
 ## Requirements
 
 - The DeepSeek Harness desktop app, or dsh installed globally
