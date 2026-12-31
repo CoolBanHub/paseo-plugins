@@ -38,7 +38,47 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 
 ## 安装
 
-在 Paseo 中把这些目录作为本地插件添加（Paseo 设置 > Plugins > 添加本地插件，指向对应插件目录），或直接把本仓库克隆到 Paseo 的插件目录。插件 ID 分别为 `dsh`、`git-manager`、`zcode`、`lark-bot`、`claude-models`、`token-usage`、`agent-badges`、`agent-identity`。`token-usage` 只能按本地目录添加：守护进程要读它目录里的计数程序。
+前提：守护进程开了插件（Paseo 设置 > Plugins > Enable plugins；插件是不受沙箱限制的受信代码），守护进程和 App 都满足上表的 Paseo 要求。插件 ID 分别为 `dsh`、`git-manager`、`zcode`、`lark-bot`、`claude-models`、`token-usage`、`agent-badges`、`agent-identity`。
+
+### 从 GitHub 安装
+
+每个插件是本仓库的一个子目录，用 `git:<owner>/<repo>:<目录>` 安装，插件 ID 取自目录里的 `paseo-plugin.json`。除 `dsh` 外插件只依赖 Paseo 宿主提供的库，守护进程不需要 npm；`dsh` 自带第三方依赖（`@agentclientprotocol/sdk`、`yaml`），清单里声明了 `build`，安装和更新时守护进程会跑 `npm ci --omit=dev --ignore-scripts`，PATH 上要有 npm：
+
+```bash
+paseo plugin install git:CoolBanHub/paseo-plugins:paseo-dsh              # dsh
+paseo plugin install git:CoolBanHub/paseo-plugins:paseo-git              # git-manager
+paseo plugin install git:CoolBanHub/paseo-plugins:paseo-zcode            # zcode
+paseo plugin install git:CoolBanHub/paseo-plugins:paseo-lark-bot          # lark-bot
+paseo plugin install git:CoolBanHub/paseo-plugins:paseo-claude-models    # claude-models
+paseo plugin install git:CoolBanHub/paseo-plugins:paseo-token-usage      # token-usage
+paseo plugin install git:CoolBanHub/paseo-plugins:paseo-agent-badges      # agent-badges
+paseo plugin install git:CoolBanHub/paseo-plugins:paseo-agent-identity    # agent-identity
+paseo plugin ls    # 每个都应是 running
+```
+
+加 `--ref <分支 | tag | commit>` 固定跟踪的版本，不指定就跟 `main`。
+
+### 更新
+
+```bash
+paseo plugin update --check              # 只看哪些有新提交，不动手
+paseo plugin update git-manager          # 更新一个
+paseo plugin update --all                # 全部
+paseo plugin update git-manager --ref v1 # 改跟别的分支 / tag / commit
+```
+
+更新会自动重启插件，不用 reload；`zcode` 重启会断开进行中的 ZCode 会话，挑空闲时更新。Paseo 把托管安装的目录记在 `config.json` 的 `plugins.<id>.path` 里，更新时先启动新版本、再改这个路径、最后删旧目录——需要读自己目录的插件（`token-usage`、`zcode`、`dsh`）都按这个时序处理了，更新后不用手动 reload。
+
+### 按本地目录安装
+
+要改代码、提 PR 的走这条路：克隆后把插件目录按路径添加，改动用 `git pull` 拉下来再 `paseo plugin reload <id>`。本地目录安装的插件 `paseo plugin update` 不管，它只看 Git / npm 来源。
+
+```bash
+git clone https://github.com/CoolBanHub/paseo-plugins.git
+paseo plugin install /绝对路径/paseo-plugins/paseo-git
+```
+
+同一个插件 ID 只能用一种方式装着。从本地目录换成从 GitHub 安装，先 `paseo plugin remove <id>`，这会连带删掉该插件已保存的设置。
 
 ## 开发
 
@@ -52,6 +92,8 @@ npm install
 npm test          # 回归测试（git 插件使用临时目录内的真实 git 仓库作为 fixture）
 npm run typecheck # TypeScript 检查
 ```
+
+每个插件的版本在自己的 `package.json` 的 `version`（目前都是 0.1.0），锁文件跟着同步，`node scripts/check-metadata.mjs` 会检查；有行为变化就升一位。Paseo 的插件清单没有版本字段，从 GitHub 安装的更新按提交跟踪，不看版本号。
 
 类型检查包含 `.ts`、`.tsx` 和 `.mts`，也覆盖 dsh 的手动诊断脚本；ZCode 现有 `.cjs` 测试继续通过 `npm test` 执行，尚未纳入静态类型检查。CI 使用 mock、临时文件和本机回环服务，不执行需要真实账号的诊断脚本，也不代表完成了真实 Paseo 客户端验收。
 
