@@ -135,7 +135,7 @@ export class TokenUsage {
   private lastLog: { message: string; at: number } | null = null;
   /** When a dropped record was last said, if one was. */
   private droppedAt: number | null = null;
-  private launch: { nodePath: string; launcher: string; tap: string; socketPath: string } | null = null;
+  private launch: { pluginRoot: string; nodePath: string; launcher: string; tap: string; socketPath: string } | null = null;
   /** The run of the checks that is on, if one is. */
   private starting: Promise<void> | null = null;
   /** Set by `stop`: a run of the checks that is on starts nothing after it. */
@@ -183,7 +183,7 @@ export class TokenUsage {
     await receiver?.close();
   }
 
-  private async checkAndListen(): Promise<void> {
+  private async checkAndListen(again = 1): Promise<void> {
     this.unavailable = null;
     await this.close();
     if (!platformSupported(this.options.platform)) {
@@ -192,10 +192,22 @@ export class TokenUsage {
     }
     const pluginRoot = this.options.pluginRoot ?? resolvePluginSourceRoot();
     if (!pluginRoot) {
-      this.unavailable = "找不到插件目录：把 token-usage 作为本地目录插件添加之后才会统计";
+      this.unavailable = "找不到插件目录：Paseo 配置里没有 token-usage 的安装目录";
       return;
     }
+    // `paseo plugin update` starts this process from the new installation
+    // and rewrites plugins.token-usage.path only once it is up, then deletes
+    // the previous one: the root read above can be the old one, gone before
+    // a check through it is done. So wherever this run ends up, start over
+    // once from where the config points now if it moved meanwhile.
+    const startOver = (): Promise<void> | undefined => {
+      if (again === 0 || this.options.pluginRoot) return undefined;
+      const now = resolvePluginSourceRoot();
+      return now !== undefined && now !== pluginRoot ? this.checkAndListen(again - 1) : undefined;
+    };
     if (!tapFilesPresent(pluginRoot)) {
+      const over = startOver();
+      if (over) return over;
       this.unavailable = "插件目录里缺少计数程序（server/tap/）";
       return;
     }
@@ -204,6 +216,8 @@ export class TokenUsage {
     // Stopped while the check ran, the plugin going away: nothing is started after it.
     if (this.stopped) return;
     if (!check.ok) {
+      const over = startOver();
+      if (over) return over;
       this.unavailable = `计数进程在这台机器上跑不起来：${check.error}`;
       this.say(`Token 用量没有启动，${this.unavailable}`);
       return;
@@ -220,7 +234,9 @@ export class TokenUsage {
         return;
       }
       this.receiver = receiver;
-      this.launch = { nodePath, launcher: launcherPath(pluginRoot), tap: tapPath(pluginRoot), socketPath };
+      this.launch = { pluginRoot, nodePath, launcher: launcherPath(pluginRoot), tap: tapPath(pluginRoot), socketPath };
+      const over = startOver();
+      if (over) return over;
     } catch (error) {
       this.unavailable = `用量统计没有启动：${describe(error)}`;
       this.say(`Token 用量没有启动，${this.unavailable}`);
@@ -238,6 +254,14 @@ export class TokenUsage {
    */
   async sessionWrap(request: SessionOpenView, paseo: unknown): Promise<PluginLaunchWrap | undefined> {
     if (this.unavailable || !this.launch || !this.listening) return undefined;
+    // The installation the launcher was read from can still be deleted under
+    // this process (see checkAndListen): a wrap naming it would keep the
+    // session from starting at all, so the checks run again from wherever the
+    // config points now, and this one session goes without a tap.
+    if (!tapFilesPresent(this.launch.pluginRoot)) {
+      void this.start();
+      return undefined;
+    }
     const provider = request.provider;
     if (!isTokenUsageProvider(provider)) return undefined;
     // A history open spends nothing, and a helper's rows are read by no one.

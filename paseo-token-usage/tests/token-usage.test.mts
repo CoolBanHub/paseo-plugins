@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cpSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -404,6 +405,130 @@ test("the plugin directory is read from the daemon's config when it is not given
       if (root === undefined) delete process.env.TOKEN_USAGE_PLUGIN_ROOT;
       else process.env.TOKEN_USAGE_PLUGIN_ROOT = root;
     }
+  });
+});
+
+/** An installation of this plugin in `root`: a copy of the tap, which is all the checks look for. */
+async function installation(root: string): Promise<string> {
+  cpSync(join(PLUGIN_ROOT, "server", "tap"), join(root, "server", "tap"), { recursive: true });
+  await chmod(join(root, "server", "tap", "launch.sh"), 0o755);
+  return root;
+}
+
+/** What the daemon's config.json names as this plugin's directory: a local folder, or a managed installation's copy. */
+const configNaming = (directory: string, path: string) =>
+  writeFile(join(directory, "config.json"), JSON.stringify({ plugins: { "token-usage": { path } } }));
+
+/** The wrap a Claude session gets, with the launcher, tap and Node named. */
+const wrapNaming = (installation: string, nodePath: string, directory: string) => [
+  "/bin/sh",
+  launcherPath(installation),
+  nodePath,
+  tapPath(installation),
+  join(directory, "usage.sock"),
+  "claude",
+  "agent-1",
+];
+
+/** A Paseo home in `directory` for `fn`: the plugin is left to find its directory in its config, not told by the environment. */
+async function withHome(directory: string, fn: () => Promise<void>): Promise<void> {
+  const home = process.env.PASEO_HOME;
+  const root = process.env.TOKEN_USAGE_PLUGIN_ROOT;
+  try {
+    process.env.PASEO_HOME = directory;
+    delete process.env.TOKEN_USAGE_PLUGIN_ROOT;
+    await fn();
+  } finally {
+    if (home === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = home;
+    if (root === undefined) delete process.env.TOKEN_USAGE_PLUGIN_ROOT;
+    else process.env.TOKEN_USAGE_PLUGIN_ROOT = root;
+  }
+}
+
+/** A Node that takes a moment before it runs: what happens meanwhile can be placed in time. */
+async function slowNode(directory: string): Promise<string> {
+  const path = join(directory, "slow-node");
+  await writeFile(path, `#!/bin/sh\nsleep 0.3\nexec "${process.execPath}" "$@"\n`);
+  await chmod(path, 0o755);
+  return path;
+}
+
+// `paseo plugin update` starts the new version of a plugin, rewrites the
+// path in config.json only once it is up, and deletes the previous
+// installation. These are that sequence, from inside the new process.
+
+test("the config is read again once the tap check is done, so an update that moved the path meanwhile is not missed", { skip: !posix }, async () => {
+  await withDirectory(async (directory) => {
+    const previous = await installation(join(directory, "previous"));
+    const current = await installation(join(directory, "current"));
+    const nodePath = await slowNode(directory);
+    await withHome(directory, async () => {
+      await configNaming(directory, previous);
+      const usage = new TokenUsage({ dataDirectory: directory, nodePath });
+      try {
+        const started = usage.start();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await configNaming(directory, current);
+        await started;
+        assert.equal(usage.settings().unavailable, null);
+        assert.deepEqual(await usage.sessionWrap(session("claude"), fakePaseo().paseo), wrapNaming(current, nodePath, directory));
+      } finally {
+        await usage.stop();
+      }
+    });
+  });
+});
+
+test("a previous installation deleted while its tap is checked is no failure: the checks run from the new one", { skip: !posix }, async () => {
+  await withDirectory(async (directory) => {
+    const previous = await installation(join(directory, "previous"));
+    const current = await installation(join(directory, "current"));
+    const nodePath = await slowNode(directory);
+    await withHome(directory, async () => {
+      await configNaming(directory, previous);
+      const lines: string[] = [];
+      const usage = new TokenUsage({ dataDirectory: directory, nodePath, log: (line) => void lines.push(line) });
+      try {
+        const started = usage.start();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        // The update is done while the previous tap is being started: it is gone before Node loads it.
+        await configNaming(directory, current);
+        await rm(previous, { recursive: true, force: true });
+        await started;
+        assert.equal(usage.settings().unavailable, null);
+        assert.deepEqual(lines, [], "nothing is said about the installation that was replaced");
+        assert.deepEqual(await usage.sessionWrap(session("claude"), fakePaseo().paseo), wrapNaming(current, nodePath, directory));
+      } finally {
+        await usage.stop();
+      }
+    });
+  });
+});
+
+test("an installation deleted under the running plugin is named in no wrap again: the checks run again from the new one", { skip: !posix }, async () => {
+  await withDirectory(async (directory) => {
+    const previous = await installation(join(directory, "previous"));
+    const current = await installation(join(directory, "current"));
+    await withHome(directory, async () => {
+      await configNaming(directory, previous);
+      const usage = new TokenUsage({ dataDirectory: directory });
+      try {
+        await usage.start();
+        const { paseo } = fakePaseo();
+        assert.deepEqual(await usage.sessionWrap(session("claude"), paseo), wrapNaming(previous, process.execPath, directory));
+        // The update is done: the config names the new installation, the old one is gone.
+        await configNaming(directory, current);
+        await rm(previous, { recursive: true, force: true });
+        // A wrap naming the deleted launcher would keep the session from starting at all.
+        assert.equal(await usage.sessionWrap(session("claude"), paseo), undefined);
+        await usage.start();
+        assert.equal(usage.settings().unavailable, null);
+        assert.deepEqual(await usage.sessionWrap(session("claude"), paseo), wrapNaming(current, process.execPath, directory));
+      } finally {
+        await usage.stop();
+      }
+    });
   });
 });
 

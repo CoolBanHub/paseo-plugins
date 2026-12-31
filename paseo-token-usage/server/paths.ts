@@ -14,9 +14,18 @@ export const TOKEN_USAGE_PLUGIN_ID = "token-usage";
  * Locate this plugin's source directory, where `server/tap/` lives.
  *
  * The plugin server runs as an esbuild CommonJS bundle inside eval(), where
- * import.meta and __dirname do not exist, so the directory is read from the
- * daemon's config.json, the way the zcode and dsh plugins find theirs.
+ * import.meta and __dirname do not exist, and the daemon hands a plugin
+ * neither its directory nor an environment variable for it. What it does
+ * record, for every way of installing a plugin, is its directory in
+ * config.json: a local folder as it is, and for a Git, npm or registry
+ * installation the copy the daemon keeps under its home. So the directory
+ * is read from there, the way the zcode and dsh plugins find theirs.
  * Resolution order: TOKEN_USAGE_PLUGIN_ROOT, then plugins.token-usage.path.
+ *
+ * A `paseo plugin update` starts the new version before it rewrites that
+ * path, and deletes the previous installation once done, so a root read at
+ * startup can be the old one: read it again when it matters (see
+ * TokenUsage.checkAndListen and sessionWrap) instead of keeping it.
  */
 export function resolvePluginSourceRoot(
   pluginId: string = TOKEN_USAGE_PLUGIN_ID,
