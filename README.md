@@ -13,6 +13,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 | [`paseo-claude-models/`](paseo-claude-models/) | `claude-models` | 把自有 API Key 的模型（DeepSeek、GLM、Kimi、通义千问及任意 Anthropic / OpenAI 兼容端点）注入 Claude provider 的模型选择器：会话经内置本机代理桥按所选模型路由到对应厂商，Anthropic 协议直通、OpenAI Chat 协议自动转换 | 各厂商 API Key（或自建 vLLM / Ollama 等端点）、Claude provider 可用 |
 | [`paseo-token-usage/`](paseo-token-usage/) | `token-usage` | 给 Paseo 内置的 Claude Code 和 Codex 会话加上「Token 用量」时间线行，和 ZCode、dsh 会话里的那一行一样：每次模型请求记一行输入、缓存读写、输出和生成速度。在 Paseo 和 provider 的命令之间挂一个透明的计数进程读出来，两个 provider 各有开关 | macOS / Linux；Claude、Codex provider 可用；按本地目录添加 |
 | [`paseo-agent-badges/`](paseo-agent-badges/) | `agent-badges` | 在侧边栏每个工作区标题下方那行按状态显示这个工作区里 agent 的数量：运行中、待查看、待处理、出错各一个徽章。「待查看」数的是跑完了一个回合、还没人点进去看的会话（宿主自己的未读标记，看过就消失）。一个工作区有多个 agent 时，工作区自己的状态只跟着根 agent 走，有一个在跑就显示「进行中」，看不出其他的早跑完了；有了徽章一眼能看出几个在跑、几个在等你看。只读 Paseo 应用已有的 agent 状态，不发请求、没有服务端逻辑；不到两个 agent 的工作区不显示 | — |
+| [`paseo-agent-identity/`](paseo-agent-identity/) | `agent-identity` | 给每个 agent 加一个 Paseo 原生工具 `agent_whoami`（agent 看到的是 `mcp__paseo__agent_whoami`），返回调用者自己的 Paseo 身份：agentId、workspaceId、parentAgentId、provider、cwd、title。Paseo 不给 agent 注入 `PASEO_AGENT_ID`，ZCode 的会话协议又没有按会话传 env 的入口，agent 以前只能按标题在列表里猜自己是谁；这个工具经 Paseo 按 agent 下发的 MCP server 进入会话，ZCode、dsh 等 provider 通用。只注册一个 `agent.open.before` 钩子，没有界面 | — |
 
 每个插件目录内都有各自的 `OVERVIEW.md`，详细说明架构、能力边界、环境要求与已知限制。
 
@@ -24,6 +25,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 | 目录 | 插件 ID | 显示名称 | Paseo 要求 | 开发 SDK | 额外 Node 要求 |
 | --- | --- | --- | --- | --- | --- |
 | [paseo-agent-badges/](paseo-agent-badges/) | `agent-badges` | Agent 状态徽章 | `>=0.18.2` | `0.18.2` | — |
+| [paseo-agent-identity/](paseo-agent-identity/) | `agent-identity` | Agent 身份（whoami） | `>=0.18.2` | `0.18.2` | — |
 | [paseo-claude-models/](paseo-claude-models/) | `claude-models` | Claude 自定义模型 | `>=0.18.2` | `0.18.2` | — |
 | [paseo-dsh/](paseo-dsh/) | `dsh` | dsh (DeepSeek) | `>=0.18.2` | `0.18.2` | `>=22.15.0` |
 | [paseo-git/](paseo-git/) | `git-manager` | Git 管理 | `>=0.18.2` | `0.18.2` | — |
@@ -36,7 +38,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 
 ## 安装
 
-在 Paseo 中把这些目录作为本地插件添加（Paseo 设置 > Plugins > 添加本地插件，指向对应插件目录），或直接把本仓库克隆到 Paseo 的插件目录。插件 ID 分别为 `dsh`、`git-manager`、`zcode`、`lark-bot`、`claude-models`、`token-usage`、`agent-badges`。`token-usage` 只能按本地目录添加：守护进程要读它目录里的计数程序。
+在 Paseo 中把这些目录作为本地插件添加（Paseo 设置 > Plugins > 添加本地插件，指向对应插件目录），或直接把本仓库克隆到 Paseo 的插件目录。插件 ID 分别为 `dsh`、`git-manager`、`zcode`、`lark-bot`、`claude-models`、`token-usage`、`agent-badges`、`agent-identity`。`token-usage` 只能按本地目录添加：守护进程要读它目录里的计数程序。
 
 ## 开发
 
@@ -45,7 +47,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 每个插件是独立的 npm 包，在各自目录内安装依赖并开发：
 
 ```bash
-cd paseo-dsh   # 或 paseo-git / paseo-zcode / paseo-lark-bot / paseo-claude-models / paseo-token-usage / paseo-agent-badges
+cd paseo-dsh   # 或 paseo-git / paseo-zcode / paseo-lark-bot / paseo-claude-models / paseo-token-usage / paseo-agent-badges / paseo-agent-identity
 npm install
 npm test          # 回归测试（git 插件使用临时目录内的真实 git 仓库作为 fixture）
 npm run typecheck # TypeScript 检查
@@ -79,6 +81,7 @@ git config core.hooksPath .githooks
 - `claude-models`：reload 会重启本机代理桥（自动恢复端口与路由），建议避开正在流式输出的自定义模型会话；
 - `token-usage`：reload 只重启插件进程，不断 Claude / Codex 会话；开着的会话从 reload 后的下一回合起继续记 Token 用量；
 - `agent-badges`：reload 只重启插件进程，不影响任何会话；
+- `agent-identity`：reload 只重启插件进程；它带 `agent.open.before` 钩子，Paseo 会让每个打开的 agent 在各自的下一回合前重新打开一次，进行中的回合不会被打断；
 - `zcode`：reload 会断开所有进行中的 ZCode 会话，建议使用 `npm run reload:check` 检查存活智能体、`npm run reload` 安全重载（有智能体运行时、或找不到任何 ZCode 智能体无法确认状态时都会拒绝重载，后者需手动确认后直接 reload）。
 
 文档、测试或开发脚本的改动不需要 reload。
@@ -93,6 +96,7 @@ paseo-plugins/
 ├── paseo-lark-bot/    # 飞书群机器人插件（lark-bot）
 ├── paseo-token-usage/  # Claude / Codex 会话的 Token 用量行（token-usage）
 ├── paseo-agent-badges/  # 侧边栏工作区行上的 Agent 状态徽章（agent-badges）
+├── paseo-agent-identity/  # agent 自报 Paseo 身份的 agent_whoami 工具（agent-identity）
 ├── paseo-zcode/  # ZCode (GLM) provider 插件
 └── ui-kit/       # 各插件共用的界面规范与组件（拷贝进各插件的 client/kit/）
 ```
