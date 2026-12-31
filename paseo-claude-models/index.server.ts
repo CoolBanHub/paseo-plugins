@@ -1,5 +1,4 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { deleteProviderRpc, fetchModelsRpc, listProvidersRpc, saveProviderRpc, testModelRpc } from "./shared/contracts.ts";
 import type { ProviderInput, ProviderView } from "./shared/contracts.ts";
 import { createBridge } from "./server/bridge.ts";
@@ -9,6 +8,13 @@ import { claudeSessionEnv, envOverlay, MODEL_SELECTED_ENV, resolveProviderEnv, s
 import { createSessionSettings } from "./server/session-settings.ts";
 import { syncClaudeModels, type ProviderApi } from "./server/sync.ts";
 import { createModelRegistry, ownsSessionModel, resolveEndpointApiKey } from "./server/store.ts";
+
+/**
+ * Paseo's API as a hook or handler is handed it. Taken off the SDK's own
+ * context type: `@getpaseo/client` is the SDK's dependency, not this plugin's,
+ * and is not there to import in a Git or npm installation.
+ */
+type PaseoApi = PluginHandlerContext["paseo"];
 
 /**
  * Assembly: providers are configured through RPC from the settings screen,
