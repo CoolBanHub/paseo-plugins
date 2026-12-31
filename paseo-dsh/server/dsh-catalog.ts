@@ -15,8 +15,15 @@ const MODEL_PATCH_ID = "llm-pi-ai";
 /**
  * Locate this plugin's source directory. Paseo evaluates the plugin server
  * as an esbuild CommonJS bundle inside eval(), where import.meta and
- * __dirname do not exist, so the module's own URL is unusable. The daemon's
- * config.json is the source of truth for directory plugins instead.
+ * __dirname do not exist, and the daemon hands a plugin neither its
+ * directory nor an environment variable for it. What it does record, for
+ * every way of installing a plugin, is its directory in config.json: a local
+ * folder as it is, and for a Git, npm or registry installation the copy the
+ * daemon keeps under its home. So the daemon's config.json is the source of
+ * truth instead, read on every call: a `paseo plugin update` starts the new
+ * version before it rewrites that path and deletes the previous
+ * installation once done, so a root read at startup can be the old one, gone
+ * by the next call.
  * Resolution order: DSH_PLUGIN_ROOT, then plugins.dsh.path in
  * PASEO_HOME/config.json. Undefined means source hashing is skipped.
  */
@@ -54,17 +61,16 @@ function readdirSyncSafe(path: string): boolean {
  * otherwise stale labels and options keep serving after a reload. Source
  * bytes are the only marker that moves with every edit without a manual
  * version bump. A missing source root (bundled copy without a directory
- * entry) degrades to hashing only dshCatalogShape below.
+ * entry) degrades to hashing only dshCatalogShape below, and so does one
+ * that is gone while it is read: Paseo asks for the key to find out whether
+ * the catalog changed, and a key that fails to compute is no answer.
  */
 function hashPluginSources(hash: Hash, pluginRoot: string): void {
   const serverDir = join(pluginRoot, "server");
   const sources = [
     join(pluginRoot, "package.json"),
     join(pluginRoot, "index.server.ts"),
-    ...readdirSync(serverDir)
-      .filter((file) => file.endsWith(".ts"))
-      .sort()
-      .map((file) => join(serverDir, file)),
+    ...tsFilesIn(serverDir),
   ];
   for (const path of sources) {
     hash.update(path);
@@ -73,6 +79,18 @@ function hashPluginSources(hash: Hash, pluginRoot: string): void {
     } catch {
       hash.update("<missing>");
     }
+  }
+}
+
+/** The server modules of an installation, or none once it is gone: an update deletes the previous one under a running plugin. */
+function tsFilesIn(serverDir: string): string[] {
+  try {
+    return readdirSync(serverDir)
+      .filter((file) => file.endsWith(".ts"))
+      .sort()
+      .map((file) => join(serverDir, file));
+  } catch {
+    return [];
   }
 }
 

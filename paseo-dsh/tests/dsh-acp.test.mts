@@ -1684,6 +1684,29 @@ test("catalog cache key changes when any plugin source changes", async (t) => {
   assert.ok(typeof dshCatalogCacheKey(options, "/nonexistent-profiles", join(pluginRoot, "missing")) === "string");
 });
 
+test("catalog cache key is still an answer when the installation is deleted while it is hashed", (t) => {
+  // `paseo plugin update` starts the new version and rewrites plugins.dsh.path only
+  // once it is up, then deletes the previous installation under the running plugin.
+  const pluginRoot = mkdtempSync(join(tmpdir(), "dsh-plugin-gone-test-"));
+  t.after(() => rmSync(pluginRoot, { recursive: true, force: true }));
+  mkdirSync(join(pluginRoot, "server"));
+  writeFileSync(join(pluginRoot, "package.json"), '{"version":"0.1.0"}');
+  writeFileSync(join(pluginRoot, "index.server.ts"), "export default function contribute() {}\n");
+  writeFileSync(join(pluginRoot, "server", "dsh-acp.ts"), "export const optionLabels = ['en'];\n");
+  const options = { scope: "workspace" as const, cwd: "/tmp" };
+
+  const whole = dshCatalogCacheKey(options, "/nonexistent-profiles", pluginRoot);
+  rmSync(join(pluginRoot, "server"), { recursive: true, force: true });
+  const withoutServer = dshCatalogCacheKey(options, "/nonexistent-profiles", pluginRoot);
+  assert.match(withoutServer, /^[0-9a-f]{64}$/, "half an installation still gives a key");
+  // What is left is still hashed: not the key of an installation with no sources at all.
+  assert.notEqual(withoutServer, dshCatalogCacheKey(options, "/nonexistent-profiles", undefined), "the files that remain still count");
+  assert.notEqual(withoutServer, whole, "and what changed is still seen");
+
+  rmSync(pluginRoot, { recursive: true, force: true });
+  assert.match(dshCatalogCacheKey(options, "/nonexistent-profiles", pluginRoot), /^[0-9a-f]{64}$/, "a deleted installation still gives a key");
+});
+
 test("plugin source root resolves from the daemon config and env override", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "dsh-home-test-"));
   const pluginRoot = mkdtempSync(join(tmpdir(), "dsh-root-test-"));
@@ -1704,6 +1727,14 @@ test("plugin source root resolves from the daemon config and env override", asyn
   assert.equal(resolvePluginSourceRoot("dsh", home), pluginRoot, "env override wins");
 
   delete process.env.DSH_PLUGIN_ROOT;
+  // An update rewrites the path to the installation it just placed: the next call reads that one, not a root kept from before.
+  const current = mkdtempSync(join(tmpdir(), "dsh-current-test-"));
+  t.after(() => rmSync(current, { recursive: true, force: true }));
+  writeFileSync(join(home, "config.json"), JSON.stringify({ plugins: { dsh: { path: current } } }));
+  assert.equal(resolvePluginSourceRoot("dsh", home), current, "no root from an earlier call is kept");
+  rmSync(current, { recursive: true, force: true });
+  assert.equal(resolvePluginSourceRoot("dsh", home), undefined, "a deleted installation degrades to no source root");
+
   assert.equal(
     resolvePluginSourceRoot("dsh", join(home, "missing")),
     undefined,

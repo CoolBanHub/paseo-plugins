@@ -172,6 +172,11 @@ its own Paseo agent ID.
   reasoning-effort options, are overlaid automatically at discovery and
   session startup. Credentials resolve from `~/.dsh/.credentials.yaml`.
 - Paseo >= 0.18.2.
+- Installed from Git or npm, the daemon needs `npm` on its PATH when the
+  plugin is installed or updated: the manifest's `build` step runs
+  `npm ci --omit=dev --ignore-scripts` to fetch the runtime dependencies
+  (`@agentclientprotocol/sdk`, `yaml`), which a local-directory checkout
+  already has in its `node_modules`.
 
 ## Project modes
 
@@ -209,8 +214,11 @@ key changes, so the key hashes the plugin's own server sources and
 package.json besides the dsh profiles — every plugin update automatically
 invalidates the cached catalog on the next plugin reload. (Plugins run as
 esbuild CommonJS bundles where `import.meta` is unavailable, so the source
-root is resolved from `plugins.dsh.path` in Paseo's `config.json`, with
-`DSH_PLUGIN_ROOT` as an override.)
+root is resolved from `plugins.dsh.path` in Paseo's `config.json`, which
+Paseo records for local, Git and npm installations alike, on every call, with
+`DSH_PLUGIN_ROOT` as an override; an installation that `paseo plugin update`
+deletes while it is hashed degrades to the shape fingerprint instead of an
+error.)
 
 ## Capabilities and limits
 
