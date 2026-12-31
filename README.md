@@ -58,13 +58,19 @@ paseo plugin ls    # 每个都应是 running
 
 加 `--ref <分支 | tag | commit>` 固定跟踪的版本，不指定就跟 `main`。
 
+安装和更新由守护进程执行 `git clone`，读的是 git 自己的配置，**不走系统代理**。到 GitHub 不稳的网络（装到一半超时、`Failed to connect to github.com port 443`）给 git 单独配一条，只对 github.com 生效：
+
+```bash
+git config --global http.https://github.com.proxy http://127.0.0.1:7897   # 换成本机代理端口
+```
+
 ### 更新
 
 ```bash
-paseo plugin update --check              # 只看哪些有新提交，不动手
-paseo plugin update git-manager          # 更新一个
-paseo plugin update --all                # 全部
-paseo plugin update git-manager --ref v1 # 改跟别的分支 / tag / commit
+paseo plugin update --all --check          # 只看哪些有新提交，不动手（要带 --all 或指定 ID）
+paseo plugin update git-manager            # 更新一个
+paseo plugin update --all                  # 全部
+paseo plugin update git-manager --ref v1   # 改跟别的分支 / tag / commit
 ```
 
 更新会自动重启插件，不用 reload；`zcode` 重启会断开进行中的 ZCode 会话，挑空闲时更新。Paseo 把托管安装的目录记在 `config.json` 的 `plugins.<id>.path` 里，更新时先启动新版本、再改这个路径、最后删旧目录——需要读自己目录的插件（`token-usage`、`zcode`、`dsh`）都按这个时序处理了，更新后不用手动 reload。
