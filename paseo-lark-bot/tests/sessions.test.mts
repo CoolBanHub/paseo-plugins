@@ -14,6 +14,7 @@ import {
   type TurnOutcome,
 } from "../server/sessions.ts";
 import type { ChatBinding } from "../shared/settings.ts";
+import type { TimelineEntryLike } from "../server/timeline.ts";
 
 interface ReplyCall {
   chatId: string;
@@ -170,6 +171,8 @@ function makeHarness(
     stuckBusyMs?: number;
     refresh?: SessionAgentHandle["refresh"];
     fetchLastReply?: (agentId: string) => Promise<string | null>;
+    /** What a whole-turn read returns for a turn the plugin did not start. */
+    readTurn?: (agentId: string, turnId: string) => Promise<import("../server/timeline.ts").TimelineEntryLike[] | null>;
     workspacePerBinding?: boolean;
     getMemberDirectory?: (chatId: string, replyFormat: string) => Promise<string | null>;
     getLarkCliPath?: () => string | null;
@@ -309,6 +312,7 @@ function makeHarness(
     turnRetryDelaysMs: options?.turnRetryDelaysMs,
     stuckBusyMs: options?.stuckBusyMs,
     fetchLastReply: options?.fetchLastReply,
+    readTurn: options?.readTurn,
     ...(options?.turnFallbackMs !== undefined ? { turnFallbackMs: options.turnFallbackMs } : {}),
     ...(options?.withdrawGraceMs !== undefined ? { withdrawGraceMs: options.withdrawGraceMs } : {}),
     callbacks: {
@@ -780,6 +784,201 @@ describe("createSessionRegistry", () => {
     assert.equal(h.created.length, 1);
     assert.ok(!h.created[0].cwd.startsWith("~"), h.created[0].cwd);
     assert.ok(h.created[0].cwd.endsWith("/project"), h.created[0].cwd);
+  });
+});
+
+/** A turn Paseo began on the agent: a child's result delivered, then the answer. */
+function childResultTurn(turnId: string, answer: string): TimelineEntryLike[] {
+  return [
+    { turnId, item: { type: "tool_call" } },
+    { turnId, item: { type: "assistant_message", text: answer } },
+  ];
+}
+
+/** A turn a person typed in the Paseo client. */
+function typedTurn(turnId: string, answer: string): TimelineEntryLike[] {
+  return [
+    { turnId, item: { type: "user_message", text: "顺便看看这个" } },
+    { turnId, item: { type: "assistant_message", text: answer } },
+  ];
+}
+
+/** turn_ended as newer hosts send it: no timeline, so no text. */
+const woke = (turnId: string): TurnOutcome => ({ outcome: "completed", lastText: null, lastError: null, turnId });
+
+describe("a turn Paseo began on a topic's agent", () => {
+  // The reported case: the agent ends its turn with "I'll report back", is
+  // woken by its child's result, and that second turn holds the real answer.
+  async function firstTurnAnswered(h: Harness, answer = "已启动，完成后汇报。"): Promise<SessionAgentHandle> {
+    h.registry.enqueue("om_1", "oc_group", "om_1", "加一条 DNS 记录", binding);
+    await flush();
+    const agent = h.currentAgent();
+    h.registry.handleTurnEnded(agent.id, completed(answer));
+    await flush();
+    assert.deepEqual(
+      h.replies.map((reply) => [reply.messageId, reply.outcome.lastText]),
+      [["om_1", answer]],
+    );
+    return agent;
+  }
+
+  it("replies to the topic when a child agent's result wakes the agent", async () => {
+    const readTurnCalls: string[] = [];
+    const h = makeHarness({
+      readTurn: async (agentId, turnId) => {
+        readTurnCalls.push(`${agentId}:${turnId}`);
+        return childResultTurn("turn-2", "已经添加并验证。");
+      },
+    });
+    const agent = await firstTurnAnswered(h);
+
+    h.registry.handleTurnStarted(agent.id, "turn-2");
+    h.registry.handleTurnEnded(agent.id, woke("turn-2"));
+    await flush();
+    assert.deepEqual(readTurnCalls, [`${agent.id}:turn-2`]);
+    assert.equal(h.replies.length, 2);
+    assert.equal(h.replies[1]?.messageId, "om_1", "the answer goes under the message that asked");
+    assert.equal(h.replies[1]?.outcome.lastText, "已经添加并验证。");
+    assert.equal(h.replies[1]?.outcome.agentId, agent.id, "present files are looked up on the agent");
+    assert.equal(h.registry.status()[0]?.busy, false);
+  });
+
+  it("still replies when the plugin never saw the turn begin, as after a reload", async () => {
+    const h = makeHarness({ readTurn: async () => childResultTurn("turn-2", "已经添加并验证。") });
+    const agent = await firstTurnAnswered(h);
+    h.registry.handleTurnEnded(agent.id, woke("turn-2"));
+    await flush();
+    assert.equal(h.replies[1]?.messageId, "om_1");
+    assert.equal(h.replies[1]?.outcome.lastText, "已经添加并验证。");
+  });
+
+  it("prefers the text the event carries over the page", async () => {
+    const h = makeHarness({ readTurn: async () => childResultTurn("turn-2", "页面里的") });
+    const agent = await firstTurnAnswered(h);
+    h.registry.handleTurnEnded(agent.id, { outcome: "completed", lastText: "事件里的", lastError: null, turnId: "turn-2" });
+    await flush();
+    assert.equal(h.replies[1]?.outcome.lastText, "事件里的");
+  });
+
+  it("answers under the message that asked even after later messages in the topic", async () => {
+    const h = makeHarness({ readTurn: async () => childResultTurn("turn-2", "已经添加并验证。") });
+    const agent = await firstTurnAnswered(h);
+    // Someone else comments in the topic, un-@'d, while the child runs.
+    h.registry.noteMessage("om_1", "oc_group", "om_comment");
+    h.registry.handleTurnStarted(agent.id, "turn-2");
+    h.registry.handleTurnEnded(agent.id, woke("turn-2"));
+    await flush();
+    assert.equal(h.replies[1]?.messageId, "om_1", "not under the latest comment");
+  });
+
+  it("leaves a turn a person typed in the Paseo client alone", async () => {
+    const h = makeHarness({ readTurn: async () => typedTurn("turn-2", "好的") });
+    const agent = await firstTurnAnswered(h);
+    h.registry.handleTurnStarted(agent.id, "turn-2");
+    h.registry.handleTurnEnded(agent.id, { outcome: "completed", lastText: "好的", lastError: null, turnId: "turn-2" });
+    await flush();
+    assert.equal(h.replies.length, 1, "a typed turn is answered in Paseo, not relayed to the chat");
+  });
+
+  it("does not relay a duplicate completion of the plugin's own turn", async () => {
+    const h = makeHarness({ readTurn: async (turnId) => typedTurn(turnId, "第一轮答复") });
+    const agent = await firstTurnAnswered(h);
+    h.registry.handleTurnEnded(agent.id, woke("turn-1"));
+    await flush();
+    assert.equal(h.replies.length, 1, "the plugin's own prompt makes it a typed turn");
+  });
+
+  it("sends nothing when the host cannot say what the turn was", async () => {
+    const variants = {
+      "no turn id": { readTurn: async () => childResultTurn("turn-2", "答案"), turnId: null },
+      "no reader": { turnId: "turn-2" },
+      "a newer turn has begun": { readTurn: async () => null, turnId: "turn-2" },
+      "the read fails": {
+        readTurn: async () => {
+          throw new Error("timeline unavailable");
+        },
+        turnId: "turn-2",
+      },
+      "the turn never spoke": { readTurn: async () => [{ turnId: "turn-2", item: { type: "tool_call" } }], turnId: "turn-2" },
+    } as const;
+    for (const [name, variant] of Object.entries(variants)) {
+      const option = "readTurn" in variant ? { readTurn: variant.readTurn } : {};
+      const h = makeHarness(option);
+      const agent = await firstTurnAnswered(h);
+      h.registry.handleTurnStarted(agent.id, "turn-2");
+      h.registry.handleTurnEnded(
+        agent.id,
+        variant.turnId === null
+          ? { outcome: "completed", lastText: null, lastError: null }
+          : woke(variant.turnId),
+      );
+      await flush();
+      assert.equal(h.replies.length, 1, name);
+    }
+  });
+
+  it("reports a failed follow-up, and stays quiet about one stopped in Paseo", async () => {
+    const h = makeHarness({ readTurn: async () => childResultTurn("turn-2", "写到一半") });
+    const agent = await firstTurnAnswered(h);
+    h.registry.handleTurnStarted(agent.id, "turn-2");
+    h.registry.handleTurnEnded(agent.id, { outcome: "canceled", lastText: null, lastError: null, turnId: "turn-2" });
+    await flush();
+    assert.equal(h.replies.length, 1, "a stop in Paseo needs no word in the chat");
+
+    h.registry.handleTurnStarted(agent.id, "turn-3");
+    h.registry.handleTurnEnded(agent.id, { outcome: "failed", lastText: null, lastError: "provider 崩溃", turnId: "turn-3" });
+    await flush();
+    assert.equal(h.replies.length, 2);
+    assert.equal(h.replies[1]?.outcome.outcome, "failed");
+    assert.equal(h.replies[1]?.outcome.lastError, "provider 崩溃");
+    assert.equal(h.replies[1]?.outcome.retries, undefined, "a turn nobody asked for is not retried");
+    assert.equal(h.registry.ownsAgent(agent.id), true, "the session is kept: nothing of the plugin's failed");
+  });
+
+  it("does not take that turn's end for the end of a newer message's turn", async () => {
+    const h = makeHarness({ readTurn: async () => childResultTurn("turn-2", "已经添加并验证。") });
+    const agent = await firstTurnAnswered(h);
+    // The child's result wakes the agent while the topic is idle...
+    h.registry.handleTurnStarted(agent.id, "turn-2");
+    // ...and someone @'s again before it finishes.
+    h.registry.enqueue("om_1", "oc_group", "om_2", "顺便把 TTL 改一下", binding);
+    await flush();
+    assert.equal(h.registry.status()[0]?.busy, true);
+
+    h.registry.handleTurnEnded(agent.id, woke("turn-2"));
+    await flush();
+    assert.deepEqual(
+      h.replies.map((reply) => [reply.messageId, reply.outcome.lastText]),
+      [
+        ["om_1", "已启动，完成后汇报。"],
+        ["om_1", "已经添加并验证。"],
+      ],
+      "the follow-up answers under om_1, not om_2",
+    );
+    assert.equal(h.registry.status()[0]?.busy, true, "om_2's turn is still running");
+
+    h.finishRun({ status: "idle", error: null, lastMessage: "TTL 改好了" });
+    h.registry.handleTurnEnded(agent.id, completed("TTL 改好了"));
+    await flush();
+    assert.equal(h.replies[2]?.messageId, "om_2");
+    assert.equal(h.replies[2]?.outcome.lastText, "TTL 改好了");
+  });
+
+  it("notes such a turn only on an idle topic of the plugin's", async () => {
+    const h = makeHarness({ readTurn: async (turnId) => typedTurn(turnId, "第一轮答复") });
+    h.registry.enqueue("om_1", "oc_group", "om_1", "第一条", binding);
+    await flush();
+    const agent = h.currentAgent();
+    // The plugin's own turn beginning is not a foreign one, nor is an unknown agent's.
+    h.registry.handleTurnStarted(agent.id, "turn-1");
+    h.registry.handleTurnStarted("agent-unknown", "turn-x");
+    h.registry.handleTurnEnded(agent.id, completed("第一轮答复"));
+    await flush();
+    // A null id (older host) is nothing to go on either.
+    h.registry.handleTurnStarted(agent.id, null);
+    h.registry.handleTurnEnded(agent.id, woke("turn-1"));
+    await flush();
+    assert.equal(h.replies.length, 1);
   });
 });
 

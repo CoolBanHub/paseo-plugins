@@ -17,6 +17,7 @@ import {
 import { generateTopicTitle } from "./title.ts";
 import { ensureWorkspace, workspaceTitleFor } from "./workspace.ts";
 import { guestCollabPrompt, isGuestTopicKey } from "./collab.ts";
+import { isTypedTurn, lastAssistantText, type TimelineEntryLike } from "./timeline.ts";
 
 /** Expand a leading `~`; empty cwd still means the user's home directory. */
 export function resolveCwd(cwd: string): string {
@@ -393,8 +394,13 @@ export interface SessionTimelineEvent {
 
 /** Minimal timeline slice for fallback replies and live progress. */
 export interface SessionTimelineHandle {
-  refetch(options?: { limit?: number }): Promise<{
-    entries?: { item?: { type?: string; text?: string } }[];
+  refetch(options?: {
+    limit?: number;
+    direction?: "tail" | "before" | "after";
+    /** Ask the host for whole turns rather than a raw run of items. */
+    wholeTurns?: boolean;
+  }): Promise<{
+    entries?: { turnId?: string; item?: { type?: string; text?: string } }[];
   }>;
   /** Live timeline events; optional on older hosts. */
   subscribe?(handler: (event: unknown) => void): { unsubscribe?: () => void };
@@ -543,6 +549,12 @@ export interface TurnOutcome {
   presentedFiles?: string[];
   /** Agent that produced the turn; used for post-reply timeline lookups. */
   agentId?: string;
+  /**
+   * Paseo's id of the turn, when the host reports one. A turn that ended
+   * while the plugin owned none is looked up by it: a turn Paseo began on
+   * the agent's behalf is answered in the topic, one a person typed is not.
+   */
+  turnId?: string | null;
 }
 
 interface QueueItem {
@@ -607,6 +619,16 @@ interface TopicState {
   stuckChecking: boolean;
   lastActivityAt: number;
   lastSeenMessageId: string | null;
+  /** Trigger message the latest plugin turn replied under; a follow-up turn's reply goes there too. */
+  lastTurnTarget: string | null;
+  /**
+   * Paseo's id of a turn running on the topic's agent that the plugin did not
+   * start — a child agent's result delivered after the agent had ended its
+   * turn — noted when it began. Its end is recognized by it, so a turn of the
+   * plugin's that began meanwhile is not taken for done. Null when none was
+   * seen or the agent was replaced.
+   */
+  foreignTurnId: string | null;
   /** run()'s lastMessage for the most recent idle turn, a reply fallback. */
   lastRunText: string | null;
   /**
@@ -993,6 +1015,12 @@ export function createSessionRegistry(options: {
    * timeline and pull the latest reply from there.
    */
   fetchLastReply?: (agentId: string) => Promise<string | null>;
+  /**
+   * The entries of one finished turn, read by Paseo's turn id. Null when the
+   * host cannot say which turn an entry is from, or a newer turn has begun
+   * since. A turn that ended while the plugin owned none is judged by it.
+   */
+  readTurn?: (agentId: string, turnId: string) => Promise<TimelineEntryLike[] | null>;
   now?: () => number;
   /** Grace period for a missing turn_ended after run() resolves idle. */
   turnFallbackMs?: number;
@@ -1172,6 +1200,8 @@ export function createSessionRegistry(options: {
       stuckChecking: false,
       lastActivityAt: 0,
       lastSeenMessageId: null,
+      lastTurnTarget: null,
+      foreignTurnId: null,
       lastRunText: null,
       streamedReply: null,
       streamedEnd: null,
@@ -1684,6 +1714,8 @@ export function createSessionRegistry(options: {
     state.cwd = null;
     state.title = null;
     state.archivedAt = null;
+    // Whatever turn was running belonged to the agent being dropped.
+    state.foreignTurnId = null;
   }
 
   /**
@@ -2269,6 +2301,7 @@ export function createSessionRegistry(options: {
     if (state.agentId) {
       detachTimeline(state);
       agentToTopic.delete(state.agentId);
+      state.foreignTurnId = null;
     }
     const provider = await resolveProvider(effective.provider, effective.model);
     // Topic agents share one "飞书任务" workspace when the daemon supports
@@ -2357,6 +2390,63 @@ export function createSessionRegistry(options: {
   }
 
   /**
+   * agent.turn.before on a topic's agent while the topic is idle: a turn the
+   * plugin did not start, which Paseo began on the agent's behalf — the
+   * result of a child agent it is subscribed to, a peer's message. Noted by
+   * id so its end is known to be that turn's, even when a new message from
+   * the chat has started a turn of the plugin's by then.
+   */
+  function handleTurnStarted(agentId: string, turnId: string | null): void {
+    if (disposed || !turnId) return;
+    const topicKey = agentToTopic.get(agentId);
+    if (!topicKey) return;
+    const state = topics.get(topicKey);
+    if (!state || state.busy || state.agentId !== agentId) return;
+    state.foreignTurnId = turnId;
+  }
+
+  /**
+   * A turn the plugin did not start has ended on a topic's agent. When Paseo
+   * began it — an agent that ended its turn with "I'll report back" is woken
+   * by its child's result, and that answer is the one the chat is waiting for
+   * — the reply goes to the topic, under the message that asked. A turn a
+   * person typed in the Paseo client is theirs and is left alone; so is one
+   * the host cannot identify, and one stopped in Paseo on purpose.
+   */
+  async function followUpTurn(
+    topicKey: string,
+    state: TopicState,
+    agentId: string,
+    outcome: TurnOutcome,
+    turnId: string,
+  ): Promise<void> {
+    if (disposed || !options.readTurn) return;
+    const entries = await options.readTurn(agentId, turnId).catch(() => null);
+    // The read awaits: the topic may have moved to another agent meanwhile.
+    if (disposed || state.agentId !== agentId) return;
+    if (!entries || isTypedTurn(entries)) return;
+    if (outcome.outcome === "canceled") return;
+    const failed = outcome.outcome === "failed";
+    // Newer hosts blank the event's timeline; the turn's own page has the text.
+    const lastText = outcome.lastText || (failed ? null : lastAssistantText(entries));
+    if (!failed && !lastText) return;
+    const target = state.lastTurnTarget ?? state.lastSeenMessageId;
+    if (!target) return;
+    const usage = state.turnUsage ?? state.handle?.lastUsage ?? null;
+    options.callbacks.log?.(
+      `topic ${topicKey} Paseo 自己发起的轮次结束（${outcome.outcome ?? "ended"}），回复到话题`,
+    );
+    state.lastActivityAt = now();
+    scheduleTopicStoreSave();
+    options.callbacks.onReply(
+      state.chatId,
+      target,
+      { ...outcome, lastText, agentId, ...(usage ? { usage } : {}) },
+      topicKey,
+    );
+  }
+
+  /**
    * turn_ended is the authoritative reply signal: it also covers turns that
    * finished after a permission was resolved or after run() timed out.
    */
@@ -2381,9 +2471,23 @@ export function createSessionRegistry(options: {
       return;
     }
     const state = topics.get(topicKey);
+    // The end of a turn Paseo began on this agent is known by its id: it must
+    // not be taken for the end of a turn of the plugin's that began meanwhile.
+    if (state && outcome.turnId && state.foreignTurnId === outcome.turnId) {
+      state.foreignTurnId = null;
+      await followUpTurn(topicKey, state, agentId, outcome, outcome.turnId);
+      return;
+    }
     // Ignore manual Paseo turns and duplicate/late completions. Only a turn
     // currently owned by this plugin may release the queue.
-    if (!state || !state.busy || state.activeTurn === null) return;
+    if (!state || !state.busy || state.activeTurn === null) {
+      // Idle, yet the agent finished a turn. When Paseo began it — its start
+      // went unseen, say across a reload — the topic still gets the answer.
+      if (state && outcome.turnId && state.agentId === agentId) {
+        await followUpTurn(topicKey, state, agentId, outcome, outcome.turnId);
+      }
+      return;
+    }
     // The turn a recalled message started ends here without a reply.
     if (state.withdrawnTurn !== null && state.withdrawnTurn === state.activeTurn) {
       releaseWithdrawnTurn(topicKey, state);
@@ -2437,6 +2541,10 @@ export function createSessionRegistry(options: {
     }
 
     const target = state.pendingTargets.shift() ?? state.lastSeenMessageId;
+    // Set here, at the turn's end, not when it began: a turn Paseo starts on
+    // the agent's own account afterwards answers under the message that asked
+    // for this work, even if a newer message has begun its own turn meanwhile.
+    if (target) state.lastTurnTarget = target;
 
     // turn_ended timelines occasionally miss the final assistant text
     // (provider-specific projections, permission-continued turns). Try the
@@ -3055,6 +3163,7 @@ export function createSessionRegistry(options: {
   return {
     noteMessage,
     enqueue,
+    handleTurnStarted,
     handleTurnEnded,
     recoverPendingTurns,
     backfillSessions,

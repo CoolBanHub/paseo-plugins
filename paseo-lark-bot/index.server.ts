@@ -43,7 +43,7 @@ import {
   type IssueTracker,
 } from "./server/issues.ts";
 import { resolveCwd, type SessionPaseoApi } from "./server/sessions.ts";
-import { lastAssistantText } from "./server/timeline.ts";
+import { lastAssistantText, turnEntries } from "./server/timeline.ts";
 import { resolveFfmpeg } from "./server/media.ts";
 import { installMembersHelper, installOutboxHelper, presentedFilesFromTimeline } from "./server/attachments.ts";
 import { renderDoctorReport, runDoctorChecks, type DoctorCheck } from "./server/doctor.ts";
@@ -264,6 +264,19 @@ function ensureDispatcher(
           if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 300));
         }
         return null;
+      },
+      readTurn: async (agentId, turnId) => {
+        // The last whole turn, then only the entries the event's turnId names;
+        // a newer turn having begun leaves nothing to judge, and nothing is sent.
+        try {
+          const payload = await api.agents
+            .ref(agentId)
+            .timeline?.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+          return turnEntries(payload?.entries, turnId);
+        } catch {
+          // Older hosts page by item or reject the options: the turn stays unidentified.
+          return null;
+        }
       },
       fetchPresentedFiles: async (agentId: string) => {
         // turn_ended.timeline is intentionally blank on 0.16+; refetch the
@@ -889,9 +902,11 @@ export default function contribute(server: PluginServerContext) {
     void dispatcher?.handleAgentArchived(event.agent.id).catch(() => undefined);
   });
   // agent.turn.before fires for every provider's turns; it is the earliest
-  // reliable hook to capture the PaseoApi after a daemon restart.
-  const offTurnStarted = server.addHook("agent.turn.before", async (_event, context) => {
+  // reliable hook to capture the PaseoApi after a daemon restart, and it is
+  // how the dispatcher learns of a turn Paseo began on a topic's agent.
+  const offTurnStarted = server.addHook("agent.turn.before", async (event, context) => {
     capture(context.paseo);
+    dispatcher?.handleTurnStarted(event);
   });
 
   return async () => {

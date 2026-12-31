@@ -6496,3 +6496,70 @@ describe("idle archive sweep", () => {
     }
   });
 });
+
+describe("a turn Paseo began on a topic's agent", () => {
+  const hookAgent = (agentId: string) => ({
+    id: agentId,
+    workspaceId: null,
+    parentAgentId: null,
+    provider: "claude",
+    cwd: "/tmp",
+    title: null,
+    background: false,
+    metadata: {},
+  });
+
+  it("sends the answer a child agent's result woke as a reply in the topic", async () => {
+    const reads: string[] = [];
+    const h = makeHarness(baseValues(), {
+      readTurn: async (agentId, turnId) => {
+        reads.push(`${agentId}:${turnId}`);
+        return [
+          { turnId, item: { type: "tool_call" } },
+          { turnId, item: { type: "assistant_message", text: "已经添加 score.xzhishu.com 并验证。" } },
+        ];
+      },
+    });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "已启动，完成后我马上汇报结果。"));
+    await flush();
+
+    // The child finishes: Paseo wakes the agent, and the event comes without a timeline.
+    h.dispatch.handleTurnStarted({ agent: hookAgent(h.agentId), turnId: "t2" });
+    h.dispatch.handleTurnEnded({
+      agent: hookAgent(h.agentId),
+      turnId: "t2",
+      outcome: { kind: "completed" },
+      timeline: [],
+    });
+    await flush();
+    assert.deepEqual(sentReplies(h), [
+      ["om_1", "已启动，完成后我马上汇报结果。", "markdown"],
+      ["om_1", "已经添加 score.xzhishu.com 并验证。", "markdown"],
+    ]);
+    assert.deepEqual(reads, [`${h.agentId}:t2`]);
+  });
+
+  it("keeps a turn someone typed in the Paseo client out of the chat", async () => {
+    const h = makeHarness(baseValues(), {
+      readTurn: async (turnId) => [
+        { turnId, item: { type: "user_message", text: "顺便看看这个" } },
+        { turnId, item: { type: "assistant_message", text: "好的" } },
+      ],
+    });
+    await h.dispatch.handleMessageEvent(groupEvent());
+    await flush();
+    h.dispatch.handleTurnEnded(turnEnded(h.agentId, "第一轮答复"));
+    await flush();
+    h.dispatch.handleTurnStarted({ agent: hookAgent(h.agentId), turnId: "t2" });
+    h.dispatch.handleTurnEnded({
+      agent: hookAgent(h.agentId),
+      turnId: "t2",
+      outcome: { kind: "completed" },
+      timeline: [],
+    });
+    await flush();
+    assert.deepEqual(sentReplies(h), [["om_1", "第一轮答复", "markdown"]]);
+  });
+});

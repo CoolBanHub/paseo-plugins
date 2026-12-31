@@ -129,6 +129,7 @@ import {
   splitPresentedFiles,
   type OutboxRequest,
 } from "./attachments.ts";
+import type { TimelineEntryLike } from "./timeline.ts";
 import {
   buildIssueActionCard,
   buildIssueCard,
@@ -200,6 +201,11 @@ export interface DispatcherOptions {
    * the dispatcher refetches after the reply to find `present` calls.
    */
   fetchPresentedFiles?: (agentId: string) => Promise<string[]>;
+  /**
+   * Entries of one finished turn by Paseo's turn id; a turn that ended while
+   * the plugin owned none is judged by them (see createSessionRegistry).
+   */
+  readTurn?: (agentId: string, turnId: string) => Promise<TimelineEntryLike[] | null>;
   /**
    * Backoff after each failed reply send. The number of entries also sets the
    * retry budget: one initial attempt plus one per delay. Tests shrink this so
@@ -811,6 +817,7 @@ export function createDispatcher(options: DispatcherOptions) {
     getAiTitle: () => valuesCache.aiTitle,
     resolveProvider: options.resolveProvider,
     fetchLastReply: options.fetchLastReply,
+    readTurn: options.readTurn,
     topicStorePath: options.topicStorePath,
     ...(options.turnFallbackMs !== undefined ? { turnFallbackMs: options.turnFallbackMs } : {}),
     getStuckBusyMs: () => valuesCache.stuckTurnMinutes * 60_000,
@@ -2748,6 +2755,11 @@ export function createDispatcher(options: DispatcherOptions) {
     }
   }
 
+  /** agent.turn.before: lets the registry note a turn Paseo began on a topic's agent. */
+  function handleTurnStarted(event: PluginHookEvents["agent.turn.before"]): void {
+    sessions.handleTurnStarted(event.agent.id, event.turnId);
+  }
+
   function handleTurnEnded(event: TurnEndedEvent): void {
     // Do not drop unknown ids here: a fast create() can emit turn_ended before
     // the registry maps the handle, and the registry has to see the event to
@@ -2768,6 +2780,7 @@ export function createDispatcher(options: DispatcherOptions) {
       lastText,
       lastError: event.outcome.kind === "failed" ? event.outcome.error.message : null,
       agentId: event.agent.id,
+      turnId: event.turnId ?? null,
       ...(presentedFiles.length > 0 ? { presentedFiles } : {}),
     });
   }
@@ -4651,6 +4664,7 @@ export function createDispatcher(options: DispatcherOptions) {
     handleMessageEvent,
     handleRecalled,
     handleAgentArchived,
+    handleTurnStarted,
     handleTurnEnded,
     handlePermission,
     handlePermissionResolved,
