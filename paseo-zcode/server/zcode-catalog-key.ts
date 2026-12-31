@@ -14,10 +14,19 @@ import { join } from "node:path";
  * updates — exactly the bug this replaces.
  *
  * The plugin server runs as an esbuild CommonJS bundle inside eval(), where
- * import.meta and __dirname do not exist, so the source root is resolved
- * from the daemon's config instead: ZCODE_PLUGIN_ROOT, then
- * plugins.zcode.path in PASEO_HOME/config.json. Missing inputs degrade to
- * hashing only the marker and CLI identity, never to a constant key.
+ * import.meta and __dirname do not exist, and the daemon hands a plugin
+ * neither its directory nor an environment variable for it. What it does
+ * record, for every way of installing a plugin, is its directory in
+ * config.json: a local folder as it is, and for a Git, npm or registry
+ * installation the copy the daemon keeps under its home. So the source root
+ * is resolved from there, on every call: ZCODE_PLUGIN_ROOT, then
+ * plugins.zcode.path in PASEO_HOME/config.json. A `paseo plugin update`
+ * starts the new version before it rewrites that path and deletes the
+ * previous installation once done, so a root read at startup can be the old
+ * one, gone by the next call: nothing read here is kept. Missing inputs
+ * degrade to hashing only the marker and CLI identity, never to a constant
+ * key, and nothing here rejects: Paseo asks for the key to find out whether
+ * the catalog changed, and a key that fails to compute is no answer.
  */
 export function zcodeCatalogCacheKey(
   options: { cliPath?: string; pluginRoot?: string } = {},
@@ -44,10 +53,7 @@ export function zcodeCatalogCacheKey(
     const sources = [
       join(pluginRoot, "package.json"),
       join(pluginRoot, "index.server.ts"),
-      ...readdirSync(serverDir)
-        .filter((file) => file.endsWith(".ts"))
-        .sort()
-        .map((file) => join(serverDir, file)),
+      ...tsFilesIn(serverDir),
     ];
     for (const path of sources) {
       hash.update(path);
@@ -63,9 +69,9 @@ export function zcodeCatalogCacheKey(
 }
 
 /**
- * Locate this plugin's source directory from the daemon's config.json (the
- * source of truth for directory plugins; the bundled runtime exposes no
- * module path). Resolution order: ZCODE_PLUGIN_ROOT, then plugins.zcode.path.
+ * Locate this plugin's source directory from the daemon's config.json, which
+ * names it for every way of installing a plugin (the bundled runtime exposes
+ * no module path). Resolution order: ZCODE_PLUGIN_ROOT, then plugins.zcode.path.
  */
 export function resolvePluginSourceRoot(
   pluginId = "zcode",
@@ -90,5 +96,17 @@ function isReadableDir(path: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** The server modules of an installation, or none once it is gone: an update deletes the previous one under a running plugin. */
+function tsFilesIn(serverDir: string): string[] {
+  try {
+    return readdirSync(serverDir)
+      .filter((file) => file.endsWith(".ts"))
+      .sort()
+      .map((file) => join(serverDir, file));
+  } catch {
+    return [];
   }
 }

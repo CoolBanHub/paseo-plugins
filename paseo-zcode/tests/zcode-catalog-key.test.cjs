@@ -72,3 +72,46 @@ test("source root resolves from the daemon config and env override", async (t) =
     "missing config degrades to no source root",
   );
 });
+
+// `paseo plugin update` starts the new version of a plugin and rewrites the
+// path in config.json only once it is up, then deletes the previous
+// installation. A root read at startup can be the old one; these pin that
+// the next read sees the new one, and that a vanished one is no error.
+
+test("the root is read afresh on every call, so the installation an update names is the one hashed next", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-home-test-"));
+  const previous = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-prev-test-"));
+  const current = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-curr-test-"));
+  t.after(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(previous, { recursive: true, force: true });
+    fs.rmSync(current, { recursive: true, force: true });
+    delete process.env.ZCODE_PLUGIN_ROOT;
+  });
+  makePluginTree(previous);
+  makePluginTree(current);
+  const config = path.join(home, "config.json");
+  fs.writeFileSync(config, JSON.stringify({ plugins: { zcode: { path: previous } } }));
+  assert.equal(resolvePluginSourceRoot("zcode", home), previous);
+
+  fs.writeFileSync(config, JSON.stringify({ plugins: { zcode: { path: current } } }));
+  assert.equal(resolvePluginSourceRoot("zcode", home), current, "no root from an earlier call is kept");
+
+  fs.rmSync(current, { recursive: true, force: true });
+  assert.equal(resolvePluginSourceRoot("zcode", home), undefined, "a deleted installation degrades to no source root");
+});
+
+test("a key is still an answer when the installation is deleted while it is hashed", async (t) => {
+  const pluginRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-gone-test-"));
+  t.after(() => fs.rmSync(pluginRoot, { recursive: true, force: true }));
+  makePluginTree(pluginRoot);
+  const whole = await zcodeCatalogCacheKey({ pluginRoot });
+
+  fs.rmSync(path.join(pluginRoot, "server"), { recursive: true, force: true });
+  const withoutServer = await zcodeCatalogCacheKey({ pluginRoot });
+  assert.match(withoutServer, /^[0-9a-f]{64}$/, "half an installation still hashes what is left");
+  assert.notEqual(withoutServer, whole, "and what changed is still seen");
+
+  fs.rmSync(pluginRoot, { recursive: true, force: true });
+  assert.match(await zcodeCatalogCacheKey({ pluginRoot }), /^[0-9a-f]{64}$/, "a deleted installation still gives a key");
+});
