@@ -14,6 +14,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 | [`paseo-token-usage/`](paseo-token-usage/) | `token-usage` | 给 Paseo 内置的 Claude Code 和 Codex 会话加上「Token 用量」时间线行，和 ZCode、dsh 会话里的那一行一样：每次模型请求记一行输入、缓存读写、输出和生成速度。在 Paseo 和 provider 的命令之间挂一个透明的计数进程读出来，两个 provider 各有开关 | macOS / Linux；Claude、Codex provider 可用；按本地目录添加 |
 | [`paseo-agent-badges/`](paseo-agent-badges/) | `agent-badges` | 在侧边栏每个工作区标题下方那行按状态显示这个工作区里 agent 的数量：运行中、待查看、待处理、出错各一个徽章。「待查看」数的是跑完了一个回合、还没人点进去看的会话（宿主自己的未读标记，看过就消失）。一个工作区有多个 agent 时，工作区自己的状态只跟着根 agent 走，有一个在跑就显示「进行中」，看不出其他的早跑完了；有了徽章一眼能看出几个在跑、几个在等你看。只读 Paseo 应用已有的 agent 状态，不发请求、没有服务端逻辑；不到两个 agent 的工作区不显示 | — |
 | [`paseo-agent-identity/`](paseo-agent-identity/) | `agent-identity` | 给每个 agent 加一个 Paseo 原生工具 `agent_whoami`（agent 看到的是 `mcp__paseo__agent_whoami`），返回调用者自己的 Paseo 身份：agentId、workspaceId、parentAgentId、provider、cwd、title。Paseo 不给 agent 注入 `PASEO_AGENT_ID`，ZCode 的会话协议又没有按会话传 env 的入口，agent 以前只能按标题在列表里猜自己是谁；这个工具经 Paseo 按 agent 下发的 MCP server 进入会话，ZCode、dsh 等 provider 通用。只注册一个 `agent.open.before` 钩子，没有界面 | — |
+| [`paseo-remote-browser/`](paseo-remote-browser/) | `remote-browser` | 在 Paseo 工作区面板里观看并操作运行守护进程这台电脑上的真实 Chrome / Ego：多标签、地址栏、鼠标键盘、中文输入、弹窗、上传下载；可直接接入这台电脑已登录的 Chrome，或使用保留登录、无需确认的 AI 专用 Chrome 配置；同时给交互式会话注入 `remote_browser` 工具，让 AI 打开页面、读 DOM、点击填表、截图并分析控制台与网络 | Node >= 24.0.0、Google Chrome（接入已运行 Chrome 需 144+）、Ego Lite（可选） |
 
 每个插件目录内都有各自的 `OVERVIEW.md`，详细说明架构、能力边界、环境要求与已知限制。
 
@@ -30,6 +31,7 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 | [paseo-dsh/](paseo-dsh/) | `dsh` | dsh (DeepSeek) | `>=0.18.2` | `0.18.2` | `>=22.15.0` |
 | [paseo-git/](paseo-git/) | `git-manager` | Git 管理 | `>=0.18.2` | `0.18.2` | — |
 | [paseo-lark-bot/](paseo-lark-bot/) | `lark-bot` | 飞书机器人 | `>=0.18.2` | `0.18.2` | — |
+| [paseo-remote-browser/](paseo-remote-browser/) | `remote-browser` | 远程浏览器 | `>=0.18.2` | `0.18.2` | `>=24.0.0` |
 | [paseo-token-usage/](paseo-token-usage/) | `token-usage` | Claude / Codex Token 用量 | `>=0.18.2` | `0.18.2` | — |
 | [paseo-zcode/](paseo-zcode/) | `zcode` | ZCode（GLM） | `>=0.18.2` | `0.18.2` | — |
 <!-- plugin-requirements:end -->
@@ -38,11 +40,11 @@ Paseo 插件集合：把本地编码智能体注册为 [Paseo](https://github.co
 
 ## 安装
 
-前提：守护进程开了插件（Paseo 设置 > Plugins > Enable plugins；插件是不受沙箱限制的受信代码），守护进程和 App 都满足上表的 Paseo 要求。插件 ID 分别为 `dsh`、`git-manager`、`zcode`、`lark-bot`、`claude-models`、`token-usage`、`agent-badges`、`agent-identity`。
+前提：守护进程开了插件（Paseo 设置 > Plugins > Enable plugins；插件是不受沙箱限制的受信代码），守护进程和 App 都满足上表的 Paseo 要求。插件 ID 分别为 `dsh`、`git-manager`、`zcode`、`lark-bot`、`claude-models`、`token-usage`、`agent-badges`、`agent-identity`、`remote-browser`。
 
 ### 从 GitHub 安装
 
-每个插件是本仓库的一个子目录，用 `git:<owner>/<repo>:<目录>` 安装，插件 ID 取自目录里的 `paseo-plugin.json`。除 `dsh` 外插件只依赖 Paseo 宿主提供的库，守护进程不需要 npm；`dsh` 自带第三方依赖（`@agentclientprotocol/sdk`、`yaml`），清单里声明了 `build`，安装和更新时守护进程会跑 `npm ci --omit=dev --ignore-scripts`，PATH 上要有 npm：
+每个插件是本仓库的一个子目录，用 `git:<owner>/<repo>:<目录>` 安装，插件 ID 取自目录里的 `paseo-plugin.json`。除 `dsh`、`remote-browser` 外插件只依赖 Paseo 宿主提供的库，守护进程不需要 npm；`dsh` 自带第三方依赖（`@agentclientprotocol/sdk`、`yaml`），`remote-browser` 自带 `chrome-devtools-mcp` 运行时依赖，两者清单里声明了 `build`，安装和更新时守护进程会跑 `npm ci --omit=dev --ignore-scripts`，PATH 上要有 npm：
 
 ```bash
 paseo plugin install git:CoolBanHub/paseo-plugins:paseo-dsh              # dsh
@@ -53,6 +55,7 @@ paseo plugin install git:CoolBanHub/paseo-plugins:paseo-claude-models    # claud
 paseo plugin install git:CoolBanHub/paseo-plugins:paseo-token-usage      # token-usage
 paseo plugin install git:CoolBanHub/paseo-plugins:paseo-agent-badges      # agent-badges
 paseo plugin install git:CoolBanHub/paseo-plugins:paseo-agent-identity    # agent-identity
+paseo plugin install git:CoolBanHub/paseo-plugins:paseo-remote-browser    # remote-browser
 paseo plugin ls    # 每个都应是 running
 ```
 
@@ -73,7 +76,7 @@ paseo plugin update --all                  # 全部
 paseo plugin update git-manager --ref v1   # 改跟别的分支 / tag / commit
 ```
 
-更新会自动重启插件，不用 reload；`zcode` 重启会断开进行中的 ZCode 会话，挑空闲时更新。Paseo 把托管安装的目录记在 `config.json` 的 `plugins.<id>.path` 里，更新时先启动新版本、再改这个路径、最后删旧目录——需要读自己目录的插件（`token-usage`、`zcode`、`dsh`）都按这个时序处理了，更新后不用手动 reload。
+更新会自动重启插件，不用 reload；`zcode` 重启会断开进行中的 ZCode 会话，挑空闲时更新。Paseo 把托管安装的目录记在 `config.json` 的 `plugins.<id>.path` 里，更新时先启动新版本、再改这个路径、最后删旧目录——需要读自己目录的插件（`token-usage`、`zcode`、`dsh`、`remote-browser`）都按这个时序处理了，更新后不用手动 reload。
 
 ### 按本地目录安装
 
@@ -93,7 +96,7 @@ paseo plugin install /绝对路径/paseo-plugins/paseo-git
 每个插件是独立的 npm 包，在各自目录内安装依赖并开发：
 
 ```bash
-cd paseo-dsh   # 或 paseo-git / paseo-zcode / paseo-lark-bot / paseo-claude-models / paseo-token-usage / paseo-agent-badges / paseo-agent-identity
+cd paseo-dsh   # 或 paseo-git / paseo-zcode / paseo-lark-bot / paseo-claude-models / paseo-token-usage / paseo-agent-badges / paseo-agent-identity / paseo-remote-browser
 npm install
 npm test          # 回归测试（git 插件使用临时目录内的真实 git 仓库作为 fixture）
 npm run typecheck # TypeScript 检查
@@ -130,6 +133,7 @@ git config core.hooksPath .githooks
 - `token-usage`：reload 只重启插件进程，不断 Claude / Codex 会话；开着的会话从 reload 后的下一回合起继续记 Token 用量；
 - `agent-badges`：reload 只重启插件进程，不影响任何会话；
 - `agent-identity`：reload 只重启插件进程；它带 `agent.open.before` 钩子，Paseo 会让每个打开的 agent 在各自的下一回合前重新打开一次，进行中的回合不会被打断；
+- `remote-browser`：reload 会结束远程浏览器 helper 子进程并释放当前租约；接入的 Chrome 及其标签页继续保留，helper 启动的 AI 专用 / 演示浏览器会关闭；每个交互式会话在下一回合前重新注入 `remote_browser` 工具；
 - `zcode`：reload 会断开所有进行中的 ZCode 会话，建议使用 `npm run reload:check` 检查存活智能体、`npm run reload` 安全重载（有智能体运行时、或找不到任何 ZCode 智能体无法确认状态时都会拒绝重载，后者需手动确认后直接 reload）。
 
 文档、测试或开发脚本的改动不需要 reload。
@@ -145,6 +149,7 @@ paseo-plugins/
 ├── paseo-token-usage/  # Claude / Codex 会话的 Token 用量行（token-usage）
 ├── paseo-agent-badges/  # 侧边栏工作区行上的 Agent 状态徽章（agent-badges）
 ├── paseo-agent-identity/  # agent 自报 Paseo 身份的 agent_whoami 工具（agent-identity）
+├── paseo-remote-browser/  # 真实 Chrome 远程浏览器面板与 AI 工具（remote-browser）
 ├── paseo-zcode/  # ZCode (GLM) provider 插件
 └── ui-kit/       # 各插件共用的界面规范与组件（拷贝进各插件的 client/kit/）
 ```
