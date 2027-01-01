@@ -1,0 +1,8 @@
+{
+  "id": "remote-browser",
+  "name": "远程浏览器",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  },
+  "build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]]
+}

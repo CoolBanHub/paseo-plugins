@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Remote Browser · 远程浏览器</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101920;color:#deebf3;font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+button,input,textarea{font:inherit}button{cursor:pointer;border:1px solid #354b59;border-radius:7px;background:#213644;color:#d8e9f3;padding:8px 11px}button:hover{background:#2c4a5b}button:disabled{opacity:.35;cursor:default}button.primary{background:#237d68;border-color:#319b83}
+header{height:62px;padding:0 22px;display:flex;align-items:center;justify-content:space-between;background:#192630;border-bottom:1px solid #293e4d}.brand{font-size:16px;font-weight:750}.sub{font-size:11px;color:#8fa8b9;margin-top:4px}.status{font-size:12px;display:flex;align-items:center;gap:8px}.dot{width:7px;height:7px;border-radius:50%;background:#e7b96b}.dot.live{background:#59d6a9;box-shadow:0 0 10px #59d6a933}
+.tabbar{display:flex;align-items:center;padding:8px 18px 0;gap:6px;background:#14232d;border-bottom:1px solid #304451;min-height:43px}#tabs{display:flex;gap:5px;flex:1;overflow-x:auto;scrollbar-width:thin}.tab{display:flex;min-width:130px;max-width:235px;background:#1b2c38;border:1px solid #304551;border-bottom:0;border-radius:8px 8px 0 0;align-items:center}.tab.active{background:#294253;border-color:#4a687a}.tab button{border:0;background:transparent;border-radius:0;padding:9px 10px}.tab .select{flex:1;min-width:0;text-align:left;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:11px}.tab .close{padding:9px 10px;color:#90a9b9}.add{padding:5px 11px;font-size:18px;align-self:start}
+.toolbar{display:flex;align-items:center;padding:10px 20px;gap:7px;border-bottom:1px solid #293e4d;background:#172731}.nav{padding:7px 10px;font-size:15px}.address{flex:1;min-width:150px;background:#0e1b25;border:1px solid #3b5363;border-radius:8px;color:#d8e6ef;padding:10px 12px;outline:none}.address:focus{border-color:#54bd9c}.toolbar .small{font-size:11px;padding:9px}
+.workspace{display:grid;grid-template-columns:minmax(0,1fr) 245px;gap:18px;padding:18px 22px 12px;align-items:start}.browser{width:min(100%,calc((100vh - 345px)*var(--ratio,1.5)));justify-self:center;border:1px solid #3d5362;border-radius:11px;overflow:hidden;box-shadow:0 14px 55px #0004;background:#152630}.caption{display:flex;justify-content:space-between;gap:10px;padding:8px 12px;font-size:10px;color:#9db6c8;background:#223947}.caption span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.surface{position:relative;line-height:0;background:#eff4f7;min-height:180px}#screen{display:block;width:100%;height:auto;outline:none;user-select:none;min-height:180px}#screen:not([src]){visibility:hidden}#overlay{position:absolute;inset:0;background:#142733e8;display:flex;align-items:center;justify-content:center;line-height:1.8;text-align:center;padding:28px;color:#b7d4e6;pointer-events:none}
+aside{max-height:calc(100vh - 215px);overflow:auto;scrollbar-width:thin;color:#a4bdcc;font-size:11px;line-height:1.8}.box{border:1px solid #304754;border-radius:10px;padding:14px;background:#172732;margin-bottom:12px}.box h2{color:#deedf6;font-size:12px;margin:0 0 10px}.label{font-size:9px;color:#7196a8;letter-spacing:1.5px;margin-bottom:6px}.box b{color:#d4e7f2}.box .row{display:flex;gap:7px;flex-wrap:wrap;margin-top:9px}.box button{font-size:10px;flex:1}#activity{margin-top:8px;color:#78d8b4}.history{font-size:10px;color:#7697aa;margin-top:8px;line-height:1.7}.history div{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#message{color:#e9c58d;min-height:20px;font-size:11px;line-height:1.5;margin-bottom:12px}.entry{width:100%;background:#0d1c27;border:1px solid #354c5c;color:#dfedf6;border-radius:7px;padding:9px;outline:none}.help{color:#7495a8;font-size:10px;margin-top:8px}.download{display:flex;justify-content:space-between;gap:5px;margin-top:6px;align-items:center}.download span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.download button{flex:0 0 auto;white-space:nowrap;min-width:72px}
+.footer{padding:0 22px 12px;color:#6f91a4;font-size:10px}#keyboard{position:fixed;left:-9999px;width:1px;height:1px;opacity:0}
+dialog{max-width:650px;width:calc(100% - 40px);max-height:80vh;background:#1b303d;color:#e0edf5;border:1px solid #4a6a7e;border-radius:13px;padding:23px;box-shadow:0 25px 100px #0009}dialog::backdrop{background:#07121bbd}dialog h2{font-size:16px;margin-top:0}dialog p{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7}dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.65 ui-monospace,monospace;max-height:50vh;overflow:auto;color:#b3d1e4}.dialogbuttons{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}.dialogbuttons button{min-width:80px}
+@media(max-width:850px){.workspace{grid-template-columns:1fr}.browser{width:100%}aside{max-height:none;display:grid;grid-template-columns:1fr 1fr;gap:10px}.toolbar{flex-wrap:wrap}.toolbar .address{order:1;flex-basis:100%}.sub{font-size:10px}.footer{line-height:1.7}}
+.connectbar{margin:14px 22px;padding:14px 16px;border:1px solid #365266;border-radius:10px;background:#172b37;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}.connectactions{display:flex;gap:7px}#setupGuide{flex-basis:100%;font-size:11px;line-height:1.8;color:#9eb8c9}#setupGuide summary{cursor:pointer}#setupGuide p{margin:5px 0}#setupGuide ol{margin:7px 0;padding-left:20px}</style></head><body>
+<header><div><div class="brand">◈ &nbsp;远程浏览器</div><div class="sub">__SOURCE_HOST__ · 真实远端 Chrome · 多标签与 AI 操作</div></div><div class="status"><span class="dot" id="dot"></span><span id="status">正在连接…</span></div></header>
+<section class="connectbar"><div><b id="connectionTitle">连接源电脑浏览器</b><div id="connectionMessage" class="help">接入已打开的 Chrome，可沿用源电脑上的网站登录状态。</div></div><div class="connectactions"><button id="attachChrome" class="primary">接入已登录 Chrome</button><button id="dedicatedChrome">打开 AI 专用浏览器</button><button id="demoChrome">打开独立演示</button><button id="disconnect" disabled>断开连接</button></div><details id="setupGuide"><summary>首次接入说明</summary><ol><li>在源电脑的 Chrome（144 或更新）中打开 <code>chrome://inspect/#remote-debugging</code>，开启远程调试。</li><li>点击“接入已登录 Chrome”，由源电脑主人在 Chrome 原生提示中选择允许；观看与 AI 工具可能分别提示。</li></ol><p>连接直接使用这个 Chrome，不复制登录资料。AI 专用浏览器是这台电脑上单独的一份 Chrome 配置，首次登录后会一直保留，AI 可以自行打开，不需要确认。独立演示每次使用新的空白配置。浏览器权限、证书与系统弹窗由源电脑主人处理。</p></details></section><div class="tabbar"><div id="tabs" role="tablist" aria-label="远端浏览器标签页"></div><button class="add" id="newTab" aria-label="新建远端标签页" title="新建远端标签页">＋</button></div>
+<div class="toolbar"><button class="nav" id="back" aria-label="后退">←</button><button class="nav" id="forward" aria-label="前进">→</button><button class="nav" id="reload" aria-label="刷新远端页面">↻</button>
+<input id="address" class="address" aria-label="远端网页地址" placeholder="输入网址，在源电脑打开" autocomplete="off" spellcheck="false"><button id="go" class="small">前往</button>
+<button id="pause" class="small">暂停画面</button><button id="reconnect" class="small">重新连接</button><button id="source" class="small">源窗口 ↗</button></div>
+<div class="workspace"><div class="browser" id="browser"><div class="caption"><span id="pageTitle">等待标签页</span><span>远端真实页面</span></div><div class="surface"><img id="screen" draggable="false" aria-label="远端浏览器实时画面" tabindex="0"><div id="overlay">正在等待第一帧…</div></div></div>
+<aside><div class="box"><div class="label">LIVE CONNECTION</div><h2>连接与画面</h2><div>标签页 <b id="tabCount">0</b> · 已显示 <b id="frames">0</b> 帧</div><div>接收 <b id="fps">—</b> · <b id="size">—</b></div><div class="help">点击、键盘、滚动、悬停和拖拽均在远端执行。</div></div>
+<div class="box"><div class="label">AI BROWSER</div><h2>AI 浏览器工具 · <span id="toolCount">0</span> 项</h2><div id="activity">工具正在就绪…</div><div class="row"><button id="snapshot">读取页面</button><button id="screenshot">截图</button></div><div class="row"><button id="lab">操作测试页</button><button id="aiPause">暂停 AI</button></div><div class="row"><button id="capabilities">查看完整能力</button></div><div id="history" class="history"></div></div>
+<div class="box"><h2>发送文字到当前焦点</h2><input id="sendText" class="entry" aria-label="要发送到远端的文字" placeholder="先点击远端输入框"><div class="row"><button id="send" class="primary">发送文字</button><button id="copy">复制选中</button></div><div class="help">也支持直接输入、中文输入法与粘贴。</div></div>
+<div class="box"><h2>文件传输</h2><div id="chooserHelp">先在远端网页点击上传控件。</div><div class="row"><button id="upload" disabled>选择本机文件</button></div><div id="downloads"></div><div class="help">网页下载完成后，可保存到你本机。</div></div><div id="message" role="status"></div></aside></div>
+<div class="footer">网页在源电脑运行。接入已有 Chrome 时沿用其登录状态；断开后浏览器继续保留。当前为独立项目。</div>
+<textarea id="keyboard" aria-label="远程键盘输入" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea><input id="localFiles" type="file" hidden multiple>
+<dialog id="remoteDialog"><h2>远端网页弹窗</h2><p id="dialogMessage"></p><input id="dialogText" class="entry" aria-label="远端弹窗输入"><div class="dialogbuttons"><button id="dismissDialog">取消</button><button id="acceptDialog" class="primary">确定</button></div></dialog>
+<dialog id="resultDialog"><h2 id="resultTitle">页面内容</h2><pre id="resultText"></pre><div class="dialogbuttons"><button id="closeResult">关闭</button></div></dialog>
+<script>
+const token='__TOKEN__',viewerId=crypto.randomUUID(),$=selector=>document.querySelector(selector);
+const screen=$('#screen'),keyboard=$('#keyboard'),overlay=$('#overlay'),headers={'Content-Type':'application/json','X-Browser-Session':token};
+const toolLabels={click_at:'坐标点击',scroll:'滚动页面',mouse_move:'移动鼠标',mouse_drag:'拖动画面',key_event:'按下或松开按键',select_option:'选择选项',page_fetch:'页面请求',download_list:'读取下载列表',download_file:'取回下载文件',performance_start_trace:'开始性能记录',performance_stop_trace:'结束性能记录',performance_analyze_insight:'分析性能记录',screencast_start:'开始录屏',screencast_stop:'结束录屏',take_heapsnapshot:'保存内存快照',set_logpoints:'设置日志断点',lighthouse_audit:'检查页面质量',get_console_message:'检查控制台消息',get_css_styles:'检查页面样式'};
+const toolLabel=item=>toolLabels[item.name]||item.label;
+let state={tabs:[],targetId:null,generation:0,toolCount:0,connectionId:null},connection,paused=false,lastFrame,shown=0,intervalFrames=0;
+let inputQueue,pointerDown=false,dialogTarget=null,lastClick={at:0,x:0,y:0,count:0};
+window.demoMetrics={shown:0,lastSequence:0,actions:0};
+function message(text){$('#message').textContent=text||''}
+function status(text,live=false){$('#status').textContent=text;$('#dot').classList.toggle('live',live)}
+function boundHeaders(id=state.connectionId){return {...headers,'X-Browser-Connection':id||''}}
+async function post(path,value,id=state.connectionId){const response=await fetch(path,{method:'POST',headers:boundHeaders(id),body:JSON.stringify(value)});const result=await response.json();if(!response.ok)throw new Error(result.error||'操作失败');return result}
+function action(value){
+  if(state.status!=='connected')return Promise.reject(new Error('请先完成浏览器连接与源端授权'));
+  if(paused)return Promise.reject(new Error('请先恢复画面'));
+  const connectionId=state.connectionId;
+  const bound={targetId:state.targetId,generation:state.generation,...value};
+  const send=async(payload,id)=>{const result=await post('/action',payload,id);window.demoMetrics.actions++;return result};
+  // Dialog answers must overtake an input waiting for alert()/prompt().
+  if(value.type==='dialog')return send(bound,connectionId);
+  inputQueue??=createActionQueue(send);
+  return inputQueue.enqueue(bound,connectionId);
+}
+function createActionQueue(send){
+  const pending=[];let timer,scheduledWait=0,inFlight=false;
+  const input=value=>['mouse','wheel','key','text'].includes(value.type);
+  const same=(a,b)=>a.connectionId===b.connectionId&&a.value.targetId===b.value.targetId&&a.value.generation===b.value.generation;
+  const schedule=()=>{
+    if(inFlight||!pending.length)return;
+    const first=pending[0],wait=pending.length===1&&first.value.type==='mouse'&&first.value.event==='mousePressed'?Math.max(0,80-(Date.now()-first.at)):12;
+    if(timer&&wait>=scheduledWait)return;
+    if(timer)clearTimeout(timer);scheduledWait=wait;
+    timer=setTimeout(()=>{timer=undefined;void flush()},wait);
+  };
+  async function flush(){
+    if(inFlight||!pending.length)return;
+    inFlight=true;const items=[pending.shift()];
+    if(input(items[0].value))while(items.length<32&&pending.length&&input(pending[0].value)&&same(items[0],pending[0]))items.push(pending.shift());
+    try{
+      const batch=input(items[0].value);
+      const result=await send(batch?{type:'batch',actions:items.map(item=>item.value)}:items[0].value,items[0].connectionId);
+      if(batch&&(!Array.isArray(result.results)||result.results.length!==items.length))throw new Error('浏览器操作结果无效，请重新连接');
+      items.forEach((item,index)=>{const reply=batch?result.results[index]:{ok:true,result};for(const waiter of item.waiters)reply.ok?waiter.resolve(reply.result):waiter.reject(new Error(reply.error||'操作失败'))});
+    }catch(error){for(const item of items)for(const waiter of item.waiters)waiter.reject(error)}
+    finally{inFlight=false;schedule()}
+  }
+  return{enqueue(value,connectionId){return new Promise((resolve,reject)=>{
+    const item={value,connectionId,at:Date.now(),waiters:[{resolve,reject}]},tail=pending.at(-1);
+    if(tail&&same(tail,item)&&value.type==='wheel'&&tail.value.type==='wheel'&&Math.hypot(value.x-tail.value.x,value.y-tail.value.y)<6){
+      tail.value={...value,deltaX:(tail.value.deltaX||0)+(value.deltaX||0),deltaY:(tail.value.deltaY||0)+(value.deltaY||0)};tail.waiters.push(...item.waiters);
+    }else if(tail&&same(tail,item)&&value.type==='mouse'&&value.event==='mouseMoved'&&!value.buttons&&tail.value.type==='mouse'&&tail.value.event==='mouseMoved'&&!tail.value.buttons){
+      tail.value=value;tail.waiters.push(...item.waiters);
+    }else pending.push(item);
+    schedule();
+  })}};
+}
+function act(value){return action(value).catch(error=>message(error.message))}
+function selection(value){
+  if(value.connectionId===state.connectionId&&value.targetId===state.targetId&&value.generation===state.generation)return;
+  state={...state,connectionId:value.connectionId,targetId:value.targetId,generation:value.generation};lastFrame=null;pointerDown=false;
+  screen.removeAttribute('src');overlay.style.display='flex';overlay.textContent='正在切换标签，等待新画面…';renderTabs();
+}
+function renderTabs(){
+  const container=$('#tabs');container.replaceChildren();
+  for(const tab of state.tabs){
+    const item=document.createElement('div');item.className='tab'+(tab.targetId===state.targetId?' active':'');
+    const select=document.createElement('button');select.className='select';select.role='tab';select.setAttribute('aria-selected',String(tab.targetId===state.targetId));select.textContent=(tab.unavailable?'暂不可读 · ':'')+(tab.title||'新标签页');select.disabled=tab.unavailable===true;select.title=tab.url;
+    select.onclick=()=>act({type:'select',targetId:tab.targetId});item.append(select);
+    const close=document.createElement('button');close.className='close';close.textContent='×';close.setAttribute('aria-label','关闭标签 '+(tab.title||'新标签页'));close.onclick=()=>act({type:'close',targetId:tab.targetId});item.append(close);container.append(item);
+  }
+  $('#tabCount').textContent=state.tabs.length;
+  const current=state.tabs.find(tab=>tab.targetId===state.targetId);
+  $('#pageTitle').textContent=current?.title||'等待标签页';
+  if(document.activeElement!==$('#address'))$('#address').value=current?.url||'';
+  $('#back').disabled=!current?.canBack;$('#forward').disabled=!current?.canForward;
+  $('#upload').disabled=!current?.fileChooser;$('#chooserHelp').textContent=current?.fileChooser?'远端网页正在选择文件，请从本机上传。':'先在远端网页选择上传文件。';
+  if(current?.dialog){
+    dialogTarget=current.targetId;$('#dialogMessage').textContent=current.dialog.message;
+    $('#dialogText').hidden=current.dialog.type!=='prompt';if(!$('#remoteDialog').open){$('#dialogText').value=current.dialog.defaultPrompt||'';$('#remoteDialog').showModal()}
+  }else if($('#remoteDialog').open)$('#remoteDialog').close();
+}
+function applyState(value){
+  selection(value);state={...state,...value};renderTabs();$('#toolCount').textContent=state.toolCount||0;
+  activity(value);downloads(value.downloads||[]);connectionState(value.connection);
+}
+function activity(value){
+  state={...state,...value};$('#aiPause').textContent=state.aiPaused?'恢复 AI':'暂停 AI';
+  $('#activity').textContent=state.aiPaused?(state.activeTool?'AI 已暂停新操作，当前操作结束后接管':'AI 已暂停，可手动接管'):state.activeTool?'AI 正在'+toolLabel(state.activeTool):state.toolCount?'AI 工具已就绪，画面自动跟随':'工具正在就绪…';
+  const container=$('#history');container.replaceChildren();
+  for(const item of (state.history||[]).slice(-4).reverse()){const row=document.createElement('div');row.textContent=(item.phase==='done'?'✓ ':item.phase==='failed'?'! ':'… ')+toolLabel(item);container.append(row)}
+}
+async function ack(frame){try{await post('/frame-ack',{viewerId,sequence:frame.sequence},frame.connectionId)}catch{}}
+async function display(frame){
+  if(paused||frame.connectionId!==state.connectionId||frame.targetId!==state.targetId||frame.generation!==state.generation||(lastFrame&&frame.sequence<=lastFrame.sequence)){void ack(frame);return}
+  const picture=new Image();picture.src='data:image/jpeg;base64,'+frame.data;
+  try{await picture.decode();
+    if(paused||frame.connectionId!==state.connectionId||frame.targetId!==state.targetId||frame.generation!==state.generation||(lastFrame&&frame.sequence<=lastFrame.sequence))return;
+    screen.src=picture.src;lastFrame=frame;shown++;intervalFrames++;
+    $('#browser').style.setProperty('--ratio',String(frame.width/frame.height));$('#frames').textContent=shown;$('#size').textContent=Math.round(frame.width)+' × '+Math.round(frame.height);
+    window.demoMetrics={...window.demoMetrics,shown,lastSequence:frame.sequence,targetId:frame.targetId,generation:frame.generation};
+    overlay.style.display='none';status(state.status==='connected'?'已连接 · 可观看和操作':'画面已连接 · 等待 AI 授权',state.status==='connected');
+  }catch{message('画面解码失败，正在等待新画面')}finally{void ack(frame)}
+}
+function connect(){
+  connection?.close();status('正在连接…');connection=new EventSource('/events?token='+token+'&viewer='+viewerId);
+  connection.addEventListener('state',event=>applyState(JSON.parse(event.data)));
+  connection.addEventListener('selection',event=>selection(JSON.parse(event.data)));
+  connection.addEventListener('tabs',event=>{const value=JSON.parse(event.data);selection(value);state={...state,...value};renderTabs()});
+  connection.addEventListener('frame',event=>void display(JSON.parse(event.data)));
+  connection.addEventListener('activity',event=>activity(JSON.parse(event.data)));
+  connection.addEventListener('downloads',event=>downloads(JSON.parse(event.data)));
+  connection.addEventListener('notice',event=>message(JSON.parse(event.data).text));
+  connection.addEventListener('status',event=>{const value=JSON.parse(event.data);if(value.status!=='connected'){lastFrame=null;status('源浏览器未连接');overlay.style.display='flex';overlay.textContent=value.error||'源浏览器连接已断开'}});
+  connection.onerror=()=>{if(!paused){lastFrame=null;status('连接中断 · 正在重连');overlay.style.display='flex';overlay.textContent='正在恢复连接…'}};
+}
+function connectionState(value){
+  if(!value)return;
+  const titles={idle:'连接源电脑浏览器',checking_browser:'正在检查 Chrome',awaiting_permission:'等待源电脑允许连接',preparing_pages:'正在读取原有标签',preparing_tools:'正在准备 AI 工具',opening_demo:'正在打开独立演示',opening_dedicated:'正在打开 AI 专用浏览器',connected:{existing:'已接入源电脑原有 Chrome',dedicated:'AI 专用浏览器已连接'}[value.mode]||'独立演示已连接',needs_setup:'请先在源电脑开启远程调试',failed:'连接未完成',disconnected:'连接已断开',disconnecting:'正在断开连接'};
+  $('#connectionTitle').textContent=titles[value.status]||'连接源电脑浏览器';$('#connectionMessage').textContent=value.message;
+  const busy=['checking_browser','awaiting_permission','preparing_pages','preparing_tools','opening_demo','opening_dedicated','disconnecting'].includes(value.status);
+  $('#attachChrome').disabled=busy||value.status==='connected';$('#demoChrome').disabled=$('#dedicatedChrome').disabled=busy||value.status==='connected';$('#disconnect').disabled=!value.id||value.status==='disconnecting';
+  if(value.status==='needs_setup')$('#setupGuide').open=true;
+  const ready=value.status==='connected';
+  for(const id of ['newTab','reload','go','address','source','lab','snapshot','screenshot','send','copy','aiPause','capabilities'])$('#'+id).disabled=!ready;
+  if(!ready){status(titles[value.status]||value.status);overlay.style.display='flex';overlay.textContent=value.message;lastFrame=null;screen.removeAttribute('src')}
+  else if(screen.src){status('已连接 · 可观看和操作',true);overlay.style.display='none'}
+}
+async function startBrowser(mode){
+  try{if(state.connectionId)await post('/disconnect',{});await post('/connect',{mode});message('')}catch(error){message(error.message)}
+}
+$('#attachChrome').onclick=()=>startBrowser('existing');$('#demoChrome').onclick=()=>startBrowser('demo');$('#dedicatedChrome').onclick=()=>startBrowser('dedicated');
+$('#disconnect').onclick=()=>post('/disconnect',{}).catch(error=>message(error.message));
+function coords(event){const box=screen.getBoundingClientRect();return{x:(event.clientX-box.left)/box.width*lastFrame.width,y:(event.clientY-box.top)/box.height*lastFrame.height}}
+screen.addEventListener('pointerdown',event=>{
+  if(!lastFrame||paused)return;event.preventDefault();screen.setPointerCapture(event.pointerId);pointerDown=true;
+  const point=coords(event),at=performance.now();lastClick={at,...point,count:at-lastClick.at<400&&Math.hypot(point.x-lastClick.x,point.y-lastClick.y)<6?Math.min(2,lastClick.count+1):1};
+  act({type:'mouse',event:'mousePressed',...point,buttons:event.buttons,button:event.button===2?'right':'left',clickCount:lastClick.count});
+});
+screen.addEventListener('pointerup',event=>{
+  if(!lastFrame||paused)return;event.preventDefault();pointerDown=false;
+  act({type:'mouse',event:'mouseReleased',...coords(event),buttons:0,button:event.button===2?'right':'left',clickCount:lastClick.count});keyboard.focus({preventScroll:true});
+});
+screen.addEventListener('pointermove',event=>{
+  if(!lastFrame||paused)return;
+  act({type:'mouse',event:'mouseMoved',...coords(event),buttons:event.buttons,button:pointerDown?'left':'none'});
+});
+screen.addEventListener('pointercancel',()=>{pointerDown=false});
+screen.addEventListener('contextmenu',event=>event.preventDefault());
+screen.addEventListener('wheel',event=>{if(!lastFrame||paused)return;event.preventDefault();act({type:'wheel',...coords(event),deltaX:event.deltaX,deltaY:event.deltaY})},{passive:false});
+keyboard.addEventListener('input',event=>{if(event.isComposing)return;const text=keyboard.value;keyboard.value='';if(text)act({type:'text',text})});
+keyboard.addEventListener('compositionend',()=>{const text=keyboard.value;keyboard.value='';if(text)act({type:'text',text})});
+const special=new Set(['Enter','Tab','Backspace','Delete','Escape','ArrowLeft','ArrowUp','ArrowRight','ArrowDown','Home','End','PageUp','PageDown']);
+for(const name of ['keydown','keyup'])keyboard.addEventListener(name,event=>{
+  if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='v')return;
+  if(special.has(event.key)||event.metaKey||event.ctrlKey||event.altKey){
+    event.preventDefault();act({type:'key',event:name==='keydown'?'keyDown':'keyUp',key:event.key,code:event.code,modifiers:(event.altKey?1:0)|(event.ctrlKey?2:0)|(event.metaKey?4:0)|(event.shiftKey?8:0)});
+  }
+});
+keyboard.addEventListener('paste',event=>{event.preventDefault();const text=event.clipboardData.getData('text/plain');if(text)act({type:'text',text})});
+$('#newTab').onclick=()=>act({type:'new',url:'about:blank'});
+$('#back').onclick=()=>act({type:'back'});$('#forward').onclick=()=>act({type:'forward'});$('#reload').onclick=()=>act({type:'reload'});
+$('#go').onclick=()=>act({type:'navigate',url:$('#address').value});$('#address').onkeydown=event=>{if(event.key==='Enter')$('#go').click()};
+$('#source').onclick=()=>act({type:'source'});$('#lab').onclick=()=>act({type:'new',url:location.origin+'/lab'});
+$('#pause').onclick=()=>{paused=!paused;$('#pause').textContent=paused?'恢复画面':'暂停画面';lastFrame=null;if(paused){connection.close();overlay.style.display='flex';overlay.textContent='画面已暂停 · 手动操作已停用';status('已暂停')}else connect()};
+$('#reconnect').onclick=()=>{paused=false;$('#pause').textContent='暂停画面';connect();act({type:'stream'})};
+$('#send').onclick=()=>{if($('#sendText').value)act({type:'text',text:$('#sendText').value})};
+$('#aiPause').onclick=()=>post('/control',{paused:!state.aiPaused}).then(result=>message(result.message)).catch(error=>message(error.message));
+$('#acceptDialog').onclick=()=>act({type:'dialog',targetId:dialogTarget,accept:true,text:$('#dialogText').value});
+$('#dismissDialog').onclick=()=>act({type:'dialog',targetId:dialogTarget,accept:false});
+$('#remoteDialog').addEventListener('cancel',event=>{event.preventDefault();$('#dismissDialog').click()});
+function result(title,text){$('#resultTitle').textContent=title;$('#resultText').textContent=text;if(!$('#resultDialog').open)$('#resultDialog').showModal()}
+$('#closeResult').onclick=()=>$('#resultDialog').close();
+async function tool(name,args={}){const targetId=state.targetId;const output=await post('/tools/call',{name,arguments:{targetId,...args}});if(output.isError)throw new Error(output.content?.find(item=>item.type==='text')?.text||'工具执行失败');return output}
+$('#snapshot').onclick=()=>tool('take_snapshot').then(output=>result('远端页面内容',output.content.filter(item=>item.type==='text').map(item=>item.text).join('\n'))).catch(error=>message(error.message));
+$('#screenshot').onclick=()=>tool('take_screenshot',{format:'png'}).then(output=>{const image=output.content.find(item=>item.type==='image');if(image){const link=document.createElement('a');link.href='data:'+image.mimeType+';base64,'+image.data;link.download='mac-mini-page.png';link.click()}message('远端页面截图已保存')}).catch(error=>message(error.message));
+$('#capabilities').onclick=async()=>{try{const response=await fetch('/tools',{headers:boundHeaders()});const value=await response.json();result('AI 浏览器完整能力 · '+value.tools.length+' 项',value.tools.map(item=>item.name+'\n'+item.description).join('\n\n'))}catch(error){message(error.message)}};
+$('#copy').onclick=()=>tool('evaluate_script',{function:'() => { const e=document.activeElement; return e && typeof e.selectionStart==="number" ? e.value.slice(e.selectionStart,e.selectionEnd) : String(getSelection()); }',waitForStableDom:false}).then(async output=>{const text=output.content.filter(item=>item.type==='text').map(item=>item.text).join('\n');const marker=String.fromCharCode(96).repeat(3),start=text.indexOf(marker),end=text.lastIndexOf(marker);const value=start>=0?JSON.parse(text.slice(start+3,end).replace(/^json\s*/,'')):text;await navigator.clipboard.writeText(String(value));message('已复制远端选中内容')}).catch(error=>message(error.message));
+function downloads(items){const connectionId=state.connectionId;const container=$('#downloads');container.replaceChildren();for(const item of items){const row=document.createElement('div');row.className='download';const title=document.createElement('span');title.textContent=item.name;row.append(title);const button=document.createElement('button');button.textContent=item.state==='completed'?'保存本机':item.state==='canceled'?'已取消':'下载中';button.disabled=item.state!=='completed';button.onclick=async()=>{try{const response=await fetch('/downloads/'+encodeURIComponent(item.id),{headers:boundHeaders(connectionId)});if(!response.ok)throw new Error('文件未就绪');const url=URL.createObjectURL(await response.blob());const link=document.createElement('a');link.href=url;link.download=item.name;link.click();setTimeout(()=>URL.revokeObjectURL(url),10000)}catch(error){message(error.message)}};row.append(button);container.append(row)}}
+$('#upload').onclick=()=>$('#localFiles').click();
+$('#localFiles').onchange=async()=>{
+  const targetId=state.targetId,connectionId=state.connectionId;
+  try{const selected=[...$('#localFiles').files];if(selected.length>12)throw new Error('单次最多选择 12 个文件');if(selected.reduce((total,file)=>total+file.size,0)>16*1024*1024)throw new Error('单次上传总大小上限为 16 MB');const files=[];for(const file of selected){const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(',')[1]);reader.onerror=reject;reader.readAsDataURL(file)});files.push({name:file.name,data})}
+    if(files.length){const staged=await post('/transfer',{files},connectionId);if(state.connectionId!==connectionId)throw new Error('连接已改变，请重新选择文件');await action({type:'files',targetId,paths:staged.paths});message('文件已传到源电脑并填入远端网页')}
+  }catch(error){message(error.message)}finally{$('#localFiles').value=''}
+};
+setInterval(()=>{$('#fps').textContent=intervalFrames+' 帧/秒';intervalFrames=0},1000);
+connect();
+</script></body></html>
