@@ -535,15 +535,16 @@ test("每个画面打开的地址：点了名就是那一页设置；不然是�
 });
 
 /**
- * A settings page as the host draws it on 0.21.1, as plain objects — enough of an element for
- * `openSettings` to find its way: text that runs down from the children, a parent, what follows,
- * `contains`, attributes, and the mark the tool leaves.
+ * A settings page as the host draws it, as plain objects — enough of an element for `openSettings`
+ * to find its way: text that runs down from the children, a parent, what follows, `contains`,
+ * attributes, and the mark the tool leaves.
  *
  * `content` is what the plugin's page says; `null` when the host has drawn no place for it yet.
  * `tabbed` is a plugin with several pages, whose pages sit under a strip of tabs; `flat` the row
- * of the title without the wrapper the button was measured in.
+ * of the title without the wrapper the button was measured in (0.21.1); `nested` the button in a
+ * wrapper of its own with the title beside it, as 0.23.2 draws it.
  */
-function settingsDom({ tabbed, flat = false, content = "密度 标准", sidebar = false, hostSaid = "详情 git-manager" }) {
+function settingsDom({ tabbed, flat = false, nested = false, content = "密度 标准", sidebar = false, hostSaid = "详情 git-manager" }) {
   const element = (own, attrs = {}) => ({
     own,
     attrs,
@@ -576,9 +577,10 @@ function settingsDom({ tabbed, flat = false, content = "密度 标准", sidebar 
   const title = element("Git 面板");
   const about = element("", { "aria-label": "关于 Git 面板" });
   const drawn = content === null ? null : element(content);
-  // Measured on every plugin, at 1280 and at 400: the button and the title sit together in a small wrapper inside the row
-  // of the title, and what the plugin draws follows that row.
-  const pair = flat ? [title, about] : [under(element(""), title, about)];
+  // Measured on every plugin, at 1280 and at 400: the button and the title sit together in the row of the title, and what the
+  // plugin draws follows that row. On 0.21.1 both are in a small wrapper inside the row; on 0.23.2 the button is in a wrapper
+  // of its own, beside the title.
+  const pair = flat ? [title, about] : nested ? [title, under(element(""), about)] : [under(element(""), title, about)];
   const row = under(element(""), ...pair);
   const screen = under(element(""), row, ...(drawn ? [drawn] : []));
   // What the host draws round the plugin's page, under the plugin's name: the strip of tabs above it when the plugin has
@@ -634,11 +636,12 @@ const openSettingsOver = async (page, { plugin = "git-manager", ready = "密度"
   return JSON.parse(JSON.stringify(settled));
 };
 
-test("在假的设置页上走一遍「等它画好」：有页签条的、只有一个页面的、按钮直接在标题行里的，都认出插件那一块并做上标记；别处的「关于」不认；没画出来就说没画出来", async () => {
+test("在假的设置页上走一遍「等它画好」：有页签条的、只有一个页面的、按钮直接在标题行里的、按钮自己包了一层的（0.23.2），都认出插件那一块并做上标记；别处的「关于」不认；没画出来就说没画出来", async () => {
   for (const [shape, of] of [
     ["有页签条的插件", { tabbed: true }],
     ["只有一个页面的插件", { tabbed: false }],
-    ["按钮直接在标题行里", { tabbed: true, flat: true }],
+    ["按钮直接在标题行里的", { tabbed: true, flat: true }],
+    ["按钮自己包了一层的（0.23.2）", { tabbed: false, nested: true }],
   ]) {
     const page = settingsDom({ ...of, sidebar: true });
     assert.deepEqual(await openSettingsOver(page), { url: "/settings/hosts/srv_abc/plugins/git-manager/git-manager-view" }, shape);
@@ -660,11 +663,11 @@ test("在假的设置页上走一遍「等它画好」：有页签条的、只�
   await assert.rejects(openSettingsOver(settingsDom({ tabbed: true, content: "" })), /the settings page of git-manager did not draw; at \/settings\/hosts\/srv_abc\/plugins\/git-manager\/git-manager-view; it says: 整页的文字/);
   // Nor do the host's own words round the plugin's page, though they say what a drawn page says — while the page is blank,
   // and when no place for it has been drawn at all: what is marked is never a block of the host's.
-  for (const tabbed of [true, false]) {
+  for (const [tabbed, nested] of [[true, false], [false, false], [false, true]]) {
     for (const content of ["", null]) {
-      const page = settingsDom({ tabbed, content, hostSaid: "详情 密度 标准" });
+      const page = settingsDom({ tabbed, nested, content, hostSaid: "详情 密度 标准" });
       await assert.rejects(openSettingsOver(page), /did not draw/);
-      const shape = `${tabbed ? "有页签条的插件" : "只有一个页面的插件"}，${content === null ? "还没画出放内容的地方" : "内容还空着"}`;
+      const shape = `${tabbed ? "有页签条的插件" : "只有一个页面的插件"}${nested ? "，按钮自己包了一层" : ""}，${content === null ? "还没画出放内容的地方" : "内容还空着"}`;
       assert.deepEqual(page.screen.marks, {}, shape);
       assert.deepEqual(page.wrapper.marks, {}, shape);
       assert.deepEqual(page.details.marks, {}, shape);
@@ -672,8 +675,12 @@ test("在假的设置页上走一遍「等它画好」：有页签条的、只�
   }
   // Nor does the same words somewhere else on the page make it drawn: the search stops where the plugin's part ends.
   await assert.rejects(openSettingsOver(settingsDom({ tabbed: true, content: "", sidebar: true })), /did not draw/);
-  // Another plugin's page is not this one's, whatever it says.
+  // Another plugin's page is not this one's, whatever it says, on either address.
   await assert.rejects(openSettingsOver(settingsDom({ tabbed: true }), { path: "/settings/hosts/srv_abc/plugins/other/some-page" }), /did not draw/);
+  await assert.rejects(openSettingsOver(settingsDom({ tabbed: true }), { path: "/plugins/hosts/srv_abc/other/some-page" }), /did not draw/);
+  // The address 0.23.2 writes, reached from the one the tool opens, is this page too.
+  const moved = "/plugins/hosts/srv_abc/git-manager/git-manager-view";
+  assert.deepEqual(await openSettingsOver(settingsDom({ tabbed: true, nested: true }), { path: moved }), { url: moved });
   // A page that says something else than what was waited for is not drawn yet either: the sentence is the view's.
   await assert.rejects(openSettingsOver(settingsDom({ tabbed: true }), { ready: "代理地址" }), /did not draw/);
 });
@@ -683,9 +690,8 @@ test("等设置页画好的那段页面代码：认这一页的地址、认插�
   const view = { name: "usage", screen: "zcode-usage", ready: "套餐（一）", run: "" };
   const code = pageCode(headOf(settings, "zcode", view), "await openSettings();");
   assert.match(code, /const openSettings = async \(\) =>/);
-  // Where it must be, and whose part it waits for.
-  assert.match(code, /location\.pathname\.includes\('\/settings\/hosts\/'\)/);
-  assert.match(code, /location\.pathname\.includes\('\/plugins\/zcode\/'\)/);
+  // Where it must be, and whose part it waits for: the address as it was up to 0.21.1 and as 0.23.2 writes it, this plugin's either way.
+  assert.match(code, /new RegExp\('\/\(\?:settings\/hosts\/\[\^\/\]\+\/plugins\|plugins\/hosts\/\[\^\/\]\+\)\/zcode\/'\)\.test\(location\.pathname\)/);
   // The sentence of the view, not of the tour — and inside a regular expression, where the brackets of a group mean what they say.
   assert.match(code, /const said = \/套餐（一）\/;/);
   assert.doesNotMatch(code, /const said = \/共/);

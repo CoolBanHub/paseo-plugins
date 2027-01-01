@@ -106,14 +106,16 @@ const openScreenCode = ({ plugin, entry, ready }) => `
  */
 const openSettingsCode = ({ plugin, ready }) => `
   const openSettings = async () => {
-    const here = () => location.pathname.includes('/settings/hosts/') && location.pathname.includes('/plugins/${plugin}/');
+    // This plugin's settings page, by its address: /settings/hosts/<server>/plugins/<plugin>/<page> up to 0.21.1, which
+    // 0.23.2 turns into /plugins/hosts/<server>/<plugin>/<page> on the way there.
+    const here = () => new RegExp('/(?:settings/hosts/[^/]+/plugins|plugins/hosts/[^/]+)/${plugin}/').test(location.pathname);
     const said = /${ready}/;
-    // The plugin's part of a settings page (measured on 0.21.1, at 1280 and at 400): the block that holds the row of the page's
-    // own title — a small wrapper in it carries the title and the button "关于 <title>" — and what the plugin draws under it.
-    // It has no test id of its own, and a plugin with a single page gets no strip of tabs to tell it by. So it is found by its
-    // shape, not by what it says: up from the button, the first of its rows that something follows — the row itself, should
-    // the button sit in it directly, or the one above it — and the parent of that row is the page. What the page says only
-    // tells whether it has drawn: the strip of tabs and the host's own details sit round the page, and may say the same.
+    // The plugin's part of a settings page (measured on 0.21.1 and on 0.23.2, at 1280 and at 400): the block that holds the row of the
+    // page's own title and what the plugin draws under it. The button "关于 <title>" sits in a small wrapper inside that row
+    // (on 0.23.2 in a wrapper of its own beside the title), so it is found by its shape, not by what it says: up from the button,
+    // the first of its rows that something follows — the row itself, should the button sit in it directly, or the one above
+    // it — and the parent of that row is the page. What the page says only tells whether it has drawn: the strip of tabs and
+    // the host's own details sit round the page, and may say the same.
     // Only a button under the plugin's own name counts: the ancestors of that name, five up and no further, are the plugin's
     // column (it is the fourth; the settings sidebar first appears ten up), and a "关于 …" anywhere else on the page is
     // about something else.
@@ -124,7 +126,12 @@ const openSettingsCode = ({ plugin, ready }) => `
       for (let above = name.parentElement, levels = 0; above && levels < 5; above = above.parentElement, levels += 1) column.push(above);
       for (const about of document.querySelectorAll('[aria-label^="关于 "]')) {
         if (!column.some((above) => above.contains(about))) continue;
-        for (let row = about.parentElement, levels = 0; row && levels < 2; row = row.parentElement, levels += 1) {
+        // How far up the row of the title is. The button sits in a wrapper inside that row (0.21.1), or, on 0.23.2, in a
+        // wrapper of its own with the title beside it, inside the title row: one level more. No further than that, or with
+        // nothing drawn yet the climb leaves the page for the host's own blocks, which sit above it and may say what a drawn
+        // page says.
+        const rows = about.parentElement && about.parentElement.previousElementSibling ? 3 : 2;
+        for (let row = about.parentElement, levels = 0; row && levels < rows; row = row.parentElement, levels += 1) {
           if (!row.nextElementSibling) continue;
           const page = row.parentElement;
           return said.test(page.innerText || '') ? page : null;
