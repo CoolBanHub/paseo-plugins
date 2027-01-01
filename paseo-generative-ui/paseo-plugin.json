@@ -1,0 +1,9 @@
+{
+  "id": "generative-ui",
+  "name": "生成式 UI",
+  "description": "让智能体在回复里直接写出可交互的界面：Claude、Codex、dsh、ZCode 都能在对话里画图表、模拟器和界面草稿，界面上的操作可以反向变成给智能体的消息",
+  "requirements": {
+    "paseo": ">=0.18.2",
+    "app": ">=0.23.0"
+  }
+}
