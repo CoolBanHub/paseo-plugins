@@ -40,7 +40,7 @@
 {"command":"open","url":"https://example.com/"}
 ```
 
-- `open`：默认打开这台电脑的 AI 专用 Chrome；可带 `url`、`profile`、`browser`（`dedicated` / `existing` / `ego` / `ego-existing`）。带 `url` 时空白标签页会直接导航，否则新开标签页。连接需要等待时最多等待 60 秒，返回 `connectionId` 和目标标签的 `targetId`、`url`、`title`。当这台电脑连续 2 分钟没有键盘鼠标输入时，`existing` / `ego-existing` 会自动改用这台电脑自己的 Chrome / Ego 并在返回消息里说明原因，避免无人处理的 Chrome 允许提示卡住。
+- `open`：默认打开这台电脑的 AI 专用 Chrome；可带 `url`、`profile`、`browser`（`dedicated` / `existing` / `ego` / `ego-existing`）。带 `url` 时空白标签页会直接导航，否则新开标签页。连接需要等待时最多等待 60 秒，返回 `connectionId` 和目标标签的 `targetId`、`url`、`title`。在 macOS 上读取系统空闲时间，当这台电脑连续 2 分钟没有键盘鼠标输入时，`existing` / `ego-existing` 会自动改用这台电脑自己的 Chrome / Ego 并在返回消息里说明原因，避免无人处理的 Chrome 允许提示卡住；其他系统或读不到空闲时间时视为有人在，不会自动切换。
 - `status`：读取当前连接状态；未打开时返回 `not_open` 和下一步提示。
 - `tools`：返回完整工具目录（33 项 Chrome DevTools MCP 工具加页面/文件补充工具）。
 - `call`：`{"command":"call","connectionId":"<当前连接>","name":"<工具>","arguments":{...}}`，传入 `targetId` 而不是 `pageId`；旧连接的 `connectionId` 在重连后会被拒绝。
@@ -69,4 +69,4 @@
 ## 验证
 
 - 自动检查：在插件目录运行 `npm run typecheck` 与 `npm test`。测试覆盖 RPC 路径白名单、轮询并发与顺序、租约按工作区隔离与释放、真实内置 runtime 回环启动并返回观看页、AI `open`/`status`/`tools`/`call`/`close` 流程、身份选择与无人值守回退、`agent.open.before` 注入以及工具错误返回。
-- 真实客户端验收：在隔离的 Paseo 实例中加载本插件，检查工作区面板能打开、观看页能加载、命令中心入口可用，并用截图工具对比界面（见 `scripts/ui-shots/tours/paseo-remote-browser.mjs`）。尚未验证项：真实 Chrome 画面推流、Chrome 允许提示、文件上传下载与 AI 在真实页面上调用工具需要在本机 Chrome 上人工验收。
+- 真实客户端验收：在隔离的 Paseo 实例中加载本插件，插件状态为 `running`，工作区面板能打开，观看页经插件 RPC 加载；截图工具在 1280 / 400 宽、浅色 / 深色主题下拍摄 4 张且无问题（见 `scripts/ui-shots/tours/paseo-remote-browser.mjs`）。尚未验证项：命令中心入口手动点击、真实 Chrome 画面推流、Chrome 原生允许提示、文件上传下载与 AI 在真实页面上调用工具需要在本机 Chrome 上人工验收。
